@@ -1,0 +1,465 @@
+# Jobplane: high-level design
+
+_Status: draft for review · 2026-12-17_
+
+Companion documents: [system architecture](01-system-architecture.md) · [low-level design](03-low-level-design.md) · [decisions](../decisions/)
+
+## 1. Scope
+
+This document breaks the system into modules, defines the domain model, outlines both APIs, and walks through the main flows, detection rules, storage strategy, control guarantees, access model and capacity. Exact schemas, payloads and algorithms are in the [low-level design](03-low-level-design.md).
+
+## 2. Domain model
+
+### 2.1 Concepts
+
+| Concept | Meaning |
+|---|---|
+| Environment | A deployment stage, such as `dev`, `sit` or `prod`. Top-level grouping; tokens and permissions are scoped to it |
+| Service | A deployable application within an environment, such as `billing-api` in `prod` |
+| Connector | A kind of integration: check-in API, `jobctl`, Kubernetes watcher, Spring starter |
+| Agent (instance) | One running connector instance, such as one pod of `billing-api` with the starter, or one Kubernetes watcher. Identified by an instance ID plus OpenTelemetry-style attributes: host, pod, node, process ID, service version |
+| Job | A scheduled unit of work, identified by `(service, jobKey)` |
+| Run | One execution of a job, recording the instance that ran it, a status (`RUNNING`, `SUCCEEDED`, `FAILED`, `INTERRUPTED`, `LOST`, `SKIPPED`) and an end reason ([§6.7](#67-an-instance-crashes-mid-run)) |
+| Capability | What a connector can do to a job: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` (run now on a chosen instance), `RESCHEDULE`, `CANCEL`. Watching is always available |
+| Desired state | What Jobplane wants for a job (paused or not, schedule override). Agents reconcile toward it |
+| Actual state | What each agent reports it applied |
+| Command | A one-shot instruction (`TRIGGER`, `CANCEL_RUN`) that exactly one agent claims |
+| Finding | A condition detected by a rule, such as a missed run |
+| Alert | The user-facing record of a finding, with its own lifecycle and notifications |
+| Frequency class | `HIGH` when a job runs more often than once a minute, otherwise `NORMAL`. Drives storage ([§8](#8-run-storage-and-sampling)) |
+| Concurrency | `SINGLE_EXPECTED` (default) when a job should run once per fire across all copies; `ALLOWED` when every copy may run it safely, such as a work-queue job claiming rows with `SKIP LOCKED` |
+| Single-run guard | What stops a job running on two copies at once: ShedLock, clustered Quartz, `@DisallowConcurrentExecution`, the CronJob controller, or a guard the team declares |
+| Work group | Jobs in different services that do the same work, linked by a shared `workKey`. Checked for double runs as if they were one job |
+
+### 2.2 Job identity
+
+A job is identified by its service and a key that the connector derives:
+
+| Source | `jobKey` | Example |
+|---|---|---|
+| Spring `@Scheduled` | `<fully qualified class>#<method>`, or `@JobplaneJob(key = …)` | `com.example.billing.InvoiceSweeper#sweep` |
+| Quartz | `<job group>.<job name>` | `reports.nightly-ledger` |
+| Kubernetes CronJob | `<namespace>/<cronjob name>` | `billing/ledger-export` |
+| Check-in API, `jobctl` | A slug chosen by the user (`[a-z0-9._-]{1,128}`) | `nightly-report` |
+
+Renaming a class or method changes the key and creates a new job; the old one goes `STALE`. `@JobplaneJob(key = …)` keeps identity across renames. Better rename handling is an open question for the specs.
+
+Every copy of a service reports the same key for the same job, so three pods of `billing-api` show up as one job reported by three agents. That's what makes double runs visible ([§7.1](#71-double-runs)).
+
+Jobs in *different* services can do the same work, for example an old and a new service both closing invoices during a migration. Their keys differ, so Jobplane can't link them on its own. A shared **work key** links them into a work group, set with `@JobplaneJob(workKey = "invoice-close-day")`, the CronJob annotation `jobplane.io/work-key`, or job settings in the UI. A work key names one group within an environment and matches `[a-z0-9._-]{1,128}`.
+
+For Kubernetes, the service defaults to the first label found among `app.kubernetes.io/part-of`, `app.kubernetes.io/name` and `app`, and falls back to the namespace. The annotation `jobplane.io/service` overrides it.
+
+### 2.3 Entities
+
+```mermaid
+erDiagram
+    ENVIRONMENT ||--o{ SERVICE : contains
+    ENVIRONMENT ||--o{ AGENT : connects
+    ENVIRONMENT ||--o{ AGENT_TOKEN : issues
+    AGENT }o--o{ SERVICE : "reports for"
+    SERVICE ||--o{ JOB : owns
+    JOB ||--|| JOB_ACTIVITY : "hot state"
+    AGENT ||--o{ AGENT_JOB_STATE : "applies"
+    JOB ||--o{ AGENT_JOB_STATE : "applied by"
+    JOB ||--o{ RUN_IN_FLIGHT : "running now"
+    JOB ||--o{ RUN : "history (sampled)"
+    JOB ||--o{ RUN_ROLLUP_MINUTE : "summarized"
+    RUN ||--o| RUN_LOG : "log excerpt"
+    JOB ||--o{ COMMAND : receives
+    SERVICE ||--o{ ALERT : raises
+    JOB ||--o{ ALERT : raises
+    ALERT ||--o{ NOTIFICATION_DELIVERY : "sent as"
+    NOTIFICATION_CHANNEL ||--o{ NOTIFICATION_ROUTE : "target of"
+```
+
+Two design choices show up here:
+
+- **Definition and hot state are separate.** `JOB` changes rarely; `JOB_ACTIVITY` changes on every run. Keeping them apart avoids rewriting the wide job row thousands of times a day.
+- **In-flight runs have their own small table.** It powers overrun and duplicate detection without storing every run of high-frequency jobs.
+
+## 3. Server modules
+
+`jobplane-server` is one deployable split into Spring Modulith modules ([ADR-003](../decisions/ADR-003-modular-monolith-server.md)). Modules talk through public service interfaces or domain events. Cycles fail the build.
+
+```mermaid
+flowchart LR
+    ingest["ingest"] --> catalog["catalog"]
+    ingest --> detection["detection"]
+    control["control"] --> catalog
+    history["history"] --> catalog
+    detection --> catalog
+    detection -. "FindingRaised, FindingCleared" .-> alerting["alerting"]
+    alerting -. "AlertOpened, AlertResolved" .-> notification["notification"]
+    control -. "DesiredStateChanged, CommandRequested" .-> audit["audit"]
+    alerting -. "AlertAcknowledged" .-> audit
+    access["access"]
+    maintenance["maintenance"]
+```
+
+Solid arrows are synchronous calls to a module's API. Dotted arrows are domain events. `access` (security) and `shared` (errors, time, IDs) are used by all modules.
+
+| Module | Responsibility | Publishes |
+|---|---|---|
+| `catalog` | Environments, services, agents, jobs; reconciles discovered jobs with stored ones | `JobDiscovered`, `JobStale`, `AgentRegistered` |
+| `ingest` | Connector API: registration, event batches, check-ins, run logs. Applies sampling and writes runs and summaries | None at high volume ([§8](#8-run-storage-and-sampling)) |
+| `control` | Desired state, commands, long-poll instructions, `LISTEN/NOTIFY` wake-ups | `DesiredStateChanged`, `CommandRequested`, `CommandCompleted` |
+| `detection` | Time-driven rules (evaluator) and event-driven rules (called by `ingest`) | `FindingRaised`, `FindingCleared` (on change only) |
+| `alerting` | Alert lifecycle: open, acknowledge, resolve, one active alert per job and type | `AlertOpened`, `AlertAcknowledged`, `AlertResolved` |
+| `notification` | Channels, routes, senders, delivery records, SSRF guard | None |
+| `history` | Read side: runs, run logs, per-minute and per-hour statistics | None |
+| `access` | OIDC login, JWT validation, agent tokens, role bindings, permission checks | `AgentTokenCreated`, `AgentTokenRevoked` |
+| `audit` | Writes audit events by listening to domain events | None |
+| `maintenance` | Partitions, retention, minute-to-hour downsampling, learned durations | None |
+
+High-volume run signals never travel as persisted events. `ingest` calls `detection` directly inside its transaction, and detection only publishes when a finding changes state. That keeps the event log small.
+
+## 4. Connector protocol
+
+All connector endpoints live under `/connect/v1` and use `Authorization: Bearer jp_agt_…`. Full payloads are in [LLD §6](03-low-level-design.md#6-connector-protocol-contract).
+
+| Endpoint | Purpose | Idempotency |
+|---|---|---|
+| `POST /connect/v1/registrations` | Agent says hello: service, instance attributes (OpenTelemetry names), connector type and version, discovered jobs and their capabilities. Returns `agentId`, the desired state for its jobs, and the current state sequence | Same `instanceId` returns the same `agentId` |
+| `POST /connect/v1/event-batches` | Run events (`RUN_STARTED`, `RUN_FINISHED`, `RUN_SKIPPED`), job state reports (`JOB_STATE`), and replica hints from the Kubernetes watcher (`SERVICE_TOPOLOGY`) | `batchId` claimed atomically; run rows upserted by `(runId, startedAt)` |
+| `POST /connect/v1/agents/{agentId}/polls` | Long-poll (30 s) for desired-state changes and claimable commands. Also the agent's heartbeat | Desired state is level-based; commands are claimed once |
+| `PUT /connect/v1/commands/{commandId}/result` | Agent reports a command's outcome | Repeating the same result is a no-op |
+| `PUT /connect/v1/runs/{runId}/log` | Uploads a redacted log excerpt (64 KB max) | Replace semantics |
+| `DELETE /connect/v1/agents/{agentId}` | Graceful shutdown | Idempotent |
+| `POST /connect/v1/check-ins` | Simplest integration: report `STARTED`, `SUCCEEDED` or `FAILED` for a job by slug | Safe to retry only with `runId`; documented as such |
+
+Protocol rules:
+
+- Every request carries `Jobplane-Protocol-Version`. Registration returns the versions the server supports.
+- Changes within v1 are additive. Connectors ignore unknown fields, and the server rejects unknown event types per event without failing the batch.
+- Connectors generate run IDs (UUIDv7) so that every event for one run carries the same ID and start time.
+- Errors use one shape everywhere ([LLD §8](03-low-level-design.md#8-error-handling)).
+
+## 5. Management API
+
+Used by the UI (session cookie) and by automation (JWT). Base path `/api/v1`. Lists are paginated (`page`, `size`, `sort`) and return `{ data, page }`. Full contract in [LLD §7](03-low-level-design.md#7-management-api-contract).
+
+| Resource | Operations | Role |
+|---|---|---|
+| `/me` | `GET` the current user and effective roles | Any signed-in user |
+| `/environments` | `GET` list, `POST` create | View: `VIEWER`; create: `ADMIN` |
+| `/services` | `GET` list with health roll-up | `VIEWER` |
+| `/jobs`, `/jobs/{id}` | `GET` list with filters, `GET` detail, `PATCH` settings (owner, grace, max duration, concurrency, work key, mute) | View: `VIEWER`; settings: `OPERATOR` |
+| `/jobs/{id}/desired-state` | `GET` with per-instance convergence, `PUT` pause or schedule override (requires `If-Match`) | `OPERATOR` |
+| `/jobs/{id}/commands` | `POST` run now (optionally on a chosen instance) or cancel (requires `Idempotency-Key`) | `OPERATOR` |
+| `/jobs/{id}/instances` | `GET` every instance reporting the job: what it's running now, its last run and outcome, its counts, and gone instances from the last 7 days | `VIEWER` |
+| `/commands/{id}` | `GET` status | `VIEWER` |
+| `/jobs/{id}/runs`, `/runs/{id}` | `GET` history (filterable by instance) and detail | `VIEWER` |
+| `/runs/{id}/log` | `GET` log excerpt | `VIEWER`, or `OPERATOR` in production environments |
+| `/jobs/{id}/stats` | `GET` time series (minute or hour steps) | `VIEWER` |
+| `/alerts`, `/alerts/{id}` | `GET` list and detail, `PATCH` acknowledge or resolve (requires `If-Match`) | View: `VIEWER`; change: `OPERATOR` |
+| `/agents` | `GET` connected instances, versions, last seen, clock skew | `VIEWER` |
+| `/agent-tokens` | `GET`, `POST` (token shown once), `DELETE` (revoke) | `ADMIN` |
+| `/notification-channels`, `/notification-routes` | CRUD, plus `POST …/{id}/test-deliveries` | `ADMIN` |
+| `/role-bindings` | `GET`, `POST`, `DELETE` | `ADMIN` |
+| `/audit-events` | `GET` with filters | `ADMIN` |
+
+## 6. Key flows
+
+### 6.1 Registration and discovery
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as Spring app (starter)
+    participant S as jobplane-server
+    participant DB as PostgreSQL
+    App->>App: scan @Scheduled methods and Quartz jobs after startup
+    App->>S: POST /connect/v1/registrations (instanceId, service, jobs, capabilities)
+    S->>DB: upsert service, agent, jobs, agent_job_state
+    S->>DB: create job_activity rows for new jobs, set first next_check_at
+    S-->>App: agentId, desired state for its jobs, stateSeq, server time
+    App->>App: apply desired state (a paused job starts paused)
+    loop forever
+        App->>S: POST /connect/v1/agents/{agentId}/polls (sinceSeq)
+        S-->>App: instructions, or 204 after 30 s
+    end
+```
+
+A job that no live agent reports for 24 hours becomes `STALE`. It's never deleted automatically, so its history stays.
+
+### 6.2 Run reporting and sampling
+
+```mermaid
+sequenceDiagram
+    participant Sch as App scheduler
+    participant A as Starter aspect
+    participant Buf as Event buffer
+    participant S as jobplane-server
+    participant DB as PostgreSQL
+    Sch->>A: fires sweep()
+    A->>A: paused? no. New runId (UUIDv7), set MDC
+    A->>Buf: RUN_STARTED (non-blocking offer)
+    A->>A: proceed() runs the job
+    A->>Buf: RUN_FINISHED (status, duration, error)
+    Note over Buf: flush every 1 s or 200 events
+    Buf->>S: POST /connect/v1/event-batches (batchId, events)
+    S->>DB: claim batchId, all writes below in the same transaction
+    S->>DB: in-flight insert and delete, summary upsert, job_activity update
+    S->>DB: insert a run row only if NORMAL job, failed, slow, manual or sampled
+    S->>S: event-driven rules: failure, duplicate run, recovery
+    S-->>Buf: 202 accepted
+```
+
+### 6.3 Missed run, alert and notification
+
+```mermaid
+sequenceDiagram
+    participant E as Evaluator (any replica)
+    participant DB as PostgreSQL
+    participant AL as alerting
+    participant N as notification
+    participant C as Slack or webhook
+    loop every 5 s
+        E->>DB: claim due jobs (next_check_at <= now) with SKIP LOCKED
+        E->>E: service silent? raise SERVICE_SILENT once, skip its jobs
+        E->>E: expected start T, any scheduled start in the window around T?
+        E->>DB: next_check_at = next expected start + grace
+        E-->>AL: FindingRaised(MISSED_RUN), only on change
+    end
+    AL->>DB: insert alert (unique while active per job and type)
+    AL-->>N: AlertOpened (persisted event)
+    N->>DB: delivery row per matching route (unique per alert, channel, event)
+    N->>C: send with timeout, retry and circuit breaker
+```
+
+The alert resolves on its own when the next scheduled run starts, and `AlertResolved` is sent to the same channels.
+
+### 6.4 Pause across several instances (desired state)
+
+```mermaid
+sequenceDiagram
+    actor U as Operator
+    participant S1 as server replica 1
+    participant DB as PostgreSQL
+    participant S2 as server replica 2
+    participant P1 as app pod A
+    participant P2 as app pod B
+    P1->>S1: long-poll waiting
+    P2->>S2: long-poll waiting
+    U->>S1: PUT /api/v1/jobs/{id}/desired-state paused=true (If-Match)
+    S1->>DB: update desired state, seq = next value, audit, pg_notify
+    DB-->>S1: NOTIFY
+    DB-->>S2: NOTIFY
+    S1-->>P1: job paused (seq 42)
+    S2-->>P2: job paused (seq 42)
+    P1->>P1: gate closed, next fire reported as RUN_SKIPPED
+    P2->>P2: gate closed
+    P1->>S1: JOB_STATE applied seq 42 (in next event batch)
+    P2->>S2: JOB_STATE applied seq 42
+    Note over U,S1: UI shows "2 of 2 instances paused"
+```
+
+New pods receive the desired state at registration, so they start paused. That's why pause is state, not a message ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)).
+
+### 6.5 Run now (one-shot command)
+
+```mermaid
+sequenceDiagram
+    actor U as Operator
+    participant S as jobplane-server
+    participant DB as PostgreSQL
+    participant A as Agent (app pod or Kubernetes watcher)
+    participant K as Kubernetes API
+    U->>S: POST /api/v1/jobs/{id}/commands TRIGGER (Idempotency-Key)
+    S->>DB: run-once job already running on any copy? then 409 RUN_IN_PROGRESS
+    S->>DB: insert command PENDING (unique per job and key), pg_notify
+    S-->>U: 202 command
+    A->>S: poll wakes up
+    S->>DB: claim one PENDING command with SKIP LOCKED, 60 s lease
+    S-->>A: TRIGGER, commandId
+    alt Spring starter
+        A->>A: run the job method once, run tagged MANUAL with commandId
+    else Kubernetes watcher
+        A->>K: create Job from the CronJob template, name derived from commandId
+        K-->>A: created, or AlreadyExists (already done)
+    end
+    A->>S: PUT /connect/v1/commands/{id}/result SUCCEEDED, runId
+```
+
+Only one agent can claim the command, so only one instance runs the job. For a job with `concurrency = SINGLE_EXPECTED`, the server also refuses "run now" with `409 RUN_IN_PROGRESS` while any copy is running it (for a work group, while any job in the group is running), so a manual run never overlaps a scheduled one. The agent repeats the check locally when it receives the command, because a scheduled run may start in between.
+
+The operator can also pin "run now" to one instance from the Instances tab. Only that instance can claim the command, and the run's record names it. Connectors offer this (`TARGETED_TRIGGER`) only where they can guarantee where the run executes: the Spring starter and non-clustered Quartz, but not clustered Quartz or Kubernetes, which pick the node or pod themselves.
+
+### 6.6 A service goes silent
+
+When every agent of a service stops polling for 90 s (crash, network loss, or all pods gone), the evaluator raises one `SERVICE_SILENT` alert and stops checking that service's jobs for missed runs. When any agent reports again, the alert resolves and missed-run checks resume from the current time, so the gap doesn't produce a burst of stale alerts. Graceful shutdown (`DELETE /agents/{id}`) during a rolling deploy doesn't count as silence until 2 minutes have passed with no replacement.
+
+### 6.7 An instance crashes mid-run
+
+```mermaid
+sequenceDiagram
+    participant P as app pod B (starter)
+    participant S as jobplane-server
+    participant DB as PostgreSQL
+    participant AL as alerting
+    P->>S: RUN_STARTED closeDay, run r-17, instance 9e8f7a6b
+    S->>DB: run_in_flight r-17 on agent 9e8f7a6b
+    Note over P: pod is OOM-killed, nothing more is sent
+    loop every 15 s
+        S->>DB: agents not seen for 90 s become SILENT
+    end
+    S->>DB: end r-17 as LOST (INSTANCE_SILENT), count it on instance 9e8f7a6b
+    S-->>AL: FindingRaised(FAILED_RUN) for closeDay
+    Note over S,DB: a late report from the pod would replace LOST with the real outcome
+```
+
+How each ending is told apart:
+
+| What happened | Run status | End reason | Detected by |
+|---|---|---|---|
+| Job threw an exception or exited non-zero | `FAILED` | `EXCEPTION`, `EXIT_CODE` | The instance reports it |
+| Pod killed by Kubernetes | `FAILED` | `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT` | Kubernetes watcher reads the pod and Job status |
+| Instance shut down mid-run (deploy, scale-down) | `INTERRUPTED` | `SHUTDOWN` | The starter reports it while shutting down; the server ends any unreported run at deregistration |
+| Someone cancelled the run | `INTERRUPTED` | `CANCELLED` | The cancel command's result |
+| Instance stopped reporting mid-run (crash, out-of-memory kill in the JVM, network loss) | `LOST` | `INSTANCE_SILENT` | The instance has been silent for 90 s |
+| A check-in started and never finished | `LOST` | `NO_REPORT` | Time limit (24 hours, or 10 × maximum duration) |
+
+`FAILED_RUN` counts `FAILED` and `LOST` runs. `INTERRUPTED` runs never raise alerts, so routine deploys stay quiet. Runs observed by the Kubernetes watcher are not marked lost when the watcher itself goes silent, because their pods keep running; the watcher reports their real outcome when it returns.
+
+## 7. Detection rules
+
+| Rule | Driven by | Raises when | Clears when | Default severity |
+|---|---|---|---|---|
+| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start, the job isn't paused, and the service isn't silent | The next scheduled start arrives | Critical |
+| `FAILED_RUN` | Run event | `NORMAL` job: first failure. `HIGH` job: 3 failures in a row. A `LOST` run counts as a failure; an `INTERRUPTED` run doesn't | `NORMAL`: next success. `HIGH`: 10 successes in a row | Critical |
+| `OVERRUN` | Time | A run has been in flight longer than its maximum duration | The run finishes, or is marked `LOST` | Warning |
+| `DUPLICATE_RUN` | Run event | A `SINGLE_EXPECTED` job started on more than one agent within the window, or two jobs of one work group both started. Cron: one occurrence. Interval: 3 windows in a row | 3 single-agent windows in a row | Critical |
+| `DUPLICATE_RISK` | Registration and time | A `SINGLE_EXPECTED` job has no single-run guard, and either two or more live agents report it, or the Kubernetes watcher sees its Deployment allows more than one replica. Also when two or more jobs of one work group are active and they don't share one ShedLock lock name | A guard is detected, the job is marked `ALLOWED`, or only one copy (or one job of the group) remains | Warning |
+| `GUARD_MISCONFIGURED` | Registration and nightly | A ShedLock lock is set up so it can still let a double run through: `lockAtLeastFor` is shorter than the clock gap between the job's copies plus 1 s, or `lockAtMostFor` is shorter than how long the job runs (configured maximum, else learned p95) | Settings fixed, or skew and duration back within the limits | Warning |
+| `SERVICE_SILENT` | Time | Every agent of a service has been silent for 90 s | Any agent of the service reports | Critical |
+
+Defaults:
+
+- **Grace:** cron jobs use 10% of the period, clamped between 60 s and 15 minutes. Interval jobs use the larger of 3 intervals and 30 s. Configurable per job.
+- **Maximum duration:** the configured value, or else the larger of 3 × learned p95 and 60 s, once at least 20 runs have been seen.
+- **Expected start:** when the connector reports the framework's own next fire time (Spring's `CronExpression`, Quartz's `getNextFireTime()`), that wins over Jobplane's calculation. This matches the scheduler's real daylight-saving behaviour.
+- **Single-run guards** detected automatically: ShedLock's `@SchedulerLock` (with its lock name, `lockAtMostFor` and `lockAtLeastFor`), clustered Quartz, `@DisallowConcurrentExecution`, and the CronJob controller. Jobs designed to run on every replica (for example, outbox relays using `SKIP LOCKED`) are marked `concurrency = ALLOWED`.
+- **Clock skew:** each agent's clock offset is measured on every poll. The gap between copies is the largest offset minus the smallest.
+- **Muting:** a muted job still records findings but sends no notifications until the mute ends.
+
+### 7.1 Double runs
+
+Preventing double runs belongs in the application, where a lock can sit next to the data and share its transaction. Jobplane identifies them, at three points, and never causes one itself ([ADR-012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md)).
+
+| When | Finding | Example |
+|---|---|---|
+| Before the first double run | `DUPLICATE_RISK` | "`InvoiceJob.closeDay` is registered by 3 copies with no lock; it will run 3 times at 02:00." Raised at registration, hours before a nightly job fires |
+| When it happens | `DUPLICATE_RUN` | Pod A and pod B both started the 02:00 run, even if pod A had already finished |
+| When the guard can't hold | `GUARD_MISCONFIGURED` | `lockAtLeastFor = 0` while the pods' clocks differ by 800 ms, so a fast job runs once per pod. Or `lockAtMostFor = 10m` for a job that usually takes 25 minutes, so the lock expires mid-run |
+| Jobplane's own actions | (prevented) | "Run now" is claimed by one copy, refused while a run-once job is running, and marked unknown rather than repeated. Pause applies to every copy |
+
+What Jobplane recommends in each finding:
+
+| Approach | Use when |
+|---|---|
+| ShedLock with the app's own database | Most `@Scheduled` jobs |
+| Clustered Quartz (JDBC job store) | The app already uses Quartz |
+| Claim work rows with `FOR UPDATE SKIP LOCKED`, and mark the job `ALLOWED` | Work-queue jobs that every copy can run safely |
+| An idempotent effect, such as a unique key per business action | Always, as the last safety net. Locks can expire; only idempotency makes a double run harmless |
+
+Run tracking must sit *inside* the lock. Otherwise a copy that lost the lock and skipped would still report a start, and Jobplane would raise a false `DUPLICATE_RUN`. The starter orders its interception after ShedLock's ([LLD §11.2](03-low-level-design.md#112-spring-boot-starter)).
+
+## 8. Run storage and sampling
+
+Connectors send every event. The server decides what to keep ([ADR-004](../decisions/ADR-004-thin-connectors-server-side-sampling.md)).
+
+| Data | `NORMAL` jobs | `HIGH` jobs (more than once a minute) | Kept for |
+|---|---|---|---|
+| In-flight run | Yes | Yes | Until finished or lost |
+| Run row | Every run | Failed, interrupted and lost runs, slow runs, manual runs, and one success per 10-minute window | 30 days |
+| Per-instance last run and counts | Yes | Yes | While the instance exists, plus 7 days after it's gone |
+| Per-minute summary (runs, failures, lost, interrupted, skips, duration histogram) | Yes | Yes | 30 days |
+| Per-hour summary | Yes | Yes | 400 days |
+| Log excerpt | Failed runs by default; all runs if the connector is set to capture all | Failed runs | 14 days |
+
+A run is "slow" when it takes more than twice the learned p95. The UI draws charts from summaries, and lists runs from run rows.
+
+## 9. Control semantics and delivery guarantees
+
+| Path | Guarantee | How |
+|---|---|---|
+| Run events, connector to server | At-least-once delivery, stored once | `batchId` claimed in the same transaction as the writes; run rows upserted |
+| Check-in without `runId` | At-least-once, may double-count | Documented; send `runId` to make retries safe |
+| Desired state to agents | Eventually consistent, reconciled until applied | Global sequence number; agents report the sequence they applied |
+| Run now, Spring starter | At most once | Single claim with a lease; on lease expiry the command becomes `UNKNOWN`, never re-queued |
+| Run now on a chosen instance | At most once, on that instance only | Only the chosen instance can claim it. Offered only where the connector can guarantee where the run executes (Spring starter, non-clustered Quartz). Expires if the instance goes silent first |
+| Run now, Kubernetes watcher | Effectively once | Job name derived from `commandId`; `AlreadyExists` counts as success |
+| Alerts to channels | At least once | Persisted event publication plus unique delivery rows; a crash right after sending can resend |
+
+Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNOWN` turns into `SUCCEEDED` if a run tagged with that `commandId` arrives later.
+
+## 10. Access model
+
+| Action | `VIEWER` | `OPERATOR` | `ADMIN` |
+|---|---|---|---|
+| View jobs, runs, statistics, alerts, agents | Yes | Yes | Yes |
+| View run logs, non-production | Yes | Yes | Yes |
+| View run logs, production | No | Yes | Yes |
+| Pause, resume, reschedule, run now, cancel | No | Yes | Yes |
+| Acknowledge or resolve alerts; change job settings | No | Yes | Yes |
+| Tokens, channels, routes, role bindings, environments, audit log | No | No | Yes |
+
+- Role bindings map a user (email) or an IdP group to a role, for one environment or all of them. The effective role is the highest one bound.
+- With no binding, access is denied. Initial admins come from required configuration.
+- Agent tokens are environment-scoped with the scopes `INGEST` (registration, events, check-ins) and `CONTROL` (polls, command results). An agent can't see or affect another environment.
+
+## 11. Non-functional requirements and capacity
+
+| Requirement | First-release target |
+|---|---|
+| Jobs, agents | 5,000 jobs, 1,000 connected agents |
+| Ingest | 1,000 events/s sustained, 3,000 events/s for one minute |
+| Missed-run alert latency | Within grace + 15 s |
+| Command delivery | p95 under 2 s from click to agent |
+| UI API latency | p95 under 300 ms for paginated lists |
+| Server footprint | 2 replicas, 1 vCPU and 1 GiB each |
+| Database | 2 vCPU, 4 GiB RAM, about 20 GB disk at the targets below |
+| Connector overhead | Under 10 MB heap, 2 daemon threads (plus one created on the first run-now command), under 1% CPU at 10 events/s |
+| Availability | Server 99.5% (self-hosted). Connectors fail open |
+
+**Capacity estimate** (5,000 jobs, 10% `HIGH` at 5-second intervals, 2 replicas each):
+
+- **Events:** 500 `HIGH` jobs × 2 events per run ÷ 5 s ≈ 200 events/s per replica set, so about 400 events/s. `NORMAL` jobs add little. The 1,000 events/s target leaves headroom.
+- **Per-minute summaries:** 500 × 1,440 + about 4,500 × 24 ≈ 830,000 rows a day. At roughly 120 bytes each that's about 100 MB a day, or about 3 GB for 30 days.
+- **Per-hour summaries:** at most 120,000 rows a day, about 6 GB for 400 days (upper bound).
+- **Run rows:** about 108,000 `NORMAL` runs + about 72,000 sampled `HIGH` runs + failures, roughly 200,000 rows a day at about 400 bytes, so about 2.4 GB for 30 days.
+- **Log excerpts:** about 5,000 a day at 16 KB average, about 1.1 GB for 14 days.
+- **Total:** under 15 GB at steady state.
+
+## 12. User interface
+
+| Screen | Content |
+|---|---|
+| Overview | Health per environment and service, open alerts, jobs needing attention |
+| Jobs | Filterable list: health, schedule, last run, next expected run, owner, paused |
+| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities), settings |
+| Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days. Clicking an instance filters run history to it |
+| Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt, links to the trace and to that pod's logs |
+| Alerts | List with filters, acknowledge and resolve, timeline |
+| Agents | Every instance across all jobs: attributes, connector version, last seen, clock skew |
+| Admin | Tokens, channels, routes, role bindings, audit log |
+
+Job health is derived from active findings and desired state: `HEALTHY`, `FAILING`, `LATE`, `RUNNING_LONG`, `DUPLICATED`, `AT_RISK` (double-run risk or a misconfigured lock), `SILENT`, `PAUSED`, or `UNKNOWN` when there is no history yet.
+
+## 13. GitOps interplay
+
+Teams that manage CronJobs with Argo CD or Flux will see a conflict: Jobplane patches `spec.suspend` or `spec.schedule`, and a GitOps tool with self-heal patches it back.
+
+- **Recommended:** add `ignoreDifferences` for `/spec/suspend` (and `/spec/schedule` if reschedule is used) to the Argo CD Application. The docs ship a ready snippet.
+- **Visible either way:** when actual state keeps differing from desired state after it was applied, the job shows "not converged: reverted by another controller", so nobody is misled.
+- **Later:** an option to propose the change as a pull request to the GitOps repository instead of patching the cluster.
+
+## 14. Deferred to later releases
+
+- `jobctl` CLI and the Python adapter (protocol already supports them).
+- OpenTelemetry span intake, and a proposed semantic convention for job runs.
+- Read-only MCP server for AI agents.
+- Root-cause hints, such as "missed runs are likely caused by job X holding the only scheduler thread".
+- Spring Batch support, Log4j2 log capture, per-job severity overrides.
+- Proposing CronJob changes as GitOps pull requests.
