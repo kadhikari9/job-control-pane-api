@@ -36,17 +36,18 @@ Test-only: JUnit 5, Mockito, AssertJ, Awaitility, jqwik, fabric8 mock server, Ga
 ```text
 io.jobplane.server
 ├── JobplaneServerApplication
-├── shared         config, exception (ProblemDetail advice), web (pagination, ETag), time (Clock), id (Uuid7), observability
+├── shared         config, exception (ProblemDetail advice), web (pagination, ETag), time (Clock), id (Uuid7), observability,
+│                  event (ConfigurationChanged), repository (JobLocks)
 ├── access         config (SecurityConfig), controller, service, repository, entity, dto, mapper,
 │                  security (AgentTokenAuthenticationFilter, AgentPrincipal, AgentTokenCodec, JobplanePermissionEvaluator)
 ├── catalog        controller, service (CatalogService, DiscoveryReconciler), repository, entity, dto, mapper, event
 ├── ingest         controller (Registration, EventBatch, CheckIn, RunLog), service (EventBatchService, CheckInService,
-│                  SamplingPolicy, RedactionService), repository (JdbcClient: RunWriteRepository, InFlightRepository,
+│                  RunEndService, SamplingPolicy, RedactionService), repository (JdbcClient: RunWriteRepository, InFlightRepository,
 │                  RollupRepository, IngestBatchRepository, ActivityRepository)
 ├── control        controller (DesiredState, Command, Poll, CommandResult), service (DesiredStateService, CommandService,
 │                  InstructionService, LongPollRegistry, ControlNotifier, ControlNotificationListener), repository, entity, dto, mapper, event
-├── detection      api (RunSignalHandler, AgentSignalHandler), evaluator (EvaluationScheduler, JobEvaluator, OverrunScanner,
-│                  AgentLivenessScanner), rule (TimeDrivenRule, RunSignalRule and implementations),
+├── detection      api (RunSignalHandler, AgentSignalHandler, RunCloser, FindingRepeatListener),
+│                  evaluator (EvaluationScheduler, JobEvaluator, OverrunScanner, AgentLivenessScanner), rule (TimeDrivenRule, RunSignalRule and implementations),
 │                  schedule (ScheduleCalculator, CronScheduleCalculator, IntervalScheduleCalculator, ScheduleCalculatorFactory, GracePolicy),
 │                  service (FindingTransitionService), repository, event (FindingRaised, FindingCleared)
 ├── alerting       controller, service (AlertService), repository, entity, dto, mapper, event
@@ -58,7 +59,16 @@ io.jobplane.server
 └── maintenance    service (PartitionMaintenance, RetentionService, RollupDownsampler, DurationLearner), repository
 ```
 
-Each top-level package is a Spring Modulith module. Sub-packages are internal by default. `detection.api` is exposed with `@NamedInterface("api")` so `ingest` can call it. A `ModularityTests` class runs `ApplicationModules.of(JobplaneServerApplication.class).verify()` in the build.
+Each top-level package is a Spring Modulith module. Sub-packages are internal by default. `detection.api` is exposed with `@NamedInterface("api")` so `ingest` can call it, and every module's `event` package is exposed the same way for the modules that listen to it. `shared` is an open module (`Type.OPEN`), because every module uses it. A `ModularityTests` class runs `ApplicationModules.of(JobplaneServerApplication.class).verify()` in the build, and a circular dependency fails it.
+
+**Which way calls go.** `ingest` calls `detection`, and `alerting` listens to its events, so `detection` must not depend on either of them. Where it needs something from another module, it declares an interface that the other module implements (Dependency Inversion), or leaves the work to the module that owns the data:
+
+| `detection` needs | How it's done without a circular dependency |
+|---|---|
+| To end a lost run, in tables that `ingest` owns | `detection.api` declares `RunCloser`; `RunEndService` in `ingest` implements it ([§10.6](#106-overruns-and-lost-runs)) |
+| To count a finding that's still there, on an alert that `alerting` owns | `detection.api` declares `FindingRepeatListener`; `AlertService` implements it ([§10.4](#104-evaluator-loop)) |
+| To mark an instance silent, in a table that `catalog` owns | `detection` calls `catalog`, which never calls back ([§10.7](#107-agent-liveness-and-silent-services)) |
+| To expire commands pinned to a silent instance, which `control` owns | `control` does this in its own sweep ([§10.9](#109-command-claim-and-expiry)) |
 
 ## 4. Key types
 
@@ -132,10 +142,38 @@ public record Finding(
         Map<String, Object> details,
         Instant observedAt) { }
 
+/**
+ * Ends a run that will never report its own end. The caller has already locked the run's job (see 10.14).
+ * Implemented by ingest, which owns the run tables.
+ */
+public interface RunCloser {
+    void endRun(UUID runId, RunStatus status, EndReason reason);
+}
+
+/** Told when a finding that is already active is seen again. Implemented by alerting, which owns the alert. */
+public interface FindingRepeatListener {
+    void onFindingRepeated(Finding finding);
+}
+
 /** Sends one alert message to one channel type (Strategy, chosen by NotificationSenderRegistry). */
 public interface NotificationSender {
     ChannelType channelType();
     DeliveryResult send(NotificationMessage message, ChannelConfig config);
+}
+
+/** Someone changed a setting. Published by the module that owns the setting; audit records it (see 10.13). */
+public record ConfigurationChanged(
+        UUID eventId,
+        Instant occurredAt,
+        String changedBy,
+        ConfigurationType type,      // ENVIRONMENT, JOB, CHANNEL, ROUTE, ROLE_BINDING
+        ChangeKind kind,             // CREATED, UPDATED, DELETED
+        UUID targetId,
+        List<FieldChange> fields,
+        @Nullable String traceId) {
+
+    /** One changed field. For a secret one, before and after are always null: only its name is known. */
+    public record FieldChange(String name, @Nullable String before, @Nullable String after, boolean secret) { }
 }
 ```
 
@@ -198,11 +236,11 @@ CREATE TABLE agent (
     protocol_version   smallint     NOT NULL,
     host               varchar(255),
     attributes         jsonb        NOT NULL,  -- OpenTelemetry resource attributes: service.instance.id, host.name, k8s.pod.name, k8s.node.name, process.pid, service.version
-    status             varchar(16)  NOT NULL CHECK (status IN ('ACTIVE', 'SILENT', 'GONE')),
+    status             varchar(16)  NOT NULL CHECK (status IN ('ACTIVE', 'SILENT', 'GONE')),  -- see §9.5
     clock_skew_ms      integer,
-    registered_at      timestamptz  NOT NULL,
-    last_seen_at       timestamptz  NOT NULL,
-    deregistered_at    timestamptz
+    registered_at      timestamptz  NOT NULL,  -- when it registered as a new or returning instance, see §9.5
+    last_seen_at       timestamptz  NOT NULL,  -- latest poll or registration; the registration runs out 90 s later, see §10.12
+    deregistered_at    timestamptz             -- when it signed off; null if it just stopped reporting
 );
 CREATE INDEX agent_env_status_idx ON agent (environment_id, status);
 CREATE INDEX agent_last_seen_idx  ON agent (last_seen_at) WHERE status = 'ACTIVE';
@@ -240,11 +278,11 @@ CREATE TABLE job (
     alerts_muted_until         timestamptz,
     desired_paused             boolean       NOT NULL,
     desired_schedule_override  varchar(128),
-    desired_state_seq          bigint        NOT NULL,
+    desired_state_seq          bigint        NOT NULL,  -- 0 until someone changes the job in Jobplane, see §10.8
     frequency_class            varchar(8)    NOT NULL CHECK (frequency_class IN ('HIGH', 'NORMAL')),
-    status                     varchar(16)   NOT NULL CHECK (status IN ('ACTIVE', 'STALE', 'REMOVED')),
+    status                     varchar(16)   NOT NULL CHECK (status IN ('ACTIVE', 'STALE', 'REMOVED')),  -- see §9.6
     first_seen_at              timestamptz   NOT NULL,
-    last_reported_at           timestamptz   NOT NULL,
+    last_reported_at           timestamptz   NOT NULL,  -- latest registration or check-in that named this job
     version                    bigint        NOT NULL,
     UNIQUE (service_id, job_key),
     CONSTRAINT job_schedule_shape CHECK (
@@ -266,7 +304,7 @@ CREATE TABLE job_activity (
     consecutive_successes        integer       NOT NULL,
     duplicate_windows            integer       NOT NULL,
     single_windows               integer       NOT NULL,
-    last_expected_checked_at     timestamptz,
+    last_expected_checked_at     timestamptz   NOT NULL,  -- runs due up to this time are no longer checked
     next_check_at                timestamptz,
     reported_next_fire_at        timestamptz,  -- from the framework, when the connector knows it
     last_sampled_at              timestamptz,
@@ -295,7 +333,7 @@ CREATE TABLE agent_job_state (
     interrupted_total  integer       NOT NULL,
     updated_at         timestamptz   NOT NULL,
     PRIMARY KEY (agent_id, job_id)
-);
+) WITH (fillfactor = 70);
 CREATE INDEX agent_job_state_job_idx ON agent_job_state (job_id);
 
 CREATE TABLE run_in_flight (
@@ -373,13 +411,13 @@ CREATE TABLE run_rollup_hour (
     PRIMARY KEY (job_id, bucket)
 ) PARTITION BY RANGE (bucket);                 -- monthly partitions
 
+-- The last batch received from each instance: one row per instance, overwritten by the next batch.
 CREATE TABLE ingest_batch (
-    batch_id      uuid         PRIMARY KEY,
-    agent_id      uuid         NOT NULL,
+    agent_id      uuid         PRIMARY KEY REFERENCES agent (id) ON DELETE CASCADE,
+    batch_seq     bigint       NOT NULL CHECK (batch_seq > 0),
     request_hash  bytea        NOT NULL,       -- SHA-256 of the request body
     received_at   timestamptz  NOT NULL
-);
-CREATE INDEX ingest_batch_received_idx ON ingest_batch (received_at);
+) WITH (fillfactor = 70);
 
 CREATE TABLE command (
     id                   uuid          PRIMARY KEY,
@@ -451,7 +489,7 @@ CREATE TABLE notification_route (
 
 CREATE TABLE notification_delivery (
     id          uuid          PRIMARY KEY,
-    alert_id    uuid          NOT NULL REFERENCES alert (id),
+    alert_id    uuid          NOT NULL REFERENCES alert (id) ON DELETE CASCADE,  -- deleted together with its alert
     channel_id  uuid          NOT NULL REFERENCES notification_channel (id),
     event       varchar(16)   NOT NULL CHECK (event IN ('OPENED', 'RESOLVED')),
     status      varchar(16)   NOT NULL CHECK (status IN ('PENDING', 'SENT', 'FAILED')),
@@ -576,7 +614,8 @@ Common to all `/connect/v1` requests:
       "maxDurationSeconds": 1800,
       "nextFireAt": "2026-12-18T07:00:00Z"
     }
-  ]
+  ],
+  "openRuns": []
 }
 ```
 
@@ -586,7 +625,7 @@ Common to all `/connect/v1` requests:
 {
   "agentId": "0193f2c4-9a11-7b40-8c2d-0f6e5d4c3b2a",
   "pollWaitSeconds": 30,
-  "stateSeq": 1287,
+  "stateSeq": 1201,
   "desiredState": [
     { "jobKey": "com.example.billing.InvoiceJob#closeDay", "paused": false, "scheduleOverride": null, "seq": 1201 }
   ],
@@ -596,6 +635,11 @@ Common to all `/connect/v1` requests:
 ```
 
 Same `instanceId` returns the same `agentId`. An invalid schedule doesn't fail registration: the job is stored with `schedule.kind = NONE` and a warning is returned.
+
+- **How long it lasts:** a registration runs out when the instance hasn't polled for 90 s. It then has to register again, which replaces what both sides know ([§10.12](#1012-registering-again-outages-and-restores)).
+- **`openRuns`:** the IDs of runs this instance has started but not yet reported as finished, so the server knows which runs are still going. It's empty at startup. The Kubernetes agent leaves it out, because it only watches runs.
+- **When the job list changes** while the instance is running, for example because a CronJob or a Quartz job was added, rescheduled or deleted, the connector notices within about a minute and registers again with the new list ([§11.1](#111-connector-core)). A job that was deleted while it was running stays in the list until that run has ended. Schedule changes made through Jobplane don't count, because the list always holds the app's own schedule.
+- **`desiredState`:** only the jobs that someone has changed in Jobplane. The connector never touches the others, so a CronJob that a team suspended itself stays suspended. `stateSeq` is the highest number in the list, or 0.
 
 Instance attributes use OpenTelemetry resource attribute names, so the UI can show "billing-api · billing-api-7f9c-x2k4p on node-3" and build links to the same pod's traces and logs. At most 32 attributes, values up to 256 characters, all as strings. `host.name` is required; the rest are optional.
 
@@ -607,7 +651,7 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 
 ```json
 {
-  "batchId": "0193f2c5-0001-7000-8000-00000000a001",
+  "batchSeq": 1842,
   "agentId": "0193f2c4-9a11-7b40-8c2d-0f6e5d4c3b2a",
   "events": [
     { "type": "RUN_STARTED", "runId": "0193f2c5-1111-7000-8000-000000000001",
@@ -627,7 +671,13 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 }
 ```
 
-`202 Accepted`: `{ "accepted": 4, "rejected": [ { "index": 4, "code": "UNKNOWN_SERVICE", "message": "…" } ], "reRegister": false }`. A repeated `batchId` with the same body returns `202 { "duplicate": true }`. The same `batchId` with a different body returns `422 IDEMPOTENCY_KEY_REUSED`.
+`202 Accepted`: `{ "accepted": 4, "rejected": [ { "index": 4, "code": "UNKNOWN_SERVICE", "message": "…" } ], "reRegister": false }`. A repeated `batchSeq` with the same body returns `202 { "duplicate": true }`. The same `batchSeq` with a different body returns `422 IDEMPOTENCY_KEY_REUSED`, and a lower one returns `409 BATCH_OUT_OF_ORDER`.
+
+**Numbering:** an instance counts its batches 1, 2, 3 and so on, and starts the next one only when it's done with the last. So the server remembers just the last number of each instance, not every batch it ever received. Numbers can be skipped but never go back. Every process registers with an `instanceId` of its own, so two processes never share a count.
+
+**Answers:** what a connector does with each of them, and when it gives up on a batch, is in [§11.1](#111-connector-core).
+
+`reRegister` is `true` when the connector has to register again: its registration ran out, it's ahead of the database, or it reported on a job it hasn't registered. An instance the server doesn't know gets `404 AGENT_NOT_FOUND` instead, and nothing is stored ([§10.12](#1012-registering-again-outages-and-restores)).
 
 | Event | Required fields | Notes |
 |---|---|---|
@@ -639,7 +689,7 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 
 ### 6.3 Polls
 
-`POST /connect/v1/agents/{agentId}/polls` (scope `CONTROL`). Body: `{ "sinceSeq": 1287, "waitSeconds": 30, "maxCommands": 5 }`.
+`POST /connect/v1/agents/{agentId}/polls` (scope `CONTROL`). Body: `{ "sinceSeq": 1201, "waitSeconds": 30, "maxCommands": 5 }`.
 
 `200 OK` when there is something to do, otherwise `204 No Content` after the wait:
 
@@ -657,7 +707,7 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 }
 ```
 
-`404 AGENT_NOT_FOUND` tells the connector to register again.
+`404 AGENT_NOT_FOUND` tells the connector to register again. The server sends it when it doesn't know the instance or hasn't heard from it for 90 s ([§10.12](#1012-registering-again-outages-and-restores)).
 
 ### 6.4 Command result, run log, deregistration
 
@@ -665,7 +715,7 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 |---|---|---|
 | `PUT /connect/v1/commands/{commandId}/result` (`CONTROL`) | `{ "status": "SUCCEEDED" \| "FAILED" \| "REJECTED", "message": "…", "runId": "…" }` | `200`; same result again: `200`; different result after completion: `409 COMMAND_ALREADY_COMPLETED`; not claimed by this agent: `404` |
 | `PUT /connect/v1/runs/{runId}/log` (`INGEST`) | `{ "startedAt": "…", "content": "…", "truncated": true }` | `204`; over 64 KB: `413` |
-| `DELETE /connect/v1/agents/{agentId}` (`INGEST` or `CONTROL`) | None | `204`, also when already gone |
+| `DELETE /connect/v1/agents/{agentId}` (`INGEST` or `CONTROL`) | None | `204`, also when already gone. The instance has signed off and is `GONE` at once ([§9.5](#95-instance)) |
 
 ### 6.5 Check-ins
 
@@ -710,9 +760,10 @@ Base path `/api/v1`. JSON, camelCase, UPPER_SNAKE enums. OpenAPI is generated by
 
 | Method and path | Request | Response | Errors |
 |---|---|---|---|
-| `GET /jobs` | filters: `environment`, `service`, `health`, `status`, `q` | `Page<JobSummaryResponse>` | |
+| `GET /jobs` | filters: `environment`, `service`, `health`, `status`, `q`. Removed jobs are listed only with `status=REMOVED` | `Page<JobSummaryResponse>` | |
 | `GET /jobs/{id}` | | `JobDetailResponse` | `404` |
 | `PATCH /jobs/{id}` | `JobSettingsRequest` | `JobDetailResponse` | `400`, `404` |
+| `DELETE /jobs/{id}` | None. Says that the job is gone for good; its history stays ([§9.6](#96-job)) | `204` (also when already removed) | `404`, `409 JOB_IN_USE` |
 | `GET /jobs/{id}/desired-state` | | `DesiredStateResponse` (with convergence) | `404` |
 | `PUT /jobs/{id}/desired-state` | `DesiredStateRequest`, `If-Match` | `DesiredStateResponse` | `409 CAPABILITY_NOT_SUPPORTED`, `412`, `422 INVALID_SCHEDULE`, `428` |
 | `POST /jobs/{id}/commands` | `CommandRequest`, `Idempotency-Key` | `202 CommandResponse` (`200` on replay) | `409 CAPABILITY_NOT_SUPPORTED`, `409 NO_LIVE_AGENT`, `409 INSTANCE_NOT_AVAILABLE`, `409 RUN_IN_PROGRESS`, `422 IDEMPOTENCY_KEY_REUSED` |
@@ -746,8 +797,8 @@ public record DesiredStateResponse(UUID jobId, boolean paused, @Nullable String 
 public record CommandRequest(@NotNull CommandType type, @Nullable UUID targetRunId, @Nullable UUID targetAgentId) { }
 
 public record JobInstanceResponse(UUID agentId, String shortId, String host, Map<String, String> attributes,
-        AgentStatus state, Instant lastSeenAt, Set<Capability> capabilities, boolean desiredStateApplied,
-        @Nullable RunningRun runningNow, @Nullable LastRun lastRun, InstanceCounts counts) {
+        AgentStatus state, Instant lastSeenAt, @Nullable Instant deregisteredAt, Set<Capability> capabilities,
+        boolean desiredStateApplied, @Nullable RunningRun runningNow, @Nullable LastRun lastRun, InstanceCounts counts) {
     public record RunningRun(UUID runId, Instant startedAt, Duration runningFor, TriggerType trigger) { }
     public record LastRun(UUID runId, RunStatus status, @Nullable EndReason endReason, Instant startedAt,
             @Nullable Instant finishedAt) { }
@@ -790,15 +841,20 @@ One `@RestControllerAdvice` in `shared.exception` turns every error into RFC 945
 | `NoLiveAgentException` | 409 | `NO_LIVE_AGENT` |
 | `RunInProgressException` | 409 | `RUN_IN_PROGRESS` |
 | `InstanceNotAvailableException` (chosen instance not active, or it doesn't report the job) | 409 | `INSTANCE_NOT_AVAILABLE` |
+| `JobInUseException` (removing a job that a live instance still has) | 409 | `JOB_IN_USE` |
 | `InvalidStateTransitionException` | 409 | `INVALID_TRANSITION`, `COMMAND_ALREADY_COMPLETED` |
+| `BatchOutOfOrderException` (a later batch of this instance is already stored) | 409 | `BATCH_OUT_OF_ORDER` |
 | `VersionMismatchException` | 412 | `PRECONDITION_FAILED` |
 | `PayloadTooLargeException` | 413 | `PAYLOAD_TOO_LARGE` |
 | `IdempotencyKeyReusedException` | 422 | `IDEMPOTENCY_KEY_REUSED` |
 | `InvalidScheduleException` | 422 | `INVALID_SCHEDULE` |
 | Missing `If-Match` | 428 | `PRECONDITION_REQUIRED` |
 | `RequestNotPermitted` (rate limit) | 429 + `Retry-After` | `RATE_LIMITED` |
-| `DataAccessResourceFailureException` | 503 + `Retry-After` | `SERVICE_UNAVAILABLE` |
+| `DataAccessResourceFailureException`, `QueryTimeoutException`, `CannotCreateTransactionException` (the database can't be reached or is too slow) | 503 + `Retry-After` | `SERVICE_UNAVAILABLE` |
+| `PessimisticLockingFailureException` (a deadlock that three tries didn't get past, [§10.14](#1014-lock-order-and-deadlocks)) | 503 + `Retry-After` | `SERVICE_UNAVAILABLE` |
 | Anything else | 500 | `INTERNAL_ERROR` (no message, no stack trace; logged at error with the trace ID) |
+
+**`503` and `500` mean different things to a connector.** It sends a batch again for as long as the answer is `503`, but drops it after ten answers of `500` ([§11.1](#111-connector-core)). So every problem that can go away by itself has to end as a `503`. `CannotCreateTransactionException` is easy to miss: it isn't a `DataAccessException`, but it's what a database outage looks like at the start of a transaction.
 
 ## 9. State machines
 
@@ -827,7 +883,7 @@ stateDiagram-v2
 | `SUCCEEDED` | Finished without error | |
 | `FAILED` | The job itself failed, or was killed by the platform | `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT` |
 | `INTERRUPTED` | Stopped from outside while healthy: the instance shut down, or someone cancelled the run | `SHUTDOWN`, `CANCELLED` |
-| `LOST` | No outcome known: the instance stopped reporting mid-run (crash, out-of-memory kill, network loss), or a check-in never finished | `INSTANCE_SILENT`, `NO_REPORT` |
+| `LOST` | No outcome known: the instance stopped reporting mid-run (crash, out-of-memory kill, network loss), the report of the run's end was lost, or a check-in never finished | `INSTANCE_SILENT`, `NO_REPORT` |
 | `SKIPPED` | Not run because the job was paused | |
 
 A `RUN_FINISHED` that arrives before its `RUN_STARTED` creates the terminal row directly. A late `RUN_STARTED` never overwrites a terminal status. A late report on a `LOST` run replaces `LOST` with the real outcome. `FAILED_RUN` counts `FAILED` and `LOST` runs as failures; `INTERRUPTED` runs don't count, so deploys and cancels don't raise alerts.
@@ -861,7 +917,83 @@ A finding that returns after resolution opens a new alert. Manual resolution of 
 
 ### 9.4 Desired-state convergence
 
-For each job, convergence is computed from `agent_job_state` rows of `ACTIVE` agents: an instance has applied the state when `applied_state_seq >= job.desired_state_seq` and its actual values match. If an instance applied a sequence but later reports different actual values twice in a row, its reason is "reverted by another controller" ([HLD §13](02-high-level-design.md#13-gitops-interplay)).
+For each job, convergence is computed from `agent_job_state` rows of `ACTIVE` agents: an instance has applied the state when `applied_state_seq = job.desired_state_seq` and its actual values match. A job that nobody has changed in Jobplane has number 0 and nothing to apply. A higher `applied_state_seq` means the database lost that change, so the instance isn't up to date and has to register again ([§10.12](#1012-registering-again-outages-and-restores)). If an instance applied a sequence but later reports different actual values twice in a row, its reason is "reverted by another controller" ([HLD §13](02-high-level-design.md#13-gitops-interplay)).
+
+### 9.5 Instance
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE: registers
+    ACTIVE --> SILENT: no contact for 90 s
+    ACTIVE --> GONE: signs off
+    SILENT --> ACTIVE: registers again
+    SILENT --> GONE: signs off, or silent for 24 h
+    GONE --> ACTIVE: registers again
+    GONE --> [*]: deleted after 7 days
+```
+
+| Status | Meaning |
+|---|---|
+| `ACTIVE` | Registered, and in contact during the last 90 s. Only these count as *live*: as copies of a job, for taking commands, and for showing whether a setting has been applied |
+| `SILENT` | Not heard from for 90 s, because it crashed, hangs or lost its network. The runs it was executing end as `LOST` ([§10.7](#107-agent-liveness-and-silent-services)) |
+| `GONE` | Treated as finished, for one of two reasons: its app shut down and it signed off (`deregistered_at` is set), or it stayed silent for 24 hours (`deregistered_at` is null). The Instances tab shows which |
+
+**A clean shutdown goes straight to `GONE`,** never through `SILENT`. `DELETE /connect/v1/agents/{agentId}` does two things in one transaction, in this order ([§10.14](#1014-lock-order-and-deadlocks)):
+
+1. It sets `status = 'GONE'` and `deregistered_at = now`.
+2. It ends the runs that the connector didn't report as finished, as `INTERRUPTED` (`SHUTDOWN`). Runs that a Kubernetes agent only watches stay in flight, because their pods keep running.
+
+After that the instance is treated like one whose registration ran out ([§10.12](#1012-registering-again-outages-and-restores)), and a poll it left open can't claim a command any more ([§10.9](#109-command-claim-and-expiry)). Registering again makes it `ACTIVE`, clears `deregistered_at` and sets `registered_at` to now.
+
+A live instance that only sends a changed job list keeps its `registered_at`. The check for missed runs counts from it ([§10.5](#105-missed-runs)), so an app that changes its jobs all the time would otherwise never be reported.
+
+### 9.6 Job
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE: registered, or first check-in
+    ACTIVE --> STALE: no instance has it any more
+    STALE --> ACTIVE: reported again
+    ACTIVE --> REMOVED: an operator removes it
+    STALE --> REMOVED: an operator removes it
+    REMOVED --> ACTIVE: reported again
+```
+
+| Status | Meaning | Checked for missed runs |
+|---|---|---|
+| `ACTIVE` | An instance has it, or a script checks in for it | Yes |
+| `STALE` | No instance heard from in the last 24 hours has it. A check-in job never becomes stale, because it doesn't belong to an instance | Yes |
+| `REMOVED` | An operator said that it's gone for good (`DELETE /api/v1/jobs/{id}`) | No |
+
+**Why a stale job is still checked.** Jobplane can't know whether a job disappeared on purpose. If a release drops a monthly job by accident, nothing runs at the end of the month, and that's exactly what `MISSED_RUN` is for. The alert says that no instance has the job any more, so whoever gets it can fix the release or remove the job. The price is one alert for a job that was dropped or renamed on purpose, unless someone removes it before it's due again.
+
+**Removing a job:**
+
+- **Only when no live instance has it.** Otherwise the answer is `409 JOB_IN_USE`: take the job out of the app first, or pause it. The server locks the job's row before it looks for instances, so a registration at the same moment can't be missed.
+- **Its alerts close.** `catalog` publishes `JobRemoved`. If the job is still removed when that event is handled, `detection` clears its findings and sets its `next_check_at` to null, so the evaluator no longer picks it up. Without that condition, a late event could switch off the checks of a job that has come back. If the service has no other job left that needs an instance, `SERVICE_SILENT` clears too, so a retired service doesn't keep an alert open.
+- **Its history stays,** and so do its settings. The job list leaves it out.
+- **It comes back by itself** when an instance registers it or a script checks in for it again. It keeps the settings it had, including a pause, and is checked from that moment on, like a new job ([§10.5](#105-missed-runs)).
+
+Becoming stale is an hourly step in `maintenance`, which asks `catalog` to run it:
+
+```sql
+WITH unused AS (
+    SELECT j.id
+    FROM job j
+    WHERE j.status = 'ACTIVE' AND j.source_type <> 'CHECKIN'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM agent_job_state s
+          JOIN agent a ON a.id = s.agent_id
+          WHERE s.job_id = j.id AND a.last_seen_at > :now - make_interval(secs => :goneAfterSeconds))
+    FOR NO KEY UPDATE OF j SKIP LOCKED -- leaves out a job that's being registered right now
+)
+UPDATE job j
+SET status = 'STALE', version = j.version + 1
+FROM unused
+WHERE j.id = unused.id
+RETURNING j.id;                        -- one JobStale event for each
+```
 
 ## 10. Algorithms
 
@@ -869,25 +1001,33 @@ For each job, convergence is computed from `agent_job_state` rows of `ACTIVE` ag
 
 ```text
 handle(principal, request):
-    require agent belongs to principal.environment (else 404)
+    require agent belongs to principal.environment (else 404 AGENT_NOT_FOUND)
     enforce size limits (413), protocol version (400)
-    in one transaction:
-        claimed = INSERT INTO ingest_batch ... ON CONFLICT (batch_id) DO NOTHING
+    in one transaction, tried again after a deadlock:               -- §10.14
+        claimed = store batchSeq if it's higher than the last one   -- statement below
         if not claimed:
+            if stored batchSeq > request batchSeq: return 409 BATCH_OUT_OF_ORDER
             return stored hash == request hash ? 202 {duplicate} : 422 IDEMPOTENCY_KEY_REUSED
         jobs = one query: agent_job_state JOIN job for this agent, keyed by jobKey
+        for each SERVICE_TOPOLOGY event, by service name: update service.max_replicas_hint, replicas_hint_at
+        JobLocks.lock(the jobs in the batch + the representatives of their work groups)              -- §10.14
+        activity = the job_activity rows of the batch's jobs        -- read once they're locked
         acc = new RollupAccumulator()
         inst = new InstanceAccumulator()                            -- per (agent, job): last run and counters
-        for each event, in order:
+        reRegister = the agent's registration ran out               -- §10.12
+        for each other event, in order:
+            if it names a job that isn't in jobs: reject it (UNKNOWN_JOB); reRegister = true; next event
             RUN_STARTED:
-                INSERT run_in_flight ON CONFLICT DO NOTHING
+                INSERT run_in_flight ON CONFLICT (run_id) DO UPDATE SET agent_id   -- a standby takes over the runs it watches
                 if job.frequencyClass == NORMAL: upsert run (status RUNNING, kept_because ALWAYS)
                 update job_activity.last_started_at, and last_scheduled_activity_at when trigger is SCHEDULE
                 inst.started(agent, job, runId, startedAt)
                 detection.onRunStarted(signal)                      -- §10.3, recovery of MISSED_RUN
             RUN_FINISHED:
-                DELETE FROM run_in_flight WHERE run_id = ? RETURNING *
+                open = DELETE FROM run_in_flight WHERE run_id = ? RETURNING *
                 keep = samplingPolicy.decide(job, activity, event)  -- §10.2
+                if open is empty and the run already has a row:     -- the server has ended it, for example as LOST
+                    keep = that row's kept_because
                 (firstTerminal, previous) = keep.isPresent()
                         ? upsertRun(event, keep)                    -- first move to SUCCEEDED, FAILED or INTERRUPTED
                         : (true, none)                              -- HIGH jobs: batch idempotency already applied
@@ -902,16 +1042,27 @@ handle(principal, request):
                 else: detection.onMisfire(signal)                   -- raises MISSED_RUN immediately
             JOB_STATE:
                 upsert agent_job_state actual values and applied_state_seq; set reported_next_fire_at
-            SERVICE_TOPOLOGY:
-                update service.max_replicas_hint, replicas_hint_at
+                if appliedSeq > job.desired_state_seq: reRegister = true    -- the database lost that change
         rollupRepository.upsertAll(acc)                             -- one statement per (job, minute)
         instanceRepository.applyAll(inst)                           -- one update per (agent, job), not per run
-    return 202 {accepted, rejected}
+    return 202 {accepted, rejected, reRegister}
 ```
+
+Claiming a batch:
+
+```sql
+INSERT INTO ingest_batch AS b (agent_id, batch_seq, request_hash, received_at)
+VALUES (:agentId, :batchSeq, :requestHash, :now)
+ON CONFLICT (agent_id) DO UPDATE SET
+    batch_seq = EXCLUDED.batch_seq, request_hash = EXCLUDED.request_hash, received_at = EXCLUDED.received_at
+WHERE b.batch_seq < EXCLUDED.batch_seq;        -- no row changed: this batch or a later one is already stored
+```
+
+If the same batch arrives twice at the same moment, the second one waits here until the first is saved, then counts as a repeat.
 
 `acc.moveFromLost` subtracts one from `lost` and adds the run to its real outcome in the same minute bucket, so a run reported late is counted once. Lost runs have no known duration, so they stay out of the histogram until a late report supplies one.
 
-Rollups count each run once: `NORMAL` runs through the run row's first terminal transition, `HIGH` runs through batch idempotency. In-app connectors never replay history. The Kubernetes watcher replays Jobs after a restart, but CronJobs are always `NORMAL` (their minimum period is one minute), so replays hit the run-row check.
+Rollups count each run once: `NORMAL` runs through the run row's first terminal transition, `HIGH` runs through batch idempotency. A `HIGH` run that the server has already ended has a row as well, so a late report for it goes through that row and is moved, not counted again. In-app connectors never replay history. The Kubernetes watcher replays Jobs after a restart, but CronJobs are always `NORMAL` (their minimum period is one minute), so replays hit the run-row check.
 
 Run upsert:
 
@@ -974,11 +1125,9 @@ decide(job, activity, finished) -> Optional<KeptBecause>:
 
 Jobplane detects double runs and never provides the lock that prevents them ([ADR-012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md)). Jobs with `concurrency = ALLOWED` are left out of every check below.
 
-**Detection (`DUPLICATE_RUN`).** Runs inside the ingest transaction for `RUN_STARTED` events with `trigger = SCHEDULE`. The scope is the job, or its work group when it has a work key:
+**Detection (`DUPLICATE_RUN`).** Runs inside the ingest transaction for `RUN_STARTED` events with `trigger = SCHEDULE`. It counts the recent starts of the job, or of its whole work group when it has a work key:
 
 ```sql
--- scopeKey is 'job:<jobId>', or 'work:<environmentId>:<workKey>' for a work group
-SELECT pg_advisory_xact_lock(hashtextextended(:scopeKey, 0));
 UPDATE agent_job_state SET last_started_at = :startedAt WHERE agent_id = :agentId AND job_id = :jobId;
 SELECT count(*)
 FROM agent_job_state s
@@ -995,7 +1144,7 @@ WHERE s.last_started_at >= :startedAt - make_interval(secs => :windowSeconds)
 - **Count of 1:** reset `duplicate_windows` and increment `single_windows`. Clear at 3.
 - **Where the alert goes:** for a work group, on the group's representative job (earliest `first_seen_at`, then lowest ID), with the jobs and agents involved in its details, so one problem gives one alert.
 
-The advisory lock serializes concurrent batches from two agents for the same scope, so neither misses the other's start. A pod that lost a ShedLock lock reports no start at all ([§11.2](#112-spring-boot-starter)), so a working lock never causes a false alarm.
+The batch has already locked the job and its group's representative ([§10.14](#1014-lock-order-and-deadlocks)). So starts of the same job, or of two jobs in one group, are counted one after the other, and neither misses the other. A pod that lost a ShedLock lock reports no start at all ([§11.2](#112-spring-boot-starter)), so a working lock never causes a false alarm.
 
 **Risk (`DUPLICATE_RISK`).** `DuplicateRiskRule` runs at registration (for every job of the registering service) and in the evaluator:
 
@@ -1010,7 +1159,7 @@ risk(job):
     return (jobRisk or groupRisk) ? Raise(DUPLICATE_RISK, copies, replicas, group) : Clear
 ```
 
-Because registration runs the rule, a nightly job registered by three copies with no lock is flagged within seconds of startup, long before 02:00.
+Because registration runs the rule, a nightly job registered by three copies with no lock is flagged within seconds of startup, long before 02:00. Registrations of one service run one after another ([§10.14](#1014-lock-order-and-deadlocks)), so copies that start in the same second still see each other.
 
 **Lock settings (`GUARD_MISCONFIGURED`).** `GuardSettingsRule` runs at registration and nightly after `DurationLearner`, for jobs whose guard is `SHEDLOCK`:
 
@@ -1049,7 +1198,7 @@ Every replica runs the loop every `detection.tick` (5 s):
 SELECT a.job_id
 FROM job_activity a
 JOIN job j ON j.id = a.job_id
-WHERE a.next_check_at <= :now AND j.status = 'ACTIVE'
+WHERE a.next_check_at <= :now AND j.status <> 'REMOVED'
 ORDER BY a.next_check_at
 LIMIT :batchSize
 FOR UPDATE OF a SKIP LOCKED;
@@ -1057,21 +1206,25 @@ FOR UPDATE OF a SKIP LOCKED;
 
 For each claimed job, in the same short transaction:
 
-1. Skip the job if its service is silent.
+1. Skip the job in two cases. Check-in jobs are never skipped, because they don't need an instance.
+   - **The service has instances, but none is live.** Either `SERVICE_SILENT` covers all its jobs, or that's decided within about 2 minutes ([§10.7](#107-agent-liveness-and-silent-services)).
+   - **Other instances are live, but the last one that had this job signed off less than 2 minutes ago.** That's a deploy that stops the old copy before it starts the new one. The job is checked again when the 2 minutes are up.
 2. Run the time-driven rules (`MissedRunRule`, `DuplicateRiskRule`).
 3. Pass each outcome to `FindingTransitionService`.
 4. Write the new `next_check_at`.
 
 The loop repeats while full batches come back, for at most 2 s per tick. Replicas never see the same job twice in one pass.
 
-`FindingTransitionService` compares the outcome with `active_findings`. It publishes `FindingRaised` or `FindingCleared` (persisted Modulith events) only when the set changes. Repeats only bump `alert.occurrences` through a lightweight call.
+`FindingTransitionService` compares the outcome with `active_findings`. It publishes `FindingRaised` or `FindingCleared` (persisted Modulith events) only when the set changes. A finding that's still there publishes nothing. Instead, `FindingRepeatListener` adds one to the alert's `occurrences`, or opens a new alert if someone resolved the last one by hand ([§9.3](#93-alert)).
+
+**Waiting after a start or an outage.** A replica runs this loop, the two scanners ([§10.6](#106-overruns-and-lost-runs), [§10.7](#107-agent-liveness-and-silent-services)) and the step that marks jobs stale ([§9.6](#96-job)) only after it has reached the database for `agent-silent-after` (90 s) without a failure. Connectors use that time to reconnect, register again and send what they buffered. Without the wait, every instance would look silent after an outage, every job that ran during it would look missed, and after a whole day every job would look stale.
 
 ### 10.5 Missed runs
 
 Cron jobs:
 
 ```text
-if job paused (desired, or actual on every instance): clear MISSED_RUN; next_check_at = now + 1 min; return
+if job paused (desired, or actual on every live instance and there is at least one): clear MISSED_RUN; next_check_at = now + 1 min; return
 lookback = now - grace
 T = reportedNextFireAt if present and <= lookback, else calc.lastExpectedAtOrBefore(lookback)
 if T empty or T <= lastExpectedCheckedAt:
@@ -1083,24 +1236,31 @@ next_check_at = calc.nextExpectedAfter(T) + grace
 return accounted ? NoChange : Raise(MISSED_RUN, expectedAt = T)
 ```
 
-After Jobplane itself has been down, only the most recent expected start is checked, so an outage of Jobplane doesn't cause a burst of alerts.
+After Jobplane itself has been down, the checks first wait for connectors to send what they buffered ([§10.4](#104-evaluator-loop)). Then only the most recent expected start is checked, so an outage of Jobplane doesn't cause a burst of alerts.
 
 Interval jobs:
 
 ```text
 if a run of this job is in flight: next_check_at = now + interval; return NoChange
-anchor = (FIXED_DELAY ? lastFinishedAt : lastScheduledActivityAt) ?? earliest registered_at of the job's live agents
+anchor = the latest of these that exist: (FIXED_DELAY ? lastFinishedAt : lastScheduledActivityAt),
+         earliest registered_at of the job's live agents, lastExpectedCheckedAt
 deadline = anchor + interval + grace
 if now < deadline: next_check_at = deadline; return NoChange
 next_check_at = now + max(interval, 30 s)
 return Raise(MISSED_RUN, lastActivity = anchor)
 ```
 
+Counting from the registration as well gives an app that has just restarted time for its first run.
+
+**Where the checks start.** When a job is first reported, when a removed job comes back, and when a silent service returns, `last_expected_checked_at` is set to now and `next_check_at` to now + grace. Runs that were due before that never count as missed.
+
 `RecoveryRule` clears `MISSED_RUN` on the next scheduled `RUN_STARTED`.
+
+Stale jobs are checked like any other. When no live instance has the job any more, the finding says so, so the alert can suggest removing the job ([§9.6](#96-job)).
 
 ### 10.6 Overruns and lost runs
 
-`OverrunScanner` runs every 15 s, claiming `run_in_flight` rows in batches with `FOR UPDATE SKIP LOCKED`:
+`OverrunScanner` runs every 15 s. It reads the runs in progress without locking them and picks those that are over a limit. For each one, in a short transaction, it locks the job (`SKIP LOCKED`), reads the run again in case it has just ended, and acts:
 
 ```text
 effectiveMax = job.maxDurationSeconds
@@ -1111,33 +1271,47 @@ if the run has no agent (a check-in) and age > (effectiveMax != null ? max(10 * 
     endRun(run, LOST, NO_REPORT)
 ```
 
-`RecoveryRule` clears `OVERRUN` when the run finishes or is ended. Runs that belong to an agent end as soon as that agent goes silent or deregisters ([§10.7](#107-agent-liveness-and-silent-services)), not after a time limit, so a crash shows up within about 90 s.
+It locks the job before it touches the run, because a run report does the same. The other way round, the two could block each other ([§10.14](#1014-lock-order-and-deadlocks)).
 
-`endRun(run, status, reason)` is shared by both paths, in one transaction: delete the in-flight row; upsert the run row (always kept, `kept_because = FAILURE`); add it to the minute summary (`lost` or `interrupted`); update the instance's last run and counters in `agent_job_state`; update `job_activity`; call `detection.onRunFinished` so `FAILED_RUN` counts a lost run and `OVERRUN` clears.
+`RecoveryRule` clears `OVERRUN` when the run finishes or is ended. Runs that an agent executes itself end as soon as that agent goes silent or signs off ([§10.7](#107-agent-liveness-and-silent-services)), not after a time limit, so a crash shows up within about 90 s.
+
+`endRun(run, status, reason)` is how the server ends a run that didn't report its own end. It's the `RunCloser` interface: the scanners in `detection` call it, and `RunEndService` in `ingest` does the work, because `ingest` owns the run tables ([§3](#3-server-package-structure)). It runs in the caller's transaction, after the caller has locked the run's job. If the in-flight row is already gone, the run has reported its own end, and nothing happens. Otherwise: delete the in-flight row; upsert the run row (always kept, `kept_because = FAILURE`); add it to the minute summary (`lost` or `interrupted`); update the instance's last run and counters in `agent_job_state`; update `job_activity`; call `detection.onRunFinished` so `FAILED_RUN` counts a lost run and `OVERRUN` clears.
 
 ### 10.7 Agent liveness and silent services
 
 `AgentLivenessScanner` runs every 15 s:
 
 ```sql
-UPDATE agent SET status = 'SILENT'
-WHERE status = 'ACTIVE' AND last_seen_at < :now - make_interval(secs => :silentAfterSeconds)
-RETURNING id;
+WITH unheard AS (
+    SELECT id
+    FROM agent
+    WHERE status = 'ACTIVE' AND last_seen_at < :now - make_interval(secs => :silentAfterSeconds)
+    ORDER BY id
+    LIMIT 50
+    FOR NO KEY UPDATE SKIP LOCKED
+)
+UPDATE agent a SET status = 'SILENT'
+FROM unheard
+WHERE a.id = unheard.id
+RETURNING a.id;
 ```
 
-- **Runs on a silent instance:** in the same transaction, every in-flight run of each newly silent agent ends with `endRun(run, LOST, INSTANCE_SILENT)`. This applies only to agents that execute their jobs themselves (the Spring starter, `jobplane-connector-core` users, `jobctl`). Runs observed by the Kubernetes watcher stay in flight while it is silent, because their pods are probably still running; when the watcher returns, its informers report the real outcome.
-- **Runs on a deregistered instance:** `DELETE /connect/v1/agents/{agentId}` ends any in-flight run the connector didn't report with `endRun(run, INTERRUPTED, SHUTDOWN)`.
-- **Pinned commands:** `PENDING` commands whose `target_agent_id` went silent or deregistered become `EXPIRED` with "target instance unavailable".
-- **Gone:** agents silent for more than 24 hours become `GONE`. Gone agents (and their `agent_job_state` rows) are deleted after `retention.gone-agents` (7 days); run rows keep their `agent_id` and `host`, so history still names the instance.
-- **Silent service:** a service becomes silent when it has had an agent in the last 24 hours, none of its agents is `ACTIVE`, and the latest graceful deregistration is more than 2 minutes old. The scanner then sets `service_activity.silent_since` and raises `SERVICE_SILENT`.
-- **Recovery:** when an agent of the service registers or polls again, `AgentSignalHandler.onAgentActive` clears the finding. It also sets `next_check_at = now + grace` for the service's jobs, so the gap doesn't raise stale missed-run alerts.
+The update runs in `catalog`, which owns the `agent` table, and returns the newly silent agents to the scanner. It's repeated, each time in a new transaction, until none are left. So even when a whole cluster drops off the network, the locks are held only briefly.
+
+- **Runs on a silent instance:** in the same transaction, the scanner locks the jobs that the newly silent agents were running ([§10.14](#1014-lock-order-and-deadlocks)) and ends each of those runs with `endRun(run, LOST, INSTANCE_SILENT)`. This applies only to agents that execute their jobs themselves (the Spring starter, `jobplane-connector-core` users, `jobctl`). Runs observed by the Kubernetes watcher stay in flight while it is silent, because their pods are probably still running; when the watcher returns, its informers report the real outcome.
+- **Runs on an instance that signs off:** `DELETE /connect/v1/agents/{agentId}` ends any in-flight run the connector didn't report with `endRun(run, INTERRUPTED, SHUTDOWN)`. Here too, the runs that a Kubernetes agent only watches stay in flight. When its standby takes over, it reports them again under the same run IDs and becomes their agent ([§10.1](#101-event-batch-ingest)).
+- **Pinned commands** for an instance that's no longer active expire in `control`'s own sweep ([§10.9](#109-command-claim-and-expiry)).
+- **Gone:** an agent becomes `GONE` at once when it signs off, or after 24 hours of silence ([§9.5](#95-instance)). Gone agents (and their `agent_job_state` and `ingest_batch` rows) are deleted after `retention.gone-agents` (7 days); run rows keep their `agent_id` and `host`, so history still names the instance.
+- **Silent service:** a service becomes silent when it has agents but none is `ACTIVE`, the latest sign-off is more than 2 minutes old, and at least one of its jobs that need an instance hasn't been removed ([§9.6](#96-job)). Check-in jobs don't need one. The scanner then sets `service_activity.silent_since` and raises `SERVICE_SILENT`, in a transaction of its own.
+- **Recovery:** a silent instance becomes `ACTIVE` only by registering again ([§10.12](#1012-registering-again-outages-and-restores)). If its service was silent, `AgentSignalHandler.onAgentRegistered` clears the finding, and sets `last_expected_checked_at = now` and `next_check_at = now + grace` for the service's jobs, so the gap doesn't raise stale missed-run alerts.
 - **Heartbeat writes:** polls update `last_seen_at` at most once every 15 s per agent.
 
 ### 10.8 Long-poll and LISTEN/NOTIFY
 
 ```text
 poll(agentId, sinceSeq, wait):
-    touch agent (throttled)
+    if agent unknown, signed off, or its registration ran out: return 404 AGENT_NOT_FOUND      -- §10.12
+    touch agent (throttled)                      -- keeps the registration valid
     result = tryCollect(agentId, sinceSeq)       -- desired-state changes + claimed commands, one transaction
     if result not empty: return 200 result
     waiter = registry.register(agentId, sinceSeq, jobIdsOf(agentId), DeferredResult(timeout = wait))
@@ -1165,6 +1339,22 @@ WHERE s.agent_id = :agentId AND j.desired_state_seq > :sinceSeq
 ORDER BY j.desired_state_seq;
 ```
 
+The response's `stateSeq` is the highest number in this result, or the `sinceSeq` it was sent when there are only commands. The connector sends it as its next `sinceSeq`.
+
+**Numbers become visible in order.** A sequence hands out a number when it's asked, not when the transaction commits. If change 10 committed after change 11, an instance that had already seen 11 would never ask for 10. So every change takes a lock before it takes its number, and keeps the lock until it commits:
+
+```sql
+SELECT pg_advisory_xact_lock(7301002);
+UPDATE job
+SET desired_paused = :paused, desired_schedule_override = :scheduleOverride,
+    desired_state_seq = nextval('desired_state_seq'), version = version + 1
+WHERE id = :jobId AND desired_state_seq = :expectedSeq;   -- the number the client sent in If-Match
+```
+
+`If-Match` is compared with this number, not with the row's `version`. The version covers the whole row, including what apps report about the job (`last_reported_at`, for example), so a registration at the wrong moment could get a change turned down although nobody else had touched the settings.
+
+These changes are rare and short, so the wait is normally a few milliseconds. New jobs start at 0 and don't need the lock.
+
 On graceful shutdown, every waiter completes with `204` so agents reconnect to another replica.
 
 ### 10.9 Command claim and expiry
@@ -1174,6 +1364,7 @@ WITH claimable AS (
     SELECT c.id
     FROM command c
     JOIN agent_job_state s ON s.job_id = c.job_id AND s.agent_id = :agentId
+    JOIN agent a           ON a.id = s.agent_id AND a.deregistered_at IS NULL
     WHERE c.status = 'PENDING'
       AND c.expires_at > :now
       AND (c.target_agent_id IS NULL OR (c.target_agent_id = :agentId AND 'TARGETED_TRIGGER' = ANY (s.capabilities)))
@@ -1194,9 +1385,12 @@ RETURNING c.*;
 
 A pinned command (`target_agent_id` set) is checked when it is created: the instance must be `ACTIVE`, report the job, and declare `TARGETED_TRIGGER`, otherwise the request fails with `409 INSTANCE_NOT_AVAILABLE` or `409 CAPABILITY_NOT_SUPPORTED`. Only that instance can claim it.
 
-A sweep every 15 s:
+An instance that has signed off can't claim anything, not even through a long-poll it left open. Otherwise a run-now could go to an app that has already shut down, and end as `UNKNOWN`. A command that isn't pinned waits for the instance that replaces it.
+
+A sweep every 15 s, which leaves out commands that are being claimed or answered at that moment (`SKIP LOCKED`):
 
 - **Unclaimed:** `PENDING` commands past `expires_at` become `EXPIRED`.
+- **Target gone:** `PENDING` commands whose `target_agent_id` is no longer `ACTIVE` become `EXPIRED` with "target instance unavailable".
 - **Lost lease:** `CLAIMED` commands past `lease_expires_at` become `UNKNOWN`. They are never re-queued.
 - **Late evidence:** ingest moves `UNKNOWN` to `SUCCEEDED` when a run with the matching `command_id` arrives.
 
@@ -1209,17 +1403,108 @@ Bucket upper bounds in milliseconds: `10, 50, 100, 250, 500, 1000, 2500, 5000, 1
 1. Sum the last 7 days of hourly histograms per job.
 2. Find the bucket where the cumulative count reaches 95%.
 3. Interpolate linearly inside that bucket. The last bucket uses `duration_max_ms` as its upper bound.
-4. Store the result in `learned_p95_ms`.
+4. Store the result in `learned_p95_ms`, for 200 jobs per transaction and in the order of their IDs ([§10.14](#1014-lock-order-and-deadlocks)).
 
 ### 10.11 Partitions, retention and downsampling
 
-`PartitionMaintenance` runs at startup (before readiness) and hourly, inside a transaction holding `pg_try_advisory_xact_lock(7301001)`, so only one replica works at a time:
+`PartitionMaintenance` runs at startup (before readiness) and hourly. Each step below is a transaction of its own that holds `pg_try_advisory_xact_lock(7301001)`, so only one replica works at a time, and saves never have to wait for a whole round:
 
 - Create daily partitions for `run`, `run_log` and `run_rollup_minute` from today to today + 7 days. Create monthly partitions for `run_rollup_hour` and `audit_event` for the current and next two months.
 - Detach and drop partitions older than their retention ([§13](#13-configuration-properties)).
+- Creating or dropping a partition needs the whole table for a moment, and every save queues up behind it. So these two steps wait at most 2 s for it (`lock_timeout`). If a slow query is in the way, they leave the work to the next round, which is safe because partitions exist 7 days ahead.
 - `RollupDownsampler` rewrites the last 48 hours of hourly rows from minute rows with replace semantics (`ON CONFLICT … DO UPDATE SET … = EXCLUDED…`), so re-running it is idempotent and late events are included.
-- Delete `ingest_batch` rows older than 7 days in chunks of 10,000. Delete commands older than 90 days and resolved alerts older than 400 days.
-- Re-submit incomplete Spring Modulith event publications older than 5 minutes.
+- Mark jobs `STALE` that no instance has any more ([§9.6](#96-job)). After a start or an outage, this step waits until connectors are back ([§10.4](#104-evaluator-loop)).
+- In chunks of 10,000, each in its own transaction, delete commands older than 90 days and alerts that were resolved more than 400 days ago. An alert's delivery records go with it (`ON DELETE CASCADE`).
+- Re-submit incomplete Spring Modulith event publications older than 5 minutes. Completed ones need no clean-up, because `spring.modulith.events.completion-mode: delete` removes each one as soon as its listener has finished.
+
+### 10.12 Registering again: outages and restores
+
+A registration runs out when the instance hasn't polled for `agent-silent-after` (90 s). The instance then has to register again. That one rule covers a network loss or an outage of Jobplane that lasts longer than that, and a database restored from a backup, where every registration ran out long ago.
+
+| What the server sees | Answer to a poll | Answer to an event batch |
+|---|---|---|
+| An instance it doesn't know | `404 AGENT_NOT_FOUND` | `404 AGENT_NOT_FOUND`; nothing is stored |
+| An instance it hasn't heard from for 90 s, or that has signed off | `404 AGENT_NOT_FOUND` | Events stored, `reRegister: true` |
+| A `JOB_STATE` report with a higher number than the job has | — | Events stored, `reRegister: true` |
+| An event for a job the instance hasn't registered | — | That event is rejected, the rest stored, `reRegister: true` |
+
+The server decides from `agent.last_seen_at` and `agent.deregistered_at`, not from the status, so it doesn't matter whether the liveness scanner has run yet. The third row catches a failover to a standby that was a few seconds behind: too short for registrations to run out, but long enough to lose a change. Connectors repeat `JOB_STATE` every 10 minutes, so that's the longest it takes.
+
+**Registering again replaces what both sides know:**
+
+- **Settings:** the connector replaces every pause and schedule override it had received with the ones in the response, even when their numbers are lower. A pause that the restored database doesn't know ends, and new changes arrive normally. It does this in one step, so a job that stays paused never runs in between. Jobs that Jobplane never changed aren't touched.
+- **Changes stored outside the connector:** a pause on a CronJob is stored in the cluster, and Quartz with a database job store keeps one in its own tables. A connector that restarted during the outage has to recognise its own changes there. The Kubernetes agent does, by its annotations ([§11.3](#113-kubernetes-agent)). For Quartz this is still open ([§16](#16-open-items-for-the-specs)).
+- **Jobs:** the list in the registration replaces the old one. A job that's no longer in it loses its link to this instance (its `agent_job_state` row). A listed job that was `STALE` or `REMOVED` becomes `ACTIVE` again ([§9.6](#96-job)), and so does the instance itself.
+- **Runs in progress:** an in-flight run of this instance that isn't in `openRuns` ends as `LOST` (`NO_REPORT`). The others stay in flight, so an outage of Jobplane doesn't turn running jobs into lost ones.
+- **Kubernetes runs:** the Kubernetes agent sends no `openRuns`, so none of its runs end here. It reports every Job it can see again, as it does after a restart.
+
+**What a restore can't bring back** is anything that happened after the backup point:
+
+- **Changes people made:** pauses, schedule overrides, job settings and roles are as they were. A token created since then stops working, and one revoked since then works again until someone revokes it again.
+- **Runs reported since then:** they're missing from the history, so a job can show one false alert: `MISSED_RUN` when its latest run is missing, or `FAILED_RUN` when a run was in progress at the backup point and its outcome is gone. Either one clears after the job's next normal run.
+- **A waiting run-now command:** it could run a second time, but only if the restore finishes within the command's 10-minute lifetime.
+
+### 10.13 Audit trail
+
+Everything people change leaves an entry in `audit_event`. The module that makes the change publishes an event in the same transaction, and `AuditEventListener` turns it into a row:
+
+| Event | Published by | Who (`actor`) | What the entry holds |
+|---|---|---|---|
+| `DesiredStateChanged` | `control` | The person | Paused or not and the schedule override, before and after |
+| `CommandRequested` | `control` | The person | Run now or cancel, and the chosen instance or run |
+| `CommandCompleted` | `control` | The instance that answered, or the system for `EXPIRED` and `UNKNOWN` | The outcome, and the run it started |
+| `AlertAcknowledged`, `AlertResolved` | `alerting` | The person. An alert that clears by itself isn't recorded | The alert's type and job |
+| `ConfigurationChanged` | `catalog`, `notification`, `access` | The person | What was created, changed or deleted (an environment, job settings, a channel, a route or a role), with every changed field before and after |
+| `JobRemoved` | `catalog` | The person | The job's key |
+| `AgentTokenCreated`, `AgentTokenRevoked` | `access` | The person | The token's name, environment and scopes, never the token |
+| `AgentRegistered`, `JobDiscovered` | `catalog` | The instance, or the token when a check-in created the job | The instance's attributes and connector version, or the job's key. A live instance that only sends a changed job list isn't recorded again |
+| `JobStale` | `catalog` | The system | The job's key |
+
+- **No entry is lost.** The event is stored together with the change, and submitted again if writing the row failed ([§10.11](#1011-partitions-retention-and-downsampling)).
+- **No entry is doubled.** Every audited event carries its own ID, time and trace ID. The ID and time become the row's primary key, so a second delivery changes nothing (`ON CONFLICT DO NOTHING`).
+- **No secret is recorded.** A channel's settings hold webhook addresses and passwords, so the event carries only the names of the fields that changed. The values stay out of the event log too, where they would be stored unencrypted.
+- **No endpoint is forgotten.** An integration test calls every `/api/v1` endpoint that changes something, and fails if one leaves no entry. Only test deliveries are exempt, because they change nothing.
+
+### 10.14 Lock order and deadlocks
+
+Copies of a service report on the same jobs, often in the same second. If one save changes job A and then job B, while another changes B and then A, each waits for the other. PostgreSQL notices after a second and cancels one of the two. That's a *deadlock*. Three rules make sure it never costs a report.
+
+**1. Every save takes its locks in the same order:**
+
+1. **Services,** by name: `service`, then `service_activity`. A new service is created in this step.
+2. **Instances,** by ID: `agent`.
+3. **Jobs,** by ID: `job`, then `job_activity`. `JobLocks` in `shared` is the one place with this statement. Each module reads its own columns afterwards, so its rules work with the latest values:
+
+```sql
+SELECT job_id
+FROM job_activity
+WHERE job_id = ANY (:jobIds)
+ORDER BY job_id
+FOR UPDATE;
+```
+
+Only then does a save write the rest: runs, totals, instance states, commands and alerts. Each of those rows belongs to one of its jobs, so the job's lock covers it. Two saves for the same job wait for each other, usually a few milliseconds.
+
+| Transaction | Services | Instances | Jobs |
+|---|---|---|---|
+| Event batch ([§10.1](#101-event-batch-ingest)) | Those in its `SERVICE_TOPOLOGY` events | — | Every job it reports on, and the representative of each work group they belong to |
+| Check-in ([§6.5](#65-check-ins)) | Its service, if it's new | — | Its job |
+| Registration ([§6.1](#61-registration)) | Those it names, and those it had before | The instance | All jobs of those services |
+| Sign-off ([§9.5](#95-instance)) | — | The instance | The jobs of the runs it ends |
+| Liveness scan ([§10.7](#107-agent-liveness-and-silent-services)) | — | Up to 50 that went silent | The jobs of the runs it ends |
+| Overrun scan ([§10.6](#106-overruns-and-lost-runs)) | — | — | One |
+| Duration learning ([§10.10](#1010-duration-histogram-and-learned-p95)) | — | — | 200 |
+| Clean-up after a job was removed ([§9.6](#96-job)) | Its service | — | The job |
+
+- **Before all of this,** an event batch claims its own row in `ingest_batch`. Only batches of the same instance ever wait for that row.
+- **Polls and changes people make in the UI** touch only one instance, one job or one alert, so they can't block each other. A pause or a schedule change takes its number lock ([§10.8](#108-long-poll-and-listennotify)) before the job's row, never after it.
+- **Foreign keys need the weaker lock.** When a run or an alert is added, PostgreSQL checks that its job and service exist. That check waits if someone holds the row with `FOR UPDATE`, which would be a wait out of order. So rows in `service`, `agent` and `job` are only locked by a plain `UPDATE` or with `FOR NO KEY UPDATE`. The check doesn't wait for those.
+
+**2. Background tasks skip what's busy.** When the evaluator, the two scanners, the command sweep and the step for stale jobs pick their next rows, they leave out the ones someone else has locked (`SKIP LOCKED`). They come back to them in the next round.
+
+**3. A save that's cancelled anyway runs again.** The order covers every row that two saves can meet on, but a careless change to the code could break it. So a Resilience4j `Retry` wraps every write under `/connect/v1`: up to 3 tries, with a random wait of 50 to 250 ms in between. It goes around the transaction, not inside it, because PostgreSQL has already undone the cancelled one. It reacts to `PessimisticLockingFailureException`, which Spring recommends handling here rather than one of its subclasses. If the third try fails too, the answer is `503`, and the connector sends the same batch again ([§11.1](#111-connector-core)). A background task simply tries again in its next round.
+
+`jobplane.db.deadlocks` counts every cancelled transaction. It should stay at 0. If it doesn't, some code breaks the order, and the retry only hides that.
 
 ## 11. Connector internals
 
@@ -1231,13 +1516,27 @@ Bucket upper bounds in milliseconds: `10, 50, 100, 250, 500, 1000, 2500, 5000, 1
 | `InstanceAttributes` | Builds the instance's OpenTelemetry attributes once at startup: `service.instance.id` (the instance ID), `host.name`, `process.pid`, `service.version`, and `k8s.pod.name`, `k8s.node.name`, `k8s.namespace.name` from the `POD_NAME`, `NODE_NAME` and `POD_NAMESPACE` environment variables (Kubernetes Downward API; the docs ship the snippet). Merges `OTEL_RESOURCE_ATTRIBUTES` when set, and `jobplane.instance.attributes` last |
 | `JobplaneHttpClient` | JDK `HttpClient`: 2 s connect timeout, 10 s request timeout, poll timeout = wait + 5 s. Adds auth and version headers. Honours JVM proxy settings |
 | `EventBuffer` | `ArrayBlockingQueue` (10,000). `offer` never blocks a job thread. When full, the oldest event is dropped and counted |
-| `EventShipper` | Daemon thread `jobplane-shipper`. Drains up to 200 events or 1 s, assigns a `batchId` once, retries the same batch with exponential backoff and full jitter (1 s to 60 s) on 429, 503 or I/O errors. Drops malformed batches (400) with one error log. On 401 it pauses shipping and retries every 5 minutes |
-| `ControlLoop` | Daemon thread `jobplane-control`. Long-polls, applies desired state through `JobSource`s, executes commands and reports results. Re-registers on `AGENT_NOT_FOUND` |
+| `EventShipper` | Daemon thread `jobplane-shipper`. Drains up to 200 events or 1 s, gives each batch the next `batchSeq`, and sends one batch at a time. The next one starts only when the last was stored or dropped (see the table below) |
+| `ControlLoop` | Daemon thread `jobplane-control`. Long-polls, applies desired state through `JobSource`s, executes commands and reports results. Once a minute, between two polls, it asks every `JobSource` for its jobs and registers again if the list or a schedule has changed. Also registers again on `404 AGENT_NOT_FOUND`, when an event batch is answered with `reRegister: true`, and after a batch was dropped (for the last two, at most once a minute). Each time, it replaces everything in `DesiredStateStore` with the response ([§10.12](#1012-registering-again-outages-and-restores)). A command result that doesn't get through is sent again until the command's lease ends, because after that the command is `UNKNOWN` anyway |
 | `DesiredStateStore` | `ConcurrentHashMap` of job key to desired state plus the applied sequence. Lock-free `isPaused(key)` read on job threads |
-| `RunReporter`, `RunHandle` | Creates run IDs (`Uuid7`), records wall-clock start and `System.nanoTime()` for duration, emits events |
+| `RunReporter`, `RunHandle` | Creates run IDs (`Uuid7`), records wall-clock start and `System.nanoTime()` for duration, emits events. For `openRuns`, it remembers each run until its finish report was accepted by the server or dropped |
 | `RunLogBuffers` | One bounded buffer per running run: first 100 lines plus last 400 lines, 64 KB cap, at most 50 concurrent buffers |
 | `LogRedactor` | Replaces secrets with `[REDACTED]` before upload: bearer tokens, `password=`/`secret=`/`token=`/`api_key=` pairs, AWS access keys, JWTs, GitHub tokens (`ghp_`, `github_pat_`), `jp_agt_` tokens, PEM private keys |
 | `ProtocolJson` | Reads and writes protocol messages with the vendored Gson streaming `JsonReader` and `JsonWriter` (relocated to `io.jobplane.connector.internal.json`): ISO-8601 dates, camelCase fields, unknown fields ignored. No JSON library on the app's classpath is touched, so apps pinned to old Jackson versions can't conflict |
+
+**What the connector does with each answer:**
+
+| Answer | To an event batch | To a registration or a poll |
+|---|---|---|
+| `2xx` | Goes on with the next batch | Goes on |
+| `429`, `502`, `503`, `504`, or no usable answer (a timeout, a broken connection, a redirect) | Sends the same batch again, for as long as it takes | Tries again, for as long as it takes |
+| `500` or any other `5xx` | Sends the same batch again, but drops it after 10 such answers (about 2 minutes). Otherwise one batch that the server can't process would hold up every report behind it | Tries again, for as long as it takes |
+| `400`, `409`, `413`, `422`, or any `4xx` not listed below | Drops the batch, because sending it again can't help | Logs it once and tries again every 5 minutes, because only a change to the app or the server can help |
+| `401`, `403` | Keeps the batch and tries again every 5 minutes, because the token was refused | The same |
+| `404` | Keeps the events, waits until the instance has registered again, and sends them as a new batch with the new agent ID | Registers again |
+
+- **Waiting:** the wait between two tries grows from 1 s to 60 s with full jitter, and is never shorter than the server's `Retry-After`.
+- **Dropping a batch:** the connector logs one error with the server's answer and its trace ID, and counts the events in `jobplane.connector.events.dropped`. Then it registers again. Runs whose end was in that batch are no longer in `openRuns`, so the server ends them as `LOST` (`NO_REPORT`). Otherwise they would look like they're still running until the app restarts, which blocks "run now" and hides missed runs. The Kubernetes agent leaves this step out, because it would only report the same runs again and fail on them again.
 
 Host-app safety rules: no blocking on job threads, bounded memory, two daemon threads (plus the run-now thread, created only when the first run-now command arrives), no exceptions thrown into job code, and fail-open when the server is unreachable.
 
@@ -1275,11 +1574,13 @@ Known limits, to confirm in an early spike: the aspect needs the bean to be prox
 |---|---|
 | Scope | `jobplane.agent.namespaces` (required list). One informer set per namespace for CronJobs, Jobs, Pods, Deployments and HPAs |
 | Leadership | fabric8 `LeaderElector` with a `LeaseLock` named `jobplane-agent` (15 s lease, 10 s renew). Only the leader runs informers and the connector. A replica that loses leadership deregisters and exits, and Kubernetes restarts it |
+| Registering again | Sends no `openRuns`, then reports every Job it can see, as it does after a restart. Reports the server already has change nothing ([§10.12](#1012-registering-again-outages-and-restores)). It also registers again when a CronJob was added, changed or deleted. It reads the list only once its informers have synced, so a restart never reports half a list |
 | Job mapping | `jobKey = <namespace>/<name>`. Schedule uses the `UNIX` dialect with `spec.timeZone`, or the configured cluster default (usually UTC). `concurrencyPolicy: Allow` maps to `ALLOWED`; `Forbid` and `Replace` map to `SINGLE_EXPECTED`. Guard is `K8S_CONTROLLER`. Owner comes from `jobplane.io/owner`, work key from `jobplane.io/work-key` |
-| Run mapping | `runId` = Job UID. `startedAt` = `status.startTime`. Finished on the `Complete` or `Failed` condition. `scheduledFor` comes from the `batch.kubernetes.io/cronjob-scheduled-timestamp` annotation, or from the Job name suffix (scheduled time in minutes since epoch). `MANUAL` when annotated `cronjob.kubernetes.io/instantiate: manual`. `executor` is the pod and node that ran it (`k8s.pod.name`, `k8s.node.name`), so the run page names the real machine, not the watcher. Exit code and end reason from the last pod's termination (`OOMKilled` maps to `OOM_KILLED`, `Evicted` to `EVICTED`, a non-zero exit to `EXIT_CODE`) or the Job's condition (`DeadlineExceeded` to `DEADLINE_EXCEEDED`, `BackoffLimitExceeded` to `BACKOFF_LIMIT`). A Job deleted by a cancel command ends as `INTERRUPTED` (`CANCELLED`) |
+| Run mapping | `runId` = Job UID. `startedAt` = `status.startTime`. Finished on the `Complete` or `Failed` condition. `scheduledFor` comes from the `batch.kubernetes.io/cronjob-scheduled-timestamp` annotation, or from the Job name suffix (scheduled time in minutes since epoch). `MANUAL` when annotated `cronjob.kubernetes.io/instantiate: manual`. `executor` is the pod and node that ran it (`k8s.pod.name`, `k8s.node.name`), so the run page names the real machine, not the watcher. Exit code and end reason from the last pod's termination (`OOMKilled` maps to `OOM_KILLED`, `Evicted` to `EVICTED`, a non-zero exit to `EXIT_CODE`) or the Job's condition (`DeadlineExceeded` to `DEADLINE_EXCEEDED`, `BackoffLimitExceeded` to `BACKOFF_LIMIT`). A Job that's deleted while it runs, by a cancel command, by hand or together with its CronJob, ends as `INTERRUPTED` (`CANCELLED`) |
 | Logs | On failure, the last 400 lines (64 KB cap) of the failed pod's main container, redacted |
 | Pause, resume | JSON merge patch `{"spec":{"suspend":true}}` and `false` |
 | Reschedule | Validated with cron-utils (`UNIX`), then patched into `spec.schedule` |
+| Marking its changes | The same patch sets an annotation: `jobplane.io/paused: "true"` for a pause, or `jobplane.io/original-schedule` with the schedule it replaced. Undoing the change removes the annotation and puts the original schedule back. So after a restart the agent still knows which changes are its own, registers the CronJob with its original schedule, and leaves alone one that a team suspended itself |
 | Run now | Creates a Job from `spec.jobTemplate`, named `<cronjob, truncated>-jp-<first 8 hex of commandId>`, annotated with `jobplane.io/command-id` and `cronjob.kubernetes.io/instantiate: manual`, owned by the CronJob. `AlreadyExists` counts as success. `TARGETED_TRIGGER` is never offered, because Kubernetes picks the pod |
 | Cancel | Deletes the Job with background propagation |
 | Replica hints | Finds the Deployment for each service by the same label rules as job mapping and reports `max(spec.replicas, hpa.maxReplicas)` as `SERVICE_TOPOLOGY` |
@@ -1340,6 +1641,7 @@ rules:
 - **Format:** `jp_agt_<43 base64url chars from 32 SecureRandom bytes>_<6-char CRC32 checksum>`. The checksum lets the server reject garbage without a database query, and lets secret scanners validate matches.
 - **Storage:** only `SHA-256(token)` is stored, unique-indexed. Lookup is by hash.
 - **Checks:** not revoked, not expired, scopes match the endpoint. `last_used_at` is updated at most once a minute per token.
+- **Sharing:** many instances can use the same token. One token per service is still better, because revoking it then stops only that service.
 - **Isolation:** every connector query filters by the token's environment. Resources of another environment return `404`, so they can't be probed.
 
 ### 12.3 Authorization
@@ -1350,7 +1652,7 @@ rules:
 
 - Connector bodies up to 1 MB and management bodies up to 256 KB, enforced by a filter before parsing.
 - Jackson `StreamReadConstraints`: nesting depth 20, string length 128 KB.
-- Rate limits per token (Resilience4j `RateLimiter` registry keyed by token ID): event batches 50/s, check-ins 20/s. Polls are limited to 2/s per agent.
+- Rate limits (Resilience4j `RateLimiter`; each server replica counts for itself): per agent, 5 event batches/s and 2 polls/s; per token, 500 event batches/s and 20 check-ins/s. An agent normally sends at most one batch a second, so one token can carry all 1,000 agents of a full-size install, and one faulty agent can't use up the token's share. Limiters nobody has used for an hour are removed.
 
 ### 12.5 Secrets at rest
 
@@ -1384,16 +1686,15 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | `jobplane.server.ingest.max-batch-events` | No | `500` | |
 | `jobplane.server.ingest.max-batch-size` | No | `1MB` | |
 | `jobplane.server.ingest.max-log-size` | No | `64KB` | |
-| `jobplane.server.ingest.batch-id-retention` | No | `7d` | Longer than any connector retry |
 | `jobplane.server.control.long-poll-timeout` | No | `30s` | |
 | `jobplane.server.control.command-lease` | No | `60s` | |
 | `jobplane.server.control.command-ttl` | No | `10m` | |
 | `jobplane.server.detection.tick` | No | `5s` | |
 | `jobplane.server.detection.batch-size` | No | `200` | |
-| `jobplane.server.detection.agent-silent-after` | No | `90s` | |
-| `jobplane.server.detection.agent-gone-after` | No | `24h` | |
+| `jobplane.server.detection.agent-silent-after` | No | `90s` | How long a registration lasts without a poll. Also how long checks wait after a start or an outage |
+| `jobplane.server.detection.agent-gone-after` | No | `24h` | When a silent instance becomes `GONE`, and a job that no instance has any more becomes `STALE` |
 | `jobplane.server.detection.sample-window` | No | `10m` | |
-| `jobplane.server.retention.runs`, `.run-logs`, `.rollups-minute`, `.rollups-hour`, `.audit`, `.commands` | No | `30d`, `14d`, `30d`, `400d`, `365d`, `90d` | |
+| `jobplane.server.retention.runs`, `.run-logs`, `.rollups-minute`, `.rollups-hour`, `.audit`, `.commands`, `.alerts` | No | `30d`, `14d`, `30d`, `400d`, `365d`, `90d`, `400d` | |
 | `jobplane.server.retention.gone-agents` | No | `7d` | How long gone instances stay on the Instances tab |
 | `jobplane.server.ui.trace-url-template` | No | (none: links hidden) | Link from a run to its trace, e.g. `https://grafana.example.com/explore?traceId={traceId}` |
 | `jobplane.server.ui.logs-url-template` | No | (none: links hidden) | Link from an instance or run to its logs; placeholders are instance attributes such as `{k8s.pod.name}` |
@@ -1432,6 +1733,7 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | `jobplane.control.longpoll.waiters` | Gauge | |
 | `jobplane.control.commands` | Counter | `type`, `outcome` |
 | `jobplane.control.notify.reconnects` | Counter | |
+| `jobplane.db.deadlocks` | Counter | `operation`. Should stay at 0 ([§10.14](#1014-lock-order-and-deadlocks)) |
 | `jobplane.agents.connected` | Gauge | `connectorType` |
 | `jobplane.maintenance.last_success` | Gauge (timestamp) | `task` (partitions, retention, downsampling, learning, republish) |
 | `jobplane.connector.buffer.size` | Gauge | (connector side) |
@@ -1448,38 +1750,43 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | Unit | Rules (including double-run risk and lock settings at their boundaries), calculators, sampling, redactor, token codec, cipher, URL validator, protocol validation | JUnit 5, Mockito, AssertJ. No Spring context |
 | Property-based | Calculator invariants (`nextExpectedAfter(lastExpectedAtOrBefore(t)) > t`, monotonic results), histogram merge associativity, sampling never drops failures | jqwik |
 | Characterization | Calculator against the real scheduler for two years of times, including daylight-saving days in `America/New_York`, `Europe/London`, `Australia/Lord_Howe` (30-minute shift) and `Asia/Kathmandu` (+05:45) | Spring `CronExpression` and Quartz `CronExpression` directly. Kubernetes fixtures generated once from robfig/cron, the library the CronJob controller uses, and committed |
-| Integration | Repositories (upserts, `SKIP LOCKED` claims with two concurrent transactions, partition routing), controllers with security, long-poll wake-up across two server contexts sharing one database | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
-| Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), ShedLock guard and lock settings reported, and a copy that loses the ShedLock lock reports nothing (both ShedLock modes) | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5 on Java 17, 21 and 25; Spring Boot 4.0 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
-| Kubernetes agent | Informers, mapping, suspend, trigger, `AlreadyExists`, read-only mode | fabric8 `KubernetesMockServer` (CRUD mode). Nightly CI end-to-end on kind |
+| Integration | Repositories (upserts, `SKIP LOCKED` claims and desired-state changes with two concurrent transactions, two event batches that name the same jobs in opposite order, an event batch and a registration for the same jobs at the same moment, a provoked deadlock that the retry gets past, partition routing, retention deletes including an alert with delivery records), controllers with security, an audit entry from every endpoint that changes something ([§10.13](#1013-audit-trail)), long-poll wake-up across two server contexts sharing one database | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
+| Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, ShedLock guard and lock settings reported, and a copy that loses the ShedLock lock reports nothing (both ShedLock modes) | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5 on Java 17, 21 and 25; Spring Boot 4.0 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
+| Kubernetes agent | Informers, mapping, suspend, trigger, `AlreadyExists`, read-only mode, a CronJob deleted while the agent runs | fabric8 `KubernetesMockServer` (CRUD mode). Nightly CI end-to-end on kind |
 | End-to-end flows | Each flow below, happy path and primary failure path | Server + local PostgreSQL + demo Spring app + fake webhook receiver |
 | UI | Login, job list, pause, run now | Playwright against the Compose stack in CI |
-| Performance | 1,000 events/s sustained with ingest p95 under 200 ms; 5,000 jobs evaluated within one tick | Gatling (Java DSL) |
+| Performance | 1,000 events/s sustained with ingest p95 under 200 ms; 5,000 jobs evaluated within one tick; 1,000 instances sharing one token never get a `429`, and `jobplane.db.deadlocks` stays at 0 | Gatling (Java DSL) |
 
 End-to-end business flows:
 
 | Flow | Happy path | Primary failure path |
 |---|---|---|
 | Registration and discovery | Jobs appear with schedules and capabilities | Invalid token gives 401 and stores nothing |
-| Run reporting | Runs and statistics appear | Server down: events buffered, delivered once later |
+| Run reporting | Runs and statistics appear | Server down: events buffered, delivered once later. A batch sent twice is stored once. A batch the server can't process is dropped: the run it would have ended becomes `LOST`, and later reports get through |
 | Missed run | Alert, notification, auto-resolve | Channel returns 500: retries, then a visible `FAILED` delivery |
 | Failed run | Alert and notification | Muted job: finding recorded, no notification |
 | Pause across two instances | Both skip, resume works | Job without `PAUSE`: 409 |
 | Run now | Exactly one run on one of two instances | Agent dies after claim: command becomes `UNKNOWN` |
 | Run now on a chosen instance | The run executes on the chosen pod and its run row names that instance | Chosen pod silent: `409 INSTANCE_NOT_AVAILABLE`; clustered Quartz: `TARGETED_TRIGGER` not offered |
 | Instance crashes mid-run | Pod killed mid-run: the run becomes `LOST` (`INSTANCE_SILENT`) within about 90 s, counts toward `FAILED_RUN`, and shows on that instance | Network blip shorter than 90 s: the run stays `RUNNING` and finishes normally |
-| Graceful shutdown mid-run | The run becomes `INTERRUPTED` (`SHUTDOWN`) and raises no alert | Late report on a `LOST` run: status replaced, summary counts moved, not doubled |
+| Graceful shutdown mid-run | The run becomes `INTERRUPTED` (`SHUTDOWN`), the instance goes straight to `GONE`, and there's no alert | Late report on a `LOST` run: status replaced, summary counts moved, not doubled |
+| A service's only instance restarts | Back after 60 s: no alert, not even for a job that runs every 5 s, and a waiting "run now" goes to the new instance | Not back after 2 minutes: one `SERVICE_SILENT` and no `MISSED_RUN`. A cron run that was due in the gap: `MISSED_RUN`, because nothing ran it |
 | Instances view | Three instances listed with what each is running, its last outcome and its counts | Gone instance older than 7 days no longer listed; its runs still name it |
 | Duplicate run | Two instances without a guard raise `DUPLICATE_RUN` | `concurrency = ALLOWED`: no alert |
 | Double-run risk | Two instances of a run-once job without a lock raise `DUPLICATE_RISK` at registration, before the first fire | ShedLock detected: no warning |
 | Lock settings | `lockAtLeastFor` shorter than the measured clock gap raises `GUARD_MISCONFIGURED` | Settings that cover the gap and the job's runtime: no finding |
 | Work group | Two services sharing a work key: `DUPLICATE_RISK` while both are active, one `DUPLICATE_RUN` on the representative job when both run | Both use the same ShedLock lock name: no risk warning |
 | Run now while running | `409 RUN_IN_PROGRESS` while another instance runs a run-once job | `concurrency = ALLOWED`: command accepted |
-| Check-in API | `curl` start and finish, missed run detected | Finish retried without `runId`: counted twice (documented) |
+| Check-in API | `curl` start and finish; a daily job that doesn't check in the next day raises `MISSED_RUN` | Finish retried without `runId`: counted twice (documented) |
+| A job disappears | A job that a release no longer has still raises `MISSED_RUN` when it's due. Removing it closes the alert and keeps its history | Removing a job that a live instance still has: `409 JOB_IN_USE`. An app that keeps adding and deleting jobs: a missed run of another job is still found |
 | Silent service | One `SERVICE_SILENT`, no missed-run storm | Rolling deploy within 2 minutes: no alert |
-| Kubernetes control | Suspend, run now, reschedule | `AlreadyExists` treated as success; read-only mode offers no controls |
-| Kubernetes failures | An out-of-memory pod ends the run as `FAILED` (`OOM_KILLED`) with the pod and node recorded | Watcher silent: its runs stay in flight, then report their real outcome when it returns |
+| Server outage | Down for 5 minutes with a job in progress: no alerts, and the run finishes normally. Down for a day: no job becomes `STALE` | An instance that crashed during the outage: its run becomes `LOST` once the 90 s wait is over |
+| Database restore | A pause made after the backup ends, and a new pause reaches running instances without a restart | An instance the restored database doesn't know gets `404`, registers again, and its buffered events are stored once |
+| Kubernetes control | Suspend, run now, reschedule; undoing a pause or a reschedule still works after the agent restarted | `AlreadyExists` treated as success; read-only mode offers no controls |
+| Kubernetes failures | An out-of-memory pod ends the run as `FAILED` (`OOM_KILLED`) with the pod and node recorded | Watcher silent, or handing over to its standby: its runs stay in flight, report their real outcome later, and can still be cancelled |
 | Access control | Operator triggers a run | Viewer gets 403; production logs need `OPERATOR` |
 | Token revocation | Revoked token stops working | Next call returns 401 |
+| Audit trail | A pause, a run now, a job setting, a channel, a role and an alert resolved by hand each leave one entry with the person's name | A changed Slack address leaves the field's name, never the address. An event delivered twice leaves one entry |
 
 Coverage target: 90% line and branch per module (JaCoCo, enforced in CI).
 
@@ -1492,5 +1799,11 @@ Coverage target: 90% line and branch per module (JaCoCo, enforced in CI).
 5. UI wireframes.
 6. Helm values and RBAC variants (full and read-only).
 7. Product name and license.
-8. Designs for `jobctl` and the Python adapter.
-9. Timeout values for identity-provider calls and the database pool (connect, read, statement).
+8. Designs for `jobctl` and the Python adapter. A `jobctl` instance lives only as long as one run, so its sign-off must not make the service look silent.
+9. Timeout values for identity-provider calls and the database pool (connect, read, statement, lock). Together, the database ones have to stay below the connector's 10 s request timeout, so that a busy server answers `503` before the connector gives up waiting.
+10. Runs the Kubernetes agent watches need an end when their Job was deleted while nobody was watching, or when the report of their end was dropped.
+11. What deleting a notification channel does to its routes and delivery records.
+12. Whether to remove secrets from error messages, as already happens for logs.
+13. Quartz with a database job store keeps pauses and schedule changes in its own tables. After a restart, the connector needs a way to recognise the ones it made, as the Kubernetes agent does.
+14. Which value wins when a job setting is given in the code (`@JobplaneJob`) and also changed in the UI. If the code wins, the next deploy silently undoes the change.
+15. Whether a skipped run gets a row of its own. `run.status` allows `SKIPPED`, but a `RUN_SKIPPED` event has no run ID, so skips are only counted in the summaries.

@@ -42,7 +42,7 @@ A job is identified by its service and a key that the connector derives:
 | Kubernetes CronJob | `<namespace>/<cronjob name>` | `billing/ledger-export` |
 | Check-in API, `jobctl` | A slug chosen by the user (`[a-z0-9._-]{1,128}`) | `nightly-report` |
 
-Renaming a class or method changes the key and creates a new job; the old one goes `STALE`. `@JobplaneJob(key = …)` keeps identity across renames. Better rename handling is an open question for the specs.
+Renaming a class or method changes the key and creates a new job. The old one goes `STALE`, and is still checked until someone removes it ([§6.1](#61-registration-and-discovery)). `@JobplaneJob(key = …)` keeps identity across renames. Better rename handling is an open question for the specs.
 
 Every copy of a service reports the same key for the same job, so three pods of `billing-api` show up as one job reported by three agents. That's what makes double runs visible ([§7.1](#71-double-runs)).
 
@@ -88,29 +88,32 @@ flowchart LR
     ingest --> detection["detection"]
     control["control"] --> catalog
     history["history"] --> catalog
+    maintenance["maintenance"] --> catalog
     detection --> catalog
-    detection -. "FindingRaised, FindingCleared" .-> alerting["alerting"]
-    alerting -. "AlertOpened, AlertResolved" .-> notification["notification"]
-    control -. "DesiredStateChanged, CommandRequested" .-> audit["audit"]
-    alerting -. "AlertAcknowledged" .-> audit
-    access["access"]
-    maintenance["maintenance"]
+    detection -. "FindingRaised<br/>FindingCleared" .-> alerting["alerting"]
+    alerting -. "AlertOpened<br/>AlertResolved" .-> notification["notification"]
+    subgraph every["Serve every module"]
+        access["access<br/>checks each request"]
+        audit["audit<br/>records each change"]
+    end
+    catalog ~~~ access
+    catalog ~~~ audit
 ```
 
-Solid arrows are synchronous calls to a module's API. Dotted arrows are domain events. `access` (security) and `shared` (errors, time, IDs) are used by all modules.
+Solid arrows are synchronous calls to a module's API. Dotted arrows are domain events. To keep the picture readable, the events that `audit` listens to aren't drawn: they come from `catalog`, `control`, `alerting`, `notification` and `access` ([LLD §10.13](03-low-level-design.md#1013-audit-trail)). `detection` also listens to `JobRemoved` from `catalog`. `access` (security) and `shared` (errors, time, IDs) are used by all modules. `detection` never calls `ingest` or `alerting`: where it needs something from them, it declares a small interface that they implement ([LLD §3](03-low-level-design.md#3-server-package-structure)).
 
 | Module | Responsibility | Publishes |
 |---|---|---|
-| `catalog` | Environments, services, agents, jobs; reconciles discovered jobs with stored ones | `JobDiscovered`, `JobStale`, `AgentRegistered` |
+| `catalog` | Environments, services, agents, jobs; reconciles discovered jobs with stored ones | `JobDiscovered`, `JobStale`, `JobRemoved`, `AgentRegistered`, `ConfigurationChanged` |
 | `ingest` | Connector API: registration, event batches, check-ins, run logs. Applies sampling and writes runs and summaries | None at high volume ([§8](#8-run-storage-and-sampling)) |
 | `control` | Desired state, commands, long-poll instructions, `LISTEN/NOTIFY` wake-ups | `DesiredStateChanged`, `CommandRequested`, `CommandCompleted` |
 | `detection` | Time-driven rules (evaluator) and event-driven rules (called by `ingest`) | `FindingRaised`, `FindingCleared` (on change only) |
 | `alerting` | Alert lifecycle: open, acknowledge, resolve, one active alert per job and type | `AlertOpened`, `AlertAcknowledged`, `AlertResolved` |
-| `notification` | Channels, routes, senders, delivery records, SSRF guard | None |
+| `notification` | Channels, routes, senders, delivery records, SSRF guard | `ConfigurationChanged` |
 | `history` | Read side: runs, run logs, per-minute and per-hour statistics | None |
-| `access` | OIDC login, JWT validation, agent tokens, role bindings, permission checks | `AgentTokenCreated`, `AgentTokenRevoked` |
+| `access` | OIDC login, JWT validation, agent tokens, role bindings, permission checks | `AgentTokenCreated`, `AgentTokenRevoked`, `ConfigurationChanged` |
 | `audit` | Writes audit events by listening to domain events | None |
-| `maintenance` | Partitions, retention, minute-to-hour downsampling, learned durations | None |
+| `maintenance` | Partitions, retention, minute-to-hour downsampling, learned durations, marking stale jobs | None |
 
 High-volume run signals never travel as persisted events. `ingest` calls `detection` directly inside its transaction, and detection only publishes when a finding changes state. That keeps the event log small.
 
@@ -120,12 +123,12 @@ All connector endpoints live under `/connect/v1` and use `Authorization: Bearer 
 
 | Endpoint | Purpose | Idempotency |
 |---|---|---|
-| `POST /connect/v1/registrations` | Agent says hello: service, instance attributes (OpenTelemetry names), connector type and version, discovered jobs and their capabilities. Returns `agentId`, the desired state for its jobs, and the current state sequence | Same `instanceId` returns the same `agentId` |
-| `POST /connect/v1/event-batches` | Run events (`RUN_STARTED`, `RUN_FINISHED`, `RUN_SKIPPED`), job state reports (`JOB_STATE`), and replica hints from the Kubernetes watcher (`SERVICE_TOPOLOGY`) | `batchId` claimed atomically; run rows upserted by `(runId, startedAt)` |
+| `POST /connect/v1/registrations` | Agent says hello: service, instance attributes (OpenTelemetry names), connector type and version, discovered jobs and their capabilities, and runs still in progress. Returns `agentId`, the desired state for its jobs, and the current state sequence | Same `instanceId` returns the same `agentId` |
+| `POST /connect/v1/event-batches` | Run events (`RUN_STARTED`, `RUN_FINISHED`, `RUN_SKIPPED`), job state reports (`JOB_STATE`), and replica hints from the Kubernetes watcher (`SERVICE_TOPOLOGY`) | Each instance numbers its batches (`batchSeq`), and each number is stored once; run rows upserted by `(runId, startedAt)` |
 | `POST /connect/v1/agents/{agentId}/polls` | Long-poll (30 s) for desired-state changes and claimable commands. Also the agent's heartbeat | Desired state is level-based; commands are claimed once |
 | `PUT /connect/v1/commands/{commandId}/result` | Agent reports a command's outcome | Repeating the same result is a no-op |
 | `PUT /connect/v1/runs/{runId}/log` | Uploads a redacted log excerpt (64 KB max) | Replace semantics |
-| `DELETE /connect/v1/agents/{agentId}` | Graceful shutdown | Idempotent |
+| `DELETE /connect/v1/agents/{agentId}` | Graceful shutdown: the instance signs off and is `GONE` at once | Idempotent |
 | `POST /connect/v1/check-ins` | Simplest integration: report `STARTED`, `SUCCEEDED` or `FAILED` for a job by slug | Safe to retry only with `runId`; documented as such |
 
 Protocol rules:
@@ -133,6 +136,9 @@ Protocol rules:
 - Every request carries `Jobplane-Protocol-Version`. Registration returns the versions the server supports.
 - Changes within v1 are additive. Connectors ignore unknown fields, and the server rejects unknown event types per event without failing the batch.
 - Connectors generate run IDs (UUIDv7) so that every event for one run carries the same ID and start time.
+- A registration runs out after 90 s without a poll. The connector is then told to register again and gets a fresh copy of its settings. That's how every instance recovers after an outage or a database restore ([LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores)).
+- When the list of jobs changes while a connector is running, it registers again with the new list within about a minute.
+- A connector sends a batch again until the server has stored it. It drops one only if the server refuses it as invalid or fails on it ten times, because one bad batch would otherwise hold up every report behind it ([LLD §11.1](03-low-level-design.md#111-connector-core)).
 - Errors use one shape everywhere ([LLD §8](03-low-level-design.md#8-error-handling)).
 
 ## 5. Management API
@@ -144,7 +150,7 @@ Used by the UI (session cookie) and by automation (JWT). Base path `/api/v1`. Li
 | `/me` | `GET` the current user and effective roles | Any signed-in user |
 | `/environments` | `GET` list, `POST` create | View: `VIEWER`; create: `ADMIN` |
 | `/services` | `GET` list with health roll-up | `VIEWER` |
-| `/jobs`, `/jobs/{id}` | `GET` list with filters, `GET` detail, `PATCH` settings (owner, grace, max duration, concurrency, work key, mute) | View: `VIEWER`; settings: `OPERATOR` |
+| `/jobs`, `/jobs/{id}` | `GET` list with filters, `GET` detail, `PATCH` settings (owner, grace, max duration, concurrency, work key, mute), `DELETE` to remove a job that's gone for good | View: `VIEWER`; settings and removal: `OPERATOR` |
 | `/jobs/{id}/desired-state` | `GET` with per-instance convergence, `PUT` pause or schedule override (requires `If-Match`) | `OPERATOR` |
 | `/jobs/{id}/commands` | `POST` run now (optionally on a chosen instance) or cancel (requires `Idempotency-Key`) | `OPERATOR` |
 | `/jobs/{id}/instances` | `GET` every instance reporting the job: what it's running now, its last run and outcome, its counts, and gone instances from the last 7 days | `VIEWER` |
@@ -174,14 +180,16 @@ sequenceDiagram
     S->>DB: upsert service, agent, jobs, agent_job_state
     S->>DB: create job_activity rows for new jobs, set first next_check_at
     S-->>App: agentId, desired state for its jobs, stateSeq, server time
-    App->>App: apply desired state (a paused job starts paused)
+    App->>App: apply desired state (a paused job is paused again)
     loop forever
         App->>S: POST /connect/v1/agents/{agentId}/polls (sinceSeq)
         S-->>App: instructions, or 204 after 30 s
     end
 ```
 
-A job that no live agent reports for 24 hours becomes `STALE`. It's never deleted automatically, so its history stays.
+**When a job disappears.** If no instance heard from in the last 24 hours has a job, it becomes `STALE`. Jobplane can't tell whether that was on purpose, so it keeps checking the job: a monthly job that a release dropped by accident still raises `MISSED_RUN` when it's due. If the job is gone for good, an operator removes it. That stops the checks, closes its alerts and hides it from the list, and its history stays. A stale or removed job that's reported again becomes `ACTIVE` again.
+
+Check-in jobs don't belong to an instance, so they never become `STALE`. A script that has been retired is removed the same way ([LLD §9.6](03-low-level-design.md#96-job)).
 
 ### 6.2 Run reporting and sampling
 
@@ -198,8 +206,8 @@ sequenceDiagram
     A->>A: proceed() runs the job
     A->>Buf: RUN_FINISHED (status, duration, error)
     Note over Buf: flush every 1 s or 200 events
-    Buf->>S: POST /connect/v1/event-batches (batchId, events)
-    S->>DB: claim batchId, all writes below in the same transaction
+    Buf->>S: POST /connect/v1/event-batches (batchSeq, events)
+    S->>DB: claim batchSeq, all writes below in the same transaction
     S->>DB: in-flight insert and delete, summary upsert, job_activity update
     S->>DB: insert a run row only if NORMAL job, failed, slow, manual or sampled
     S->>S: event-driven rules: failure, duplicate run, recovery
@@ -255,7 +263,7 @@ sequenceDiagram
     Note over U,S1: UI shows "2 of 2 instances paused"
 ```
 
-New pods receive the desired state at registration, so they start paused. That's why pause is state, not a message ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)).
+New pods receive the desired state when they register, so the pause reaches them too, moments after they start. That's why pause is state, not a message ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)).
 
 ### 6.5 Run now (one-shot command)
 
@@ -288,7 +296,7 @@ The operator can also pin "run now" to one instance from the Instances tab. Only
 
 ### 6.6 A service goes silent
 
-When every agent of a service stops polling for 90 s (crash, network loss, or all pods gone), the evaluator raises one `SERVICE_SILENT` alert and stops checking that service's jobs for missed runs. When any agent reports again, the alert resolves and missed-run checks resume from the current time, so the gap doesn't produce a burst of stale alerts. Graceful shutdown (`DELETE /agents/{id}`) during a rolling deploy doesn't count as silence until 2 minutes have passed with no replacement.
+When every agent of a service stops polling for 90 s (crash, network loss, or all pods gone), the evaluator raises one `SERVICE_SILENT` alert and stops checking that service's jobs for missed runs. When any agent reports again, the alert resolves and missed-run checks resume from the current time, so the gap doesn't produce a burst of stale alerts. Graceful shutdown (`DELETE /agents/{id}`) during a rolling deploy doesn't count as silence until 2 minutes have passed with no replacement. Until then, jobs that no live instance has aren't checked for missed runs either, so restarting a service's only instance raises no alert. The exception is a cron job that was due in that gap: nothing ran it, so it counts as missed.
 
 ### 6.7 An instance crashes mid-run
 
@@ -319,6 +327,7 @@ How each ending is told apart:
 | Someone cancelled the run | `INTERRUPTED` | `CANCELLED` | The cancel command's result |
 | Instance stopped reporting mid-run (crash, out-of-memory kill in the JVM, network loss) | `LOST` | `INSTANCE_SILENT` | The instance has been silent for 90 s |
 | A check-in started and never finished | `LOST` | `NO_REPORT` | Time limit (24 hours, or 10 × maximum duration) |
+| The report of a run's end was lost (dropped by the connector, or gone in a database restore) | `LOST` | `NO_REPORT` | The instance registers again and doesn't list the run as in progress |
 
 `FAILED_RUN` counts `FAILED` and `LOST` runs. `INTERRUPTED` runs never raise alerts, so routine deploys stay quiet. Runs observed by the Kubernetes watcher are not marked lost when the watcher itself goes silent, because their pods keep running; the watcher reports their real outcome when it returns.
 
@@ -326,13 +335,13 @@ How each ending is told apart:
 
 | Rule | Driven by | Raises when | Clears when | Default severity |
 |---|---|---|---|---|
-| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start, the job isn't paused, and the service isn't silent | The next scheduled start arrives | Critical |
+| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start, the job isn't paused or removed, and the service isn't silent | The next scheduled start arrives, or someone removes the job | Critical |
 | `FAILED_RUN` | Run event | `NORMAL` job: first failure. `HIGH` job: 3 failures in a row. A `LOST` run counts as a failure; an `INTERRUPTED` run doesn't | `NORMAL`: next success. `HIGH`: 10 successes in a row | Critical |
 | `OVERRUN` | Time | A run has been in flight longer than its maximum duration | The run finishes, or is marked `LOST` | Warning |
 | `DUPLICATE_RUN` | Run event | A `SINGLE_EXPECTED` job started on more than one agent within the window, or two jobs of one work group both started. Cron: one occurrence. Interval: 3 windows in a row | 3 single-agent windows in a row | Critical |
 | `DUPLICATE_RISK` | Registration and time | A `SINGLE_EXPECTED` job has no single-run guard, and either two or more live agents report it, or the Kubernetes watcher sees its Deployment allows more than one replica. Also when two or more jobs of one work group are active and they don't share one ShedLock lock name | A guard is detected, the job is marked `ALLOWED`, or only one copy (or one job of the group) remains | Warning |
 | `GUARD_MISCONFIGURED` | Registration and nightly | A ShedLock lock is set up so it can still let a double run through: `lockAtLeastFor` is shorter than the clock gap between the job's copies plus 1 s, or `lockAtMostFor` is shorter than how long the job runs (configured maximum, else learned p95) | Settings fixed, or skew and duration back within the limits | Warning |
-| `SERVICE_SILENT` | Time | Every agent of a service has been silent for 90 s | Any agent of the service reports | Critical |
+| `SERVICE_SILENT` | Time | Every agent of a service has been silent for 90 s | Any agent of the service reports, or its last job is removed | Critical |
 
 Defaults:
 
@@ -384,9 +393,9 @@ A run is "slow" when it takes more than twice the learned p95. The UI draws char
 
 | Path | Guarantee | How |
 |---|---|---|
-| Run events, connector to server | At-least-once delivery, stored once | `batchId` claimed in the same transaction as the writes; run rows upserted |
+| Run events, connector to server | At-least-once delivery, stored once | The batch's number is stored in the same transaction as the writes; run rows upserted. Events are dropped only when the connector's buffer is full or the server can't process their batch, and every drop is counted |
 | Check-in without `runId` | At-least-once, may double-count | Documented; send `runId` to make retries safe |
-| Desired state to agents | Eventually consistent, reconciled until applied | Global sequence number; agents report the sequence they applied |
+| Desired state to agents | Eventually consistent, reconciled until applied | Global sequence number; agents report the sequence they applied. An agent that was out of touch for 90 s registers again and gets everything |
 | Run now, Spring starter | At most once | Single claim with a lease; on lease expiry the command becomes `UNKNOWN`, never re-queued |
 | Run now on a chosen instance | At most once, on that instance only | Only the chosen instance can claim it. Offered only where the connector can guarantee where the run executes (Spring starter, non-clustered Quartz). Expires if the instance goes silent first |
 | Run now, Kubernetes watcher | Effectively once | Job name derived from `commandId`; `AlreadyExists` counts as success |
@@ -402,7 +411,7 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 | View run logs, non-production | Yes | Yes | Yes |
 | View run logs, production | No | Yes | Yes |
 | Pause, resume, reschedule, run now, cancel | No | Yes | Yes |
-| Acknowledge or resolve alerts; change job settings | No | Yes | Yes |
+| Acknowledge or resolve alerts; change job settings; remove jobs | No | Yes | Yes |
 | Tokens, channels, routes, role bindings, environments, audit log | No | No | Yes |
 
 - Role bindings map a user (email) or an IdP group to a role, for one environment or all of them. The effective role is the highest one bound.
@@ -419,27 +428,28 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 | Command delivery | p95 under 2 s from click to agent |
 | UI API latency | p95 under 300 ms for paginated lists |
 | Server footprint | 2 replicas, 1 vCPU and 1 GiB each |
-| Database | 2 vCPU, 4 GiB RAM, about 20 GB disk at the targets below |
+| Database | 2 vCPU, 4 GiB RAM, about 30 GB disk at the targets below |
 | Connector overhead | Under 10 MB heap, 2 daemon threads (plus one created on the first run-now command), under 1% CPU at 10 events/s |
 | Availability | Server 99.5% (self-hosted). Connectors fail open |
 
 **Capacity estimate** (5,000 jobs, 10% `HIGH` at 5-second intervals, 2 replicas each):
 
 - **Events:** 500 `HIGH` jobs × 2 events per run ÷ 5 s ≈ 200 events/s per replica set, so about 400 events/s. `NORMAL` jobs add little. The 1,000 events/s target leaves headroom.
-- **Per-minute summaries:** 500 × 1,440 + about 4,500 × 24 ≈ 830,000 rows a day. At roughly 120 bytes each that's about 100 MB a day, or about 3 GB for 30 days.
-- **Per-hour summaries:** at most 120,000 rows a day, about 6 GB for 400 days (upper bound).
+- **Per-minute summaries:** 500 × 1,440 + about 4,500 × 24 ≈ 830,000 rows a day. At about 230 bytes each, index included, that's about 190 MB a day, or about 5.6 GB for 30 days.
+- **Per-hour summaries:** at most 120,000 rows a day, about 11 GB for 400 days (upper bound).
 - **Run rows:** about 108,000 `NORMAL` runs + about 72,000 sampled `HIGH` runs + failures, roughly 200,000 rows a day at about 400 bytes, so about 2.4 GB for 30 days.
 - **Log excerpts:** about 5,000 a day at 16 KB average, about 1.1 GB for 14 days.
-- **Total:** under 15 GB at steady state.
+- **Everything else:** the audit trail, alerts, and a few rows per job and instance, under 1 GB.
+- **Total:** about 20 GB at steady state. A 30 GB disk leaves room for dead rows, the write-ahead log and growth. Row sizes are calculated from the column types, not measured.
 
 ## 12. User interface
 
 | Screen | Content |
 |---|---|
 | Overview | Health per environment and service, open alerts, jobs needing attention |
-| Jobs | Filterable list: health, schedule, last run, next expected run, owner, paused |
-| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities), settings |
-| Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days. Clicking an instance filters run history to it |
+| Jobs | Filterable list: health, schedule, last run, next expected run, owner, paused. Removed jobs are hidden unless you filter for them |
+| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities), settings, and Remove once no live instance has the job |
+| Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days, marked as shut down or as lost. Clicking an instance filters run history to it |
 | Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt, links to the trace and to that pod's logs |
 | Alerts | List with filters, acknowledge and resolve, timeline |
 | Agents | Every instance across all jobs: attributes, connector version, last seen, clock skew |

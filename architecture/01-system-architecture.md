@@ -186,27 +186,29 @@ Read it left to right: everything on the left connects in to Jobplane, and Jobpl
 ```mermaid
 flowchart LR
     subgraph CALLERS["People and automation"]
-        BROWSER["Web browser<br/>runs the React UI"]
-        AUTO["Automation<br/>CI · infrastructure as code"]
+        direction LR
+        BROWSER["Web browser<br/>runs the<br/>React UI"]
+        AUTO["Automation<br/>CI pipelines ·<br/>infrastructure<br/>as code"]
     end
     subgraph CONNECTORS["Connectors, next to the jobs"]
-        STARTER["Spring Boot starter<br/>library in each Spring app<br/>Java 11+"]
-        AGENT["Kubernetes agent<br/>one per cluster · Java 25<br/>uses the Kubernetes API"]
-        CHECKIN["Scripts · cron · CI jobs<br/>check-ins over HTTP"]
+        direction LR
+        STARTER["Spring Boot<br/>starter<br/>library in each<br/>Spring app<br/>Java 11+"]
+        AGENT["Kubernetes<br/>agent · Java 25<br/>one per cluster<br/>uses the<br/>Kubernetes API"]
+        CHECKIN["Scripts · cron ·<br/>CI jobs<br/>check-ins over<br/>HTTP"]
     end
     subgraph INSTALL["Jobplane install"]
-        SERVER["jobplane-server<br/>Java 25 · Spring Boot 4<br/>web UI · both APIs · all logic<br/>2+ identical copies"]
+        SERVER["jobplane-server<br/>Java 25 ·<br/>Spring Boot 4<br/>web UI · 2 APIs ·<br/>all the logic<br/>2+ copies"]
         PG[("PostgreSQL 16+<br/>all data")]
     end
     subgraph OUTSIDE["Outside services"]
-        IDP["Identity provider<br/>sign-in"]
-        CHN["Slack · email · webhooks<br/>alerts"]
+        IDP["Identity<br/>provider<br/>sign-in"]
+        CHN["Slack · email ·<br/>webhooks<br/>alerts"]
     end
     CALLERS -->|"management API<br/>/api/v1"| SERVER
     CONNECTORS -->|"connector API<br/>/connect/v1"| SERVER
     SERVER -->|"JDBC over TLS"| PG
-    SERVER -->|"OIDC"| IDP
-    SERVER -->|"HTTPS · SMTP"| CHN
+    SERVER --->|"OIDC"| IDP
+    SERVER --->|"HTTPS · SMTP"| CHN
     style SERVER stroke-width:3px
 ```
 
@@ -269,28 +271,28 @@ Everything reaches the server through a load balancer that handles TLS, a WAF an
 
 - **Boundaries are checked on every build.** Each box below is a Spring Modulith module, and `ApplicationModules.verify()` fails the build on a cycle or on access to another module's internals. Package root: `io.jobplane.server`; layout in [LLD §3](03-low-level-design.md#3-server-package-structure).
 - **Direct calls for what must happen now, events for the rest.** Storing a run report and checking it for failures and double runs happen in one transaction; alerts and notifications follow as stored events.
-- **Each module writes only its own tables**, except two tables updated on almost every run, whose columns each have exactly one writer ([§7.4](#74-ownership-and-shared-hot-tables)).
+- **Each module writes only its own tables**, except three shared ones, in which every column has exactly one writer ([§7.4](#74-ownership-and-shared-hot-tables)).
 - **Every server copy runs the same background work**, and PostgreSQL makes sure each piece is done once.
 
 ```mermaid
 flowchart TB
     subgraph EDGE2["Entry: every request"]
-        ACC["access<br/>sign-in · tokens · roles"]
+        ACC["access<br/>sign-in<br/>tokens · roles"]
     end
     subgraph WRITE["Take in and control"]
-        ING["ingest<br/>run reports · check-ins"]
-        CAT["catalog<br/>services · instances · jobs"]
-        CTL["control<br/>pause · run now · long-poll"]
+        ING["ingest<br/>run reports<br/>check-ins"]
+        CAT["catalog<br/>services<br/>instances · jobs"]
+        CTL["control<br/>pause · run now<br/>long-poll"]
     end
     subgraph DECIDE["Decide and tell people"]
-        DET["detection<br/>spots missed, failed<br/>and double runs"]
-        ALR["alerting<br/>opens and closes alerts"]
-        NTF["notification<br/>Slack · email · webhooks"]
+        DET["detection<br/>spots missed,<br/>failed and<br/>double runs"]
+        ALR["alerting<br/>opens and<br/>closes alerts"]
+        NTF["notification<br/>Slack · email<br/>webhooks"]
     end
     subgraph READ["Screens and housekeeping"]
-        HIS["history<br/>job lists · run history"]
-        AUD["audit<br/>who did what"]
-        MNT["maintenance<br/>cleanup · retention"]
+        HIS["history<br/>job lists<br/>run history"]
+        AUD["audit<br/>who did what,<br/>in every module"]
+        MNT["maintenance<br/>cleanup<br/>retention"]
         MCP["MCP server<br/>next release"]
     end
     ACC -->|"/connect/v1"| ING
@@ -301,28 +303,29 @@ flowchart TB
     ING -->|"run signals"| DET
     DET -.->|"finding raised or cleared"| ALR
     ALR -.->|"alert opened or resolved"| NTF
-    CTL -.->|"changes to record"| AUD
-    ALR -.->|"alert acknowledged"| AUD
     MCP -.-> HIS
+    HIS ~~~ AUD
     HIS ~~~ MNT
     style MCP stroke-dasharray: 5 5
 ```
 
-Solid arrows are direct calls to another module's public API; dotted arrows are stored domain events, listed in [§8.3](#83-internal-domain-events). Labels on the arrows from `access` show which API reaches each module. Not drawn: `shared` (errors, pagination, tracing), which every module uses.
+Solid arrows are direct calls to another module's public API; dotted arrows are stored domain events, listed in [§8.3](#83-internal-domain-events). Labels on the arrows from `access` show which API reaches each module.
+
+Three things aren't drawn, to keep the picture readable: the events that `audit` records, because they come from every module in which people can change something; the calls from `detection` and `maintenance` to `catalog`; and `shared` (errors, pagination, tracing), which every module uses.
 
 **What each module does**
 
 | Module | What it does |
 |---|---|
 | `access` | Checks every request: signs people in, verifies automation and connector tokens, and enforces each person's role in each environment |
-| `catalog` | Keeps the list of environments, services, app instances and jobs; updates it whenever a connector registers; marks jobs that have disappeared as stale |
+| `catalog` | Keeps the list of environments, services, app instances and jobs, with each job's settings; updates it whenever a connector registers; marks jobs that have disappeared as stale; removes a job when someone says it's gone for good |
 | `ingest` | Takes in registrations, run reports, check-ins and log excerpts, and stores each batch exactly once. For jobs that run more than once a minute it keeps summaries, failures and slow runs instead of every run |
 | `control` | Stores each job's pause and schedule settings and one-off commands such as run now, and hands them to connectors over the long-poll |
 | `detection` | Runs the rules that spot missed, failed, overrunning and double runs, double-run risk, lock settings that can't prevent double runs, and silent services |
 | `alerting` | Opens, acknowledges and resolves alerts, keeping at most one open alert per job and problem type |
 | `notification` | Sends alerts to Slack, email or webhooks, with timeouts, retries and a guard against calls to internal addresses |
 | `history` | Answers the screens: job lists with health, run history per instance, logs and charts. It only reads |
-| `audit` | Keeps a permanent, append-only record of who did what |
+| `audit` | Keeps an append-only record of who changed what, for 365 days |
 | `maintenance` | Creates and drops table partitions, deletes data past its retention period, rolls minute statistics into hourly ones and learns typical run times |
 | `shared` | Helpers every module uses: the error format, pagination, ETags, the clock, IDs and tracing |
 
@@ -332,16 +335,16 @@ Solid arrows are direct calls to another module's public API; dotted arrows are 
 | Component | Responsibilities | Key classes | Primary tables | Spec |
 |---|---|---|---|---|
 | `access` | Three filter chains (connector, UI and API, actuator); OIDC login as backend-for-frontend with sessions in PostgreSQL; JWT resource server; agent tokens (issue, hash, verify, revoke); role bindings; per-environment permission checks | `SecurityConfig`, `AgentTokenAuthenticationFilter`, `AgentTokenCodec`, `AgentPrincipal`, `JobplanePermissionEvaluator` | `agent_token`, `role_binding`, Spring Session tables | [LLD §12](03-low-level-design.md#12-security-implementation) |
-| `catalog` | Environments, services, instances, jobs; reconciles each registration; marks jobs `STALE`; job settings | `CatalogService`, `DiscoveryReconciler` | `environment`, `service`, `agent`, `agent_service`, `job` | [HLD §6.1](02-high-level-design.md#61-registration-and-discovery) |
+| `catalog` | Environments, services, instances, jobs; reconciles each registration; job settings; marks jobs `STALE`, and `REMOVED` on request | `CatalogService`, `DiscoveryReconciler` | `environment`, `service`, `agent`, `agent_service`, `job` | [HLD §6.1](02-high-level-design.md#61-registration-and-discovery), [LLD §9.6](03-low-level-design.md#96-job) |
 | `ingest` | Registrations, event batches, check-ins, run logs; claims each batch once; sampling; writes in-flight runs, runs, summaries, hot state, per-instance counters; second redaction pass | `EventBatchService`, `CheckInService`, `SamplingPolicy`, `RedactionService`, `InstanceAccumulator` | `ingest_batch`, `run_in_flight`, `run`, `run_log`, `run_rollup_minute` | [LLD §10.1](03-low-level-design.md#101-event-batch-ingest) |
 | `control` | Desired state with one global sequence; commands with idempotency keys, `RUN_IN_PROGRESS` check and pinned instances; long-poll; cross-replica wake-ups; lease and expiry sweep | `DesiredStateService`, `CommandService`, `InstructionService`, `LongPollRegistry`, `ControlNotifier`, `ControlNotificationListener` | `command`, `job` desired-state columns | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify) |
 | `detection` | Evaluator; time-driven rules (missed run, double-run risk, lock settings); event-driven rules (failure, double run, recovery); overrun and liveness scanners; schedule calculators; change-only finding events | `JobEvaluator`, `MissedRunRule`, `DuplicateRiskRule`, `GuardSettingsRule`, `FailureRule`, `DuplicateRunRule`, `RecoveryRule`, `OverrunScanner`, `AgentLivenessScanner`, `FindingTransitionService` | `service_activity` | [HLD §7](02-high-level-design.md#7-detection-rules) |
 | `alerting` | Alert lifecycle; one active alert per job and type; acknowledge and resolve with `If-Match` | `AlertService` | `alert` | [LLD §9.3](03-low-level-design.md#93-alert) |
 | `notification` | Channels, routes, delivery records; sends with timeouts, retries and a circuit breaker per channel; SSRF guard; encrypted settings; signed webhooks | `NotificationDispatcher`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §12.6](03-low-level-design.md#126-outbound-calls) |
 | `history` | Read side: job lists with health, run history by instance, logs, time series, Instances tab | Query services | Reads only | [HLD §12](02-high-level-design.md#12-user-interface) |
-| `audit` | Append-only audit trail from domain events | `AuditEventListener` | `audit_event` | [HLD §3](02-high-level-design.md#3-server-modules) |
-| `maintenance` | Partitions ahead and dropped; retention; minute-to-hour downsampling; learned p95; purges; event re-publication | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner` | `run_rollup_hour` | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
-| `shared` | RFC 9457 errors, pagination, ETags, `Clock`, `Uuid7`, tracing helpers | `GlobalExceptionHandler` | — | [LLD §8](03-low-level-design.md#8-error-handling) |
+| `audit` | Append-only audit trail from the domain events of every module in which people can change something | `AuditEventListener` | `audit_event` | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
+| `maintenance` | Partitions ahead and dropped; retention; hourly check for stale jobs; minute-to-hour downsampling; learned p95; purges; event re-publication | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner` | `run_rollup_hour` | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
+| `shared` | RFC 9457 errors, pagination, ETags, `Clock`, `Uuid7`, tracing helpers, the event for changed settings, the lock order for saves | `GlobalExceptionHandler`, `ConfigurationChanged`, `JobLocks` | — | [LLD §8](03-low-level-design.md#8-error-handling) |
 
 </details>
 
@@ -350,12 +353,12 @@ Solid arrows are direct calls to another module's public API; dotted arrows are 
 | Background job | How often | How copies share it |
 |---|---|---|
 | Evaluator: checks which jobs are due or late | Every 5 s | Each copy claims a different batch of up to 200 due jobs (`FOR UPDATE SKIP LOCKED`), for at most 2 s per round |
-| Overrun scanner | Every 15 s | The same row claiming, on in-flight runs (`SKIP LOCKED`) |
+| Overrun scanner | Every 15 s | It locks the job of each run that takes too long, and skips jobs another copy has locked (`SKIP LOCKED`) |
 | Instance-liveness scanner | Every 15 s | One `UPDATE … RETURNING`: only the copy that changed an instance's status handles its runs |
 | Command expiry sweep | Every 15 s | A conditional `UPDATE` on the command's status |
 | `LISTEN/NOTIFY` listener | Always on | One dedicated database connection per copy, outside the pool |
 | Notification dispatcher | On each alert event | Stored event publication plus a unique row per delivery |
-| Partitions, retention, downsampling | Hourly and at startup | Whichever copy gets the advisory lock runs it (`pg_try_advisory_xact_lock`) |
+| Partitions, retention, downsampling, stale jobs | Hourly and at startup | Whichever copy gets the advisory lock runs it (`pg_try_advisory_xact_lock`) |
 | Duration learner, lock-settings check | Nightly | Advisory lock |
 | Event re-publication | Every 5 minutes | Advisory lock |
 
@@ -389,7 +392,7 @@ flowchart TB
 | Rule (class) | Catches | When it runs | Result |
 |---|---|---|---|
 | Failure (`FailureRule`) | A run that failed or was lost | Every finished run, and every run ended as `LOST` | Raises `FAILED_RUN` |
-| Double run (`DuplicateRunRule`) | Two instances starting the same scheduled run | Every scheduled run start, under an advisory lock per job or work group | Raises `DUPLICATE_RUN` |
+| Double run (`DuplicateRunRule`) | Two instances starting the same scheduled run | Every scheduled run start. Starts of the same job or work group are checked one after the other | Raises `DUPLICATE_RUN` |
 | Recovery (`RecoveryRule`) | A job that is running normally again | Every run event | Clears `MISSED_RUN` and `OVERRUN` |
 | Missed run (`MissedRunRule`) | A run that didn't start in time | The evaluator, every 5 s; at once on a Quartz misfire | Raises `MISSED_RUN` |
 | Double-run risk (`DuplicateRiskRule`) | A run-once job on several instances with nothing to stop double runs | The evaluator, and every registration | Raises `DUPLICATE_RISK` |
@@ -408,7 +411,7 @@ flowchart TB
     W2["Replica 2 · workers"]
     subgraph PGX["PostgreSQL: the only coordination point"]
         direction LR
-        SKIP["SKIP LOCKED<br/>due jobs · in-flight runs ·<br/>commands"] ~~~ ADV["Advisory locks<br/>maintenance runs once"] ~~~ NTF["LISTEN / NOTIFY<br/>jobplane_control"] ~~~ SES["Sessions<br/>event log"]
+        SKIP["SKIP LOCKED<br/>due jobs, long<br/>runs, commands"] ~~~ ADV["Advisory locks<br/>maintenance runs once"] ~~~ NTF["LISTEN / NOTIFY<br/>jobplane_control"] ~~~ SES["Sessions<br/>event log"]
     end
     P1["Replica 1 · long-polls"]
     P2["Replica 2 · long-polls"]
@@ -423,6 +426,8 @@ flowchart TB
 - **Run-once tasks** (partitions, downsampling, learning, re-publication): each round, the replica that gets the advisory lock (`pg_try_advisory_xact_lock`) runs the task, and the others skip that round.
 - **Wake-ups:** a change such as a pause calls `pg_notify` inside its own transaction. After the commit, every replica's `LISTEN` connection receives it and answers the long-polls it holds for the affected connectors. Each long-poll checks once more right after it's registered, so a change committed just before is never missed.
 - **Sessions and the event log** are in PostgreSQL too, so any request or event can be handled by any replica.
+
+**When two replicas save reports for the same jobs,** one waits a few milliseconds for the other. Every save locks its jobs in the same order before it writes, so two of them can't block each other ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)).
 
 ### 4.2 In-app connector
 
@@ -511,7 +516,7 @@ Every part of the connector, the module it lives in, and the thread it runs on.
 | `JobplaneConnector` | core | Registers in the background; on stop reports in-progress runs as `INTERRUPTED`, flushes for at most 2 s, deregisters | Startup, shutdown |
 | `RunReporter` | core | Run IDs (`Uuid7`), wall-clock start, monotonic duration, run events | The job's thread, non-blocking |
 | `EventBuffer` | core | 10,000 events; `offer` never blocks; oldest dropped and counted when full | — |
-| `EventShipper` | core | Batches of up to 200 events or every second; retries the same `batchId` with backoff from 1 s to 60 s | Daemon thread `jobplane-shipper` |
+| `EventShipper` | core | Batches of up to 200 events or every second; numbers each batch and retries the same one with backoff from 1 s to 60 s; drops it only if the server refuses it or fails on it 10 times | Daemon thread `jobplane-shipper` |
 | `ControlLoop` | core | Long-polls, applies desired state, runs commands, reports results, re-registers on request | Daemon thread `jobplane-control` |
 | `DesiredStateStore` | core | Desired state per job key and the applied sequence; lock-free `isPaused` | — |
 | `RunLogBuffers`, `LogRedactor` | core | First 100 and last 400 lines per run (64 KB), at most 50 buffers; secrets redacted | Job threads, shipper |
@@ -551,11 +556,11 @@ sequenceDiagram
     Note over T,B: job thread work ends here: no network, no locks
     loop every 1 s or 200 events (own thread)
         S->>B: drain up to 200 events
-        S->>P: POST event-batches (batchId)
+        S->>P: POST event-batches (batchSeq)
         alt accepted
             P-->>S: 202
-        else 429, 503 or network error
-            S->>S: back off 1 s to 60 s, same batchId
+        else 429, 5xx or no answer
+            S->>S: back off 1 s to 60 s, same batch
         end
     end
 ```
@@ -596,12 +601,12 @@ The connector starts two threads of its own, and a third only when the first run
 |---|---|---|---|
 | App scheduler threads (Spring `TaskScheduler`, Quartz workers) | The application | Run jobs; the aspect or Quartz listener records starts and finishes and hands events to the buffer | Make network calls or wait on Jobplane |
 | `jobplane-shipper` | Connector core, at startup | Drains the buffer, sends batches, uploads log excerpts, retries with backoff | Touch job state |
-| `jobplane-control` | Connector core, at startup | Holds the long-poll, applies desired state, dispatches commands, reports results | Run job code itself |
+| `jobplane-control` | Connector core, at startup | Holds the long-poll, applies desired state, dispatches commands, reports results, registers again when the job list changes | Run job code itself |
 | `jobplane-manual-trigger` | Starter, on the first run-now command | Runs one manual run at a time through the bean proxy (queue of 10) | Start a manual run while the same run-once job is running in this JVM |
 
 #### Connection states
 
-The connector's connection to the server moves through these states. **In every state, jobs keep running**: the states only change whether events are delivered now, later, or (once the buffer is full) partly dropped.
+The connector's connection to the server moves through these states. **In every state, jobs keep running**: the states only change whether events are delivered now, later or, in two rare cases, not at all.
 
 ```mermaid
 stateDiagram-v2
@@ -614,16 +619,18 @@ stateDiagram-v2
     [*] --> Registering: application ready
     Registering --> Registering: server unreachable
     Registering --> Connected: agentId and desired state received
-    Connected --> Retrying: 429, 503 or network error
-    Retrying --> Connected: batch accepted
+    Connected --> Retrying: 429, 5xx or no answer
+    Retrying --> Connected: batch accepted or dropped
     Retrying --> Overflowing: 10,000 events buffered
     Overflowing --> Connected: server reachable again
-    Connected --> Registering: 404 AGENT_NOT_FOUND
-    Connected --> TokenRejected: 401
+    Connected --> Registering: asked to, jobs changed or batch dropped
+    Connected --> TokenRejected: 401 or 403
     TokenRejected --> Registering: retry every 5 minutes
     Connected --> Stopping: application shutdown
     Stopping --> [*]: report INTERRUPTED, flush up to 2 s, deregister
 ```
+
+**Events are dropped in only two cases:** the buffer is full, or the server refuses a batch as invalid or fails on it 10 times. Without that second rule, one bad batch would hold up every report behind it. Every drop is logged and counted. After dropping a batch, the connector registers again, so the server learns which runs are still going ([LLD §11.1](03-low-level-design.md#111-connector-core)).
 
 #### Host-app safety contract
 
@@ -650,7 +657,7 @@ The rules that make the connector safe to put in any app, and how each one is en
 - **It never runs job code.** The CronJob controller runs the jobs. Run now creates a Job from the CronJob's own template, as `kubectl create job --from=cronjob/<name>` does.
 - **One active copy per cluster.** A second copy can wait as a standby; a Kubernetes Lease decides which copy leads.
 - **Only the namespaces it's given.** It watches and changes nothing outside them; its permissions are in [§6.3](#63-kubernetes-network-policies-and-permissions).
-- **Restarts are safe.** Each run's ID is its Job's UID, so a restarted agent never creates duplicate runs.
+- **Restarts and handovers are safe.** Each run's ID is its Job's UID, so a restarted agent or a standby never creates duplicate runs. Runs in progress stay open until their real outcome is known.
 
 Detail: [LLD §11.3](03-low-level-design.md#113-kubernetes-agent).
 
@@ -746,315 +753,475 @@ sequenceDiagram
 
 ## 5. Deployment Architecture
 
+> **In short:** A production install is two or more copies of the server and a PostgreSQL database with a standby, spread over two availability zones (separate data centres in one region) behind a load balancer. Two Helm charts install it on Kubernetes: one for the server, one for the agent. AWS is the worked example here; GCP, Azure and self-hosted Kubernetes follow the same design with their own services.
+
+**Key points**
+
+- **It survives losing a zone.** The server copy in the other zone keeps working, and the database switches to its standby if the primary was in the lost zone.
+- **Only the load balancer accepts traffic from the internet.** The servers can only call out, and the database has no internet access at all.
+- **Two charts to install.** The server chart goes in once; the agent chart goes in once per cluster whose CronJobs should be watched.
+- **The same charts everywhere.** Development, staging and production differ only in their settings. Local trials use Docker Compose instead.
+- **If Jobplane goes down, jobs keep running.** An outage costs you the view and the controls, never the jobs ([§10.1](#101-high-availability)).
+
+| Part | The question it answers |
+|---|---|
+| [5.1 Topology](#51-topology-aws-reference) | Where does each piece run, and what happens if a zone fails? |
+| [5.2 Helm charts](#52-what-the-helm-charts-install) | What gets installed in my cluster? |
+| [5.3 Environments](#53-environments) | How do local, development, staging and production differ? |
+| [5.4 Provider mapping](#54-provider-mapping) | What do I use on GCP, Azure or my own cluster? |
+| [5.5 Topology options](#55-topology-options) | Can one server watch several clusters, or apps on virtual machines? |
+| [5.6 Operational notes](#56-operational-notes) | What do I need to know before going to production? |
+
 ### 5.1 Topology (AWS reference)
 
-The reference spreads every tier across two availability zones. Application subnets have no inbound route from the internet; data subnets have no internet route at all.
+> **In short:** The server, the database and the way out to the internet each exist in two availability zones. One load balancer takes in all outside traffic and shares it between the server copies. Both copies use the same primary database, and if it fails, the standby in the other zone takes over.
+
+**Key points**
+
+- **From outside:** browsers, automation and connectors in other networks come in through the load balancer over HTTPS.
+- **From the same cluster:** apps and the agent call the server directly through its internal Kubernetes Service, which picks either copy.
+- **Going out:** calls to the identity provider (sign-in), Slack, Discord and email leave through a NAT gateway in each zone.
 
 ```mermaid
 flowchart TB
-    USERS(["Browsers · automation ·<br/>external connectors"])
-    ALB["ALB + AWS WAF<br/>HTTPS 443 · both zones"]
-    subgraph VPC["AWS region · VPC"]
-        subgraph AZA["Availability zone A"]
-            subgraph APPA["App subnet A · EKS"]
-                SRVA["server<br/>replica 1"]
-                WLA["apps · agent<br/>(leader)"]
-            end
-            subgraph DATAA["Data subnet A"]
-                RDSA[("RDS primary")]
-            end
-            subgraph PUBA["Public subnet A"]
-                NATA["NAT A"]
-            end
-        end
-        subgraph AZB["Availability zone B"]
-            subgraph APPB["App subnet B · EKS"]
-                SRVB["server<br/>replica 2"]
-                WLB["apps · agent<br/>(standby)"]
-            end
-            subgraph DATAB["Data subnet B"]
-                RDSB[("RDS standby<br/>sync replica")]
-            end
-            subgraph PUBB["Public subnet B"]
-                NATB["NAT B"]
-            end
-        end
+    USERS(["Browsers<br/>Automation<br/>Connectors in<br/>other networks"])
+    ALB["Load balancer +<br/>web firewall<br/>ALB · AWS WAF"]
+    subgraph AZA["Availability zone A"]
+        WLA["Your apps ·<br/>agent (active)"]
+        SRVA["jobplane-server<br/>copy 1"]
+        NATA["NAT gateway<br/>way out"]
+        RDSA[("PostgreSQL<br/>primary")]
     end
-    EXTD(["IdP · Slack · Discord · SMTP"])
-    USERS --> ALB
-    ALB -->|"8080"| SRVA
-    ALB -->|"8080"| SRVB
-    WLA -->|"8080"| SRVA
-    WLB -->|"8080"| SRVB
-    SRVA -->|"5432 TLS"| RDSA
-    SRVB -->|"5432 TLS"| RDSA
-    SRVB -.->|"after failover"| RDSB
+    subgraph AZB["Availability zone B"]
+        SRVB["jobplane-server<br/>copy 2"]
+        WLB["Your apps ·<br/>agent (standby)"]
+        RDSB[("PostgreSQL<br/>standby")]
+        NATB["NAT gateway<br/>way out"]
+    end
+    EXTD(["Sign-in provider<br/>Slack · Discord<br/>Email"])
+    USERS -->|"HTTPS"| ALB
+    WLA -->|"in-cluster"| SRVA
+    ALB --> SRVA
+    ALB --> SRVB
+    WLB -->|"in-cluster"| SRVB
     SRVA --> NATA
+    SRVA --> RDSA
+    SRVB --> RDSA
     SRVB --> NATB
+    SRVB -.->|"after failover"| RDSB
     NATA --> EXTD
     NATB --> EXTD
 ```
 
-| Element | Reference configuration |
+Read it top to bottom: who calls, the load balancer, the two zones, then the outside services. After a database failover, the server copies use the standby instead (dotted arrow). Every port is listed in [§6.2](#62-network-flows-and-ports).
+
+**Three kinds of subnet in each zone**
+
+| Subnet | What's in it | Internet access |
+|---|---|---|
+| Public | The load balancer's endpoint and the NAT gateway | In through the load balancer, out through NAT |
+| App | EKS nodes running the server, your apps and the agent | Out only, through NAT |
+| Data | PostgreSQL | None |
+
+**What each piece is on AWS**
+
+| Piece | Setup |
 |---|---|
-| Load balancer | ALB with AWS WAF, HTTPS listener with an ACM certificate, HTTP→HTTPS redirect, idle timeout above the 30 s long-poll (60 s) |
-| Compute | EKS managed node groups in two AZs; `jobplane-server` Deployment with 2+ replicas, topology spread across zones, PodDisruptionBudget `minAvailable: 1` |
-| Kubernetes agent | One Deployment per cluster (1 replica, or 2 for a warm standby); Lease-based leadership |
-| Database | RDS for PostgreSQL 16+, Multi-AZ, encrypted with KMS, automated backups with point-in-time recovery, `rds.force_ssl=1` |
-| Secrets | Secrets Manager (database credentials, OIDC client secret, encryption key, initial admins), synced into Kubernetes Secrets by External Secrets Operator |
-| Egress | NAT gateway per AZ; optional egress proxy that allow-lists the identity provider, Slack, Discord and SMTP hosts |
+| Load balancer | ALB with AWS WAF, a web firewall. HTTPS with an ACM certificate; plain HTTP is redirected. Idle timeout of 60 s, because connectors hold a request open for up to 30 s |
+| Compute | EKS managed node groups in both zones. `jobplane-server` runs 2+ copies, kept in different zones by topology spread, and a PodDisruptionBudget (`minAvailable: 1`) keeps at least one up while nodes are drained |
+| Kubernetes agent | One Deployment per cluster, with one copy, or two for a warm standby. A Kubernetes Lease decides which copy is active |
+| Database | RDS for PostgreSQL 16+, Multi-AZ, encrypted with KMS, TLS required (`rds.force_ssl=1`), automated backups with point-in-time recovery |
+| Secrets | Kept in Secrets Manager (database credentials, OIDC client secret, encryption key, initial admins) and copied into Kubernetes Secrets by External Secrets Operator |
+| Way out (egress) | One NAT gateway per zone. Optionally, an egress proxy that allows only the identity provider, Slack, Discord and SMTP hosts |
 | Images | ECR, scanned on push |
 
 ### 5.2 What the Helm charts install
 
-Two charts. The server chart is installed once per Jobplane installation; the agent chart once per cluster whose CronJobs should be watched.
+> **In short:** The server chart is installed once and brings the way in, the server copies, their secrets and the network rules. The agent chart is installed once in each cluster whose CronJobs should be watched, and brings the agent with only the permissions it needs.
+
+**Key points**
+
+- **Two ports, one of them private.** The application answers on 8080. Health checks and metrics answer on 8081, which the Ingress never exposes.
+- **Node maintenance never stops every copy.** The PodDisruptionBudget keeps at least one server running.
+- **The agent can only touch the namespaces you list.** Its permissions are granted namespace by namespace, and there's a read-only version.
 
 ```mermaid
 flowchart TB
-    subgraph SC["Chart jobplane-server · namespace jobplane"]
+    subgraph SC["Server chart: jobplane-server · installed once"]
         direction LR
-        ING["Ingress"] --> SVC1["Service<br/>8080 · 8081"] --> DEP["Deployment<br/>2+ replicas"]
-        PDB["PodDisruptionBudget"] -.-> DEP
-        DEP --> SEC1["Secret / ExternalSecret<br/>DB · OIDC · key"]
-        NP1["NetworkPolicies"] -.-> DEP
+        ING["Ingress<br/>the way in"] --> SVC1["Service<br/>8080 · 8081"] --> DEP["Deployment<br/>2+ server copies"]
+        PDB["PodDisruptionBudget<br/>keeps one copy up"] -.-> DEP
+        NP1["NetworkPolicies<br/>allowed traffic"] -.-> DEP
+        DEP --> SEC1["Secret or<br/>ExternalSecret<br/>passwords · keys"]
     end
-    subgraph AC["Chart jobplane-agent-kubernetes · one per cluster"]
+    subgraph AC["Agent chart: jobplane-agent-kubernetes · once per cluster"]
         direction LR
-        DEP2["Deployment<br/>1 or 2 replicas"] --> SA2["ServiceAccount"]
-        SA2 --> RB["RoleBinding per<br/>watched namespace"] --> CR["ClusterRole"]
-        SA2 --> LRB["Role · leases"]
+        DEP2["Deployment<br/>1 or 2 copies"] --> SA2["ServiceAccount<br/>agent identity"]
+        SA2 --> RB["RoleBinding<br/>per namespace"] --> CR["ClusterRole<br/>what it may do"]
+        SA2 --> LRB["Role for leases<br/>one active copy"]
         DEP2 --> SEC2["Secret<br/>agent token"]
     end
     SC ~~~ AC
 ```
 
-| Object | Chart | Notes |
+Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
+
+| Chart | Object | What it's for |
 |---|---|---|
-| Deployment, Service, Ingress | Server | Service exposes 8080 (application) and 8081 (management); the Ingress routes only 8080 |
-| PodDisruptionBudget | Server | `minAvailable: 1`, so node drains never take every replica |
-| Secret or ExternalSecret | Server | Database credentials, OIDC client secret, encryption key, initial admins |
-| NetworkPolicies | Server | Default deny plus the policies in §6.3 |
-| ServiceMonitor (optional) | Server | Prometheus scraping of 8081 |
-| Deployment, ServiceAccount | Agent | 1 replica, or 2 for a warm standby |
-| ClusterRole + RoleBindings | Agent | Bound only in the watched namespaces (§6.3); read-only variant available |
-| Role + RoleBinding for leases | Agent | Leader election in the agent's own namespace |
-| ValidatingAdmissionPolicy (optional) | Agent | Rejects Jobs the agent creates unless a CronJob owns them |
+| Server | Deployment | Runs two or more server copies |
+| Server | Service, Ingress | The Service exposes 8080 (application) and 8081 (management); the Ingress routes only 8080 |
+| Server | PodDisruptionBudget | `minAvailable: 1`, so draining nodes never takes every copy |
+| Server | Secret or ExternalSecret | Database credentials, OIDC client secret, encryption key, initial admins |
+| Server | NetworkPolicies | Block everything by default, then allow only what [§6.3](#63-kubernetes-network-policies-and-permissions) lists |
+| Server | ServiceMonitor (optional) | Lets Prometheus collect metrics from 8081 |
+| Agent | Deployment, ServiceAccount | Runs one copy, or two for a warm standby, under its own identity |
+| Agent | Secret | The agent token it uses to call the server |
+| Agent | NetworkPolicy | Lets the agent reach only DNS, the Kubernetes API and the server (`agent-egress` in [§6.3](#63-kubernetes-network-policies-and-permissions)) |
+| Agent | ClusterRole + RoleBindings | What the agent may do, granted only in the watched namespaces ([§6.3](#63-kubernetes-network-policies-and-permissions)); a read-only version is available |
+| Agent | Role + RoleBinding for leases | Lets two copies agree on which one is active, in the agent's own namespace |
+| Agent | ValidatingAdmissionPolicy (optional) | Rejects any Job the agent creates unless a CronJob owns it |
 
 ### 5.3 Environments
 
-| Environment | Purpose | Notable differences from production |
-|---|---|---|
-| **Local** | Trials and demos (`deploy/compose`) | Docker Compose: PostgreSQL, Keycloak demo realm, server, Spring demo app, cron container using `curl`; single instance; HTTP allowed |
-| **Development** | Feature work and connector testing | Single AZ, one server replica, small database, test identity-provider realm, notifications to a test channel |
-| **Staging** | Pre-release verification, upgrade rehearsals, end-to-end tests | Production-like topology at reduced size; real identity provider; kind or real clusters with the agent |
-| **Production** | The team's real jobs | Multi-AZ, 2+ server replicas, Multi-AZ database with PITR, WAF, full alerting |
+> **In short:** Four environments, from a laptop demo to production. Local runs on Docker Compose. The other three use the same Helm charts (and, for cloud resources, the same infrastructure-as-code) and differ only in their values files.
 
-All environments are installed from the same Helm chart (and, for cloud resources, the same infrastructure-as-code). Differences are values files, not divergent templates.
+| Environment | What it's for | How it differs from production |
+|---|---|---|
+| **Local** | Trials and demos (`deploy/compose`) | Docker Compose with PostgreSQL, a Keycloak demo realm, one server, a Spring demo app and a cron container that uses `curl`. HTTP is allowed |
+| **Development** | Feature work and connector testing | One zone, one server copy, a small database, a test identity-provider realm; notifications go to a test channel |
+| **Staging** | Checking a release, rehearsing upgrades, end-to-end tests | Laid out like production but smaller. Real identity provider; `kind` (Kubernetes in Docker) or real clusters with the agent |
+| **Production** | The team's real jobs | The full setup from [§5.1](#51-topology-aws-reference): two zones, 2+ server copies, a Multi-AZ database with point-in-time recovery, WAF and full alerting |
 
 ### 5.4 Provider mapping
 
-| Role | AWS (reference) | GCP | Azure | Self-hosted Kubernetes |
+> **In short:** Jobplane needs seven standard things from wherever it runs. The table names the usual choice for each one on every platform.
+
+| What Jobplane needs | AWS (reference) | GCP | Azure | Self-hosted Kubernetes |
 |---|---|---|---|---|
 | Kubernetes | EKS | GKE | AKS | Any conformant cluster |
 | PostgreSQL 16+ | RDS for PostgreSQL (Multi-AZ) | Cloud SQL for PostgreSQL (HA) | Azure Database for PostgreSQL Flexible Server (zone-redundant HA) | CloudNativePG or Crunchy operator |
-| Edge | ALB + AWS WAF | Cloud Load Balancing + Cloud Armor | Application Gateway + WAF | Traefik or NGINX ingress, ModSecurity |
-| Secrets | Secrets Manager + KMS | Secret Manager + Cloud KMS | Key Vault | Vault or Sealed Secrets |
-| Egress | NAT gateway | Cloud NAT | NAT gateway | Egress gateway or firewall |
-| Registry | ECR | Artifact Registry | ACR | Harbor |
-| Delivery | Helm, Argo CD or Flux | Same | Same | Same |
+| Way in: load balancer and web firewall | ALB + AWS WAF | Cloud Load Balancing + Cloud Armor | Application Gateway + WAF | Traefik or NGINX ingress, ModSecurity |
+| Secret store and encryption keys | Secrets Manager + KMS | Secret Manager + Cloud KMS | Key Vault | Vault or Sealed Secrets |
+| Way out (egress) | NAT gateway | Cloud NAT | NAT gateway | Egress gateway or firewall |
+| Image registry | ECR | Artifact Registry | ACR | Harbor |
+| Installing and updating | Helm, Argo CD or Flux | Same | Same | Same |
 
 ### 5.5 Topology options
 
-| Topology | How |
+> **In short:** One Jobplane server can watch jobs in many places. Connectors in the same cluster call it directly; everything else comes in through the load balancer.
+
+| Where things run | How they connect |
 |---|---|
-| Single cluster | Server, agent and applications in one cluster; connectors use the internal Service |
+| Everything in one cluster | Connectors call the server through its internal Service |
 | Several clusters | One agent per cluster, each reporting to the one server through the load balancer |
-| Outside Kubernetes | Starter-based apps and `jobctl` on VMs reach the server through the load balancer |
-| Server outside Kubernetes | Possible (container or JAR plus PostgreSQL), but without the agent's cluster features |
+| Apps outside Kubernetes | Apps with the starter, and `jobctl` (next release), run on virtual machines and go through the load balancer |
+| The server outside Kubernetes | Possible, as a container or JAR with PostgreSQL. You then set up the way in, the secrets and the network rules yourself. Agents in your clusters still report to it through the load balancer |
 
 ### 5.6 Operational notes
 
-- **Probes** run on the management port (8081 by chart default), which the load balancer doesn't expose. Readiness stays down until partitions for the next 7 days exist.
-- **Database connections:** each replica holds its pool plus one dedicated `LISTEN` connection; size `max_connections` for both.
-- **No sticky sessions:** sessions live in PostgreSQL.
-- **Graceful shutdown:** open long-polls complete with `204`, so connectors reconnect to another replica.
-- **Required configuration** (startup fails without it): database, OIDC client, public URL, encryption key, initial admins.
-- **Argo CD and Flux:** add `ignoreDifferences` for `/spec/suspend` (and `/spec/schedule` if reschedule is used), or self-heal undoes pauses ([HLD §13](02-high-level-design.md#13-gitops-interplay)).
-- **Instance identity:** app Deployments should expose `POD_NAME`, `NODE_NAME` and `POD_NAMESPACE` through the Downward API.
+> **In short:** Four things to set up before production, and three things the server already handles.
+
+**Set these up**
+
+- **Required settings.** The server refuses to start without its database, OIDC client, public URL, encryption key and initial admins.
+- **Database connections.** Each server copy uses its connection pool plus one extra connection that listens for wake-ups (`LISTEN`). Set PostgreSQL's `max_connections` high enough for all copies.
+- **Argo CD and Flux.** Both put a CronJob back to what Git says (Argo CD does when self-heal is on), which undoes a pause. In Argo CD, use `ignoreDifferences` to leave `/spec/suspend` alone, and `/spec/schedule` too if you use reschedule. The design has no Flux equivalent yet, but Jobplane does show when a change was put back ([HLD §13](02-high-level-design.md#13-gitops-interplay)).
+- **Pod and node names.** Give your app Deployments `POD_NAME`, `NODE_NAME` and `POD_NAMESPACE` through the Kubernetes Downward API, so Jobplane can show which pod and node ran a job.
+
+**Already handled**
+
+- **Health checks** use the management port (8081 by chart default), which the load balancer doesn't expose. A copy isn't marked ready until the database partitions for the next 7 days exist.
+- **No sticky sessions.** Sign-in sessions live in PostgreSQL, so any copy can serve any request.
+- **Clean shutdown.** A copy that's stopping answers its open long-polls with `204` (nothing new), and the connectors reconnect to another copy.
 
 ---
 
 ## 6. Network & Security Architecture
 
+> **In short:** Jobplane can pause and start production jobs, so it's built to limit three things: who can reach it, what each caller may do, and how much harm a stolen credential could cause. The network is split into six zones, and each accepts only the traffic it needs. People, automation and connectors each have their own kind of credential.
+
+**Key points**
+
+- **One door from the internet.** Outside traffic enters only through the load balancer, which handles HTTPS and adds a web firewall and rate limits. The database can't be reached from the internet at all.
+- **Connectors always call in.** Jobplane never opens a connection into a team's app, so your apps don't have to open a port for it.
+- **No role, no access.** People and automation can do only what their role allows, and roles are granted per environment.
+- **An agent token opens very little.** It works only on the connector API, in one environment, and can be revoked on its own.
+- **The worst case is limited.** Jobplane can only act on jobs that already exist. It can't run new code, and every action is recorded.
+
+| Part | The question it answers |
+|---|---|
+| [6.1 Trust zones](#61-trust-zones) | Which parts of the network may talk to each other? |
+| [6.2 Network flows and ports](#62-network-flows-and-ports) | Which ports need to be open, and for whom? |
+| [6.3 Kubernetes network policies and permissions](#63-kubernetes-network-policies-and-permissions) | What can each pod reach, and what may the agent do in my cluster? |
+| [6.4 Controls by layer](#64-controls-by-layer) | What protects Jobplane at each layer? |
+| [6.5 Credential planes](#65-credential-planes) | How does each caller prove who it is? |
+| [6.6 Authorization](#66-authorization) | What can each role do? |
+| [6.7 Most exposed surfaces](#67-most-exposed-surfaces) | Where would an attacker start, and what stops them? |
+| [6.8 Blast-radius controls](#68-blast-radius-controls) | If something is compromised, how far does it get? |
+
 ### 6.1 Trust zones
 
-Six zones with strict boundaries. Nothing in the data zone has internet ingress or egress, and the application zone reaches the outside only through controlled egress.
+> **In short:** A zone is a part of the network with its own rules about who may connect to it. There are six. The closer a zone is to the data, the fewer callers it accepts, and the database accepts only the server.
 
 ```mermaid
 flowchart TB
-    subgraph Z0["Zone 0 · Untrusted (Internet and other networks)"]
-        BRW["Browsers"]
-        AUTZ["Automation"]
-        EXCZ["External connectors"]
-    end
-    subgraph Z1["Zone 1 · Edge"]
-        EDGEZ["WAF + load balancer<br/>TLS 1.2+ · HSTS · rate limits ·<br/>optional IP allow-list for UI and /api"]
-        INGZ["Ingress controller"]
-    end
-    subgraph Z2["Zone 2 · Workload (team's applications)"]
-        INCZ["In-cluster connectors<br/>starter · Kubernetes agent"]
-    end
-    subgraph Z3["Zone 3 · Application (private, namespace jobplane)"]
-        SRVZ["jobplane-server pods<br/>:8080 app · :8081 management"]
-    end
-    subgraph Z4["Zone 4 · Data (isolated, no internet route)"]
-        DBZ[("PostgreSQL :5432<br/>TLS · encrypted at rest")]
-    end
-    subgraph Z5["Zone 5 · Controlled egress"]
-        EGZ["NAT / egress gateway<br/>allow-listed destinations"]
-    end
-    DEST["Identity provider · Slack · Discord · SMTP · webhooks"]
-    BRW & AUTZ & EXCZ -->|"HTTPS 443"| EDGEZ
-    EDGEZ --> INGZ
-    INGZ -->|"8080 (mesh mTLS optional)"| SRVZ
-    INCZ -->|"8080 · allowed namespaces only"| SRVZ
-    SRVZ -->|"5432 · TLS verify-full"| DBZ
-    SRVZ -->|"443 · 587"| EGZ
-    DBZ ~~~ EGZ
-    EGZ --> DEST
+    Z0["0 · UNTRUSTED<br/>Browsers<br/>Automation<br/>Connectors in<br/>other networks"]
+    Z1["1 · EDGE<br/>Load balancer<br/>or ingress, with<br/>a web firewall"]
+    Z2["2 · YOUR APPS<br/>Connectors in<br/>the same cluster"]
+    Z3["3 · APPLICATION<br/>jobplane-server"]
+    Z4[("4 · DATA<br/>PostgreSQL")]
+    Z5["5 · WAY OUT<br/>NAT gateway or<br/>egress proxy"]
+    EXT(["Sign-in provider<br/>Slack · Discord<br/>Email<br/>Webhooks"])
+    Z0 -->|"443 · HTTPS"| Z1
+    Z1 -->|"8080"| Z3
+    Z2 -->|"8080, allowed<br/>namespaces"| Z3
+    Z3 -->|"5432 · TLS"| Z4
+    Z3 -->|"443 · 587 · 465"| Z5
+    Z5 --> EXT
+    style Z3 stroke-width:3px
 ```
+
+Read it top to bottom. Each numbered box is a zone, and each arrow is allowed traffic with its port.
+
+| Zone | What's in it | Who can connect to it |
+|---|---|---|
+| **0 · Untrusted** | Everything on the internet or in other networks | Not controlled by Jobplane |
+| **1 · Edge** | The load balancer or ingress, with a web firewall | Anyone, over HTTPS only |
+| **2 · Your apps** | Connectors in the same cluster: the starter inside your apps, and the Kubernetes agent | Nothing from Jobplane: connectors only call out |
+| **3 · Application** | The server, in a private subnet and its own namespace, `jobplane` | The edge, connectors in allowed namespaces, and monitoring |
+| **4 · Data** | PostgreSQL, with no route to or from the internet | The server only |
+| **5 · Way out (egress)** | A NAT gateway or egress proxy | The server only |
 
 ### 6.2 Network flows and ports
 
-| # | From | To | Port, protocol | Credential | Notes |
-|---|---|---|---|---|---|
-| 1 | Browser | Load balancer | 443, HTTPS | Session cookie + CSRF header | UI and `/api/v1`; may be limited to the corporate network |
-| 2 | Automation | Load balancer | 443, HTTPS | Bearer JWT | `/api/v1` |
-| 3 | External connector | Load balancer | 443, HTTPS | Agent token | `/connect/v1`; idle timeout above 30 s for long-polls |
-| 4 | Load balancer / ingress | Server pods | 8080, HTTP (TLS optional via mesh) | Passes through | Health of targets checked on 8081 |
-| 5 | In-cluster connector | Server Service | 8080, HTTP (mesh mTLS recommended) | Agent token | Allowed only from namespaces labelled `jobplane.io/connectors=true` |
-| 6 | Server | PostgreSQL | 5432, TLS (`verify-full`) | Database credentials | Pool plus one `LISTEN` connection per replica |
-| 7 | Server | Identity provider | 443, HTTPS | OIDC client secret | Discovery, code exchange, JWKS |
-| 8 | Server | Slack, Discord, webhooks | 443, HTTPS | Per-channel URL or signing secret | Through controlled egress; SSRF guard in the app |
-| 9 | Server | SMTP relay | 587 (STARTTLS) or 465 | SMTP credentials | Through controlled egress |
-| 10 | Kubernetes agent | Kubernetes API | 443, HTTPS | Service account token | Watches and changes allowed namespaces only |
-| 11 | Prometheus, kubelet | Server pods | 8081, HTTP | NetworkPolicy | Metrics and probes; never routed by the load balancer |
+> **In short:** Jobplane's traffic is eleven connections: five bring requests in, three stay inside, and three go out. Use these tables to set up firewalls and security groups.
 
-Agent tokens must never cross an untrusted network in plaintext: outside the cluster HTTPS is mandatory, and inside the cluster a service mesh with mTLS (or TLS on the server port) is recommended.
+**Key points**
+
+- **Only port 443 faces the outside.** The server's own ports, 8080 and 8081, stay private.
+- **Protect agent tokens on the way.** Outside the cluster HTTPS is mandatory. Inside it, a service mesh with mTLS, or TLS on the server's port, is recommended.
+
+**Coming in**
+
+| From → to | Port | Credential | Good to know |
+|---|---|---|---|
+| Browser → load balancer | 443, HTTPS | Session cookie + CSRF header | Web UI and `/api/v1`. You can limit both to the company network |
+| Automation → load balancer | 443, HTTPS | JWT | `/api/v1` |
+| Connector in another network → load balancer | 443, HTTPS | Agent token | `/connect/v1`. The idle timeout must be above 30 s, because connectors hold a request open that long |
+| Load balancer or ingress → server | 8080, HTTP | Passes the caller's on | TLS is optional here, through a service mesh. The load balancer checks the server's health on 8081 |
+| Connector in the same cluster → server | 8080, HTTP | Agent token | Allowed only from namespaces labelled `jobplane.io/connectors=true` |
+
+**Inside**
+
+| From → to | Port | Credential | Good to know |
+|---|---|---|---|
+| Server → PostgreSQL | 5432, TLS (`verify-full`) | Database credentials | A connection pool, plus one `LISTEN` connection per server copy |
+| Kubernetes agent → Kubernetes API | 443, HTTPS | Service account token | Watches and changes only the namespaces it was given |
+| Prometheus and kubelet → server | 8081, HTTP | None; limited by network policy | Metrics and health checks. The load balancer never sends requests from outside to this port |
+
+**Going out, through zone 5**
+
+| From → to | Port | Credential | Good to know |
+|---|---|---|---|
+| Server → identity provider | 443, HTTPS | OIDC client secret | Completes sign-ins, and fetches the provider's settings (discovery) and the keys that verify JWTs (JWKS) |
+| Server → Slack, Discord, webhooks | 443, HTTPS | Each channel's own URL or signing secret | The server refuses to call internal addresses (the SSRF guard, [§6.4](#64-controls-by-layer)) |
+| Server → mail server | 587 (STARTTLS) or 465 | SMTP credentials | Email alerts |
 
 ### 6.3 Kubernetes network policies and permissions
 
-| Policy | Applies to | Allows |
+> **In short:** Kubernetes enforces two sets of rules. Network policies decide which pods may connect to which, and they block everything that isn't listed. Permissions decide what the agent may do in your cluster, and they're granted one namespace at a time.
+
+**Network policies**
+
+| Policy | Applies to | What it allows |
 |---|---|---|
-| `default-deny` | Every pod in namespace `jobplane` | Nothing, unless another policy allows it |
-| `server-ingress` | `jobplane-server` pods | 8080 from the ingress controller's namespace and from namespaces labelled `jobplane.io/connectors=true`; 8081 from the monitoring namespace |
-| `server-egress` | `jobplane-server` pods | DNS (53); PostgreSQL (5432); 443 and 587 to the egress gateway or NAT |
-| `agent-egress` | Agent pods | DNS; Kubernetes API (443); the server Service (8080) |
+| `default-deny` | Every pod in the `jobplane` namespace | Nothing, unless another policy allows it |
+| `server-ingress` | Server pods | 8080 from the ingress controller's namespace and from namespaces labelled `jobplane.io/connectors=true`; 8081 from the monitoring namespace |
+| `server-egress` | Server pods | DNS (53); PostgreSQL (5432); 443, 587 and 465 to the outside, through the egress gateway or NAT |
+| `agent-egress` | Agent pods | DNS; the Kubernetes API (443); the server, on 8080 in the same cluster or on 443 through the load balancer from another one |
 
-The agent's ClusterRole is bound with a RoleBinding in each watched namespace, never cluster-wide:
+**With a cloud load balancer that sends traffic straight to the pods,** as an AWS ALB can, there's no ingress namespace to allow. Allow the load balancer's subnets in `server-ingress` instead: 8080 for requests, and 8081 for its health checks.
 
-| Resource | Verbs | Why |
+**What the agent may do**
+
+| Kubernetes resource | Allowed verbs | What the agent uses it for |
 |---|---|---|
-| `cronjobs` | get, list, watch, patch | Discover; pause, resume, reschedule |
-| `jobs` | get, list, watch, create, delete | Runs; run now; cancel |
-| `pods`, `pods/log` | get, list, watch; get | Executor, end reasons; failure logs |
-| `deployments`, `horizontalpodautoscalers` | get, list, watch | Replica hints |
-| `leases` (agent's own namespace) | get, create, update | Leader election |
+| `cronjobs` | get, list, watch, patch | Find CronJobs; pause, resume and reschedule them |
+| `jobs` | get, list, watch, create, delete | Follow runs; run now; cancel |
+| `pods` | get, list, watch | See where a run executed and how it ended |
+| `pods/log` | get | Fetch the log of a failed run |
+| `deployments`, `horizontalpodautoscalers` | get, list, watch | See how many copies an app may have, to warn about double runs |
+| `leases`, in the agent's own namespace only | get, create, update | Decide which agent copy is active |
 
-Read-only mode drops `patch`, `create` and `delete`. An optional `ValidatingAdmissionPolicy` rejects any Job the agent creates unless a CronJob owns it.
+- **One namespace at a time.** The agent's ClusterRole is bound with a RoleBinding in each watched namespace, never cluster-wide.
+- **Read-only mode** takes away every permission to change your jobs: `patch` on CronJobs, and `create` and `delete` on Jobs.
+- **Creating Jobs is the most powerful of these,** because a Job can run any container. An optional `ValidatingAdmissionPolicy` closes that gap: it rejects any Job the agent creates unless a CronJob owns it.
 
 ### 6.4 Controls by layer
+
+> **In short:** Every request passes several independent checks, so one mistake doesn't open everything.
+
+| Layer | What it does |
+|---|---|
+| **Edge** | Encrypts traffic, blocks known attack patterns, slows down floods and refuses oversized requests. You can limit the web UI and management API to the company network while connectors still get through |
+| **Application** | Refuses anything not explicitly allowed and checks the caller's role in each environment. Protects browser sessions from theft and forged requests, limits request sizes and rates, keeps internals out of error messages, and records every change |
+| **Data** | Accepts connections only from the server, over TLS. Everything is encrypted at rest, backups included. The server's database user owns only the Jobplane schema |
+| **Secrets** | Kept in a secret store, never in images or config files. Agent tokens are stored only as hashes, and alert-channel settings are encrypted |
+| **Egress** | By default, webhooks can call only public HTTPS addresses, never internal ones (the SSRF guard). A network allow-list can back this up |
+
+<details>
+<summary>Developer detail: the exact controls in each layer</summary>
 
 | Layer | Controls |
 |---|---|
 | **Edge** | TLS 1.2+ with HSTS; WAF managed rules; rate-based rules on `/login` and `/connect/v1`; request size cap; optional IP allow-list for the UI and `/api/v1` while `/connect/v1` stays reachable for connectors |
-| **Application** | Three filter chains, deny by default; roles per environment; CSRF on browser changes; `__Host-` session cookie (HttpOnly, Secure, SameSite=Lax); body limits before parsing (1 MB connector, 256 KB management); JSON depth and string limits; per-token rate limits; security headers (CSP `default-src 'self'`, `frame-ancestors 'none'`); RFC 9457 errors without internals; audit of every change |
+| **Application** | Three filter chains, deny by default; roles per environment; CSRF on browser changes; `__Host-` session cookie (HttpOnly, Secure, SameSite=Lax); body limits before parsing (1 MB connector, 256 KB management); JSON depth and string limits; rate limits per token and per instance; security headers (CSP `default-src 'self'`, `frame-ancestors 'none'`); RFC 9457 errors without internals; audit of every change |
 | **Data** | Private subnet, reachable only from the server (security group or NetworkPolicy); TLS `verify-full`; encryption at rest including backups and snapshots; least-privilege database role that owns only the Jobplane schema |
 | **Secrets** | Secret store, never images or config files; agent tokens stored as SHA-256 hashes; channel settings in AES-256-GCM with a key-ID byte for rotation; database credential rotation through the secret store |
-| **Egress** | SSRF guard (HTTPS only, resolve at send time, block private, loopback, link-local and metadata addresses, no redirects); network allow-list as a second line |
+| **Egress** | SSRF guard (HTTPS only, resolve at send time, block private, loopback, link-local and metadata addresses, no redirects); optional network allow-list as a second line |
+
+Implementation details are in [LLD §12](03-low-level-design.md#12-security-implementation).
+
+</details>
 
 ### 6.5 Credential planes
 
+> **In short:** There are three kinds of caller, each with its own kind of credential. People sign in through your identity provider and get a browser session. Automation uses a short-lived JWT from the same provider. Connectors use an agent token that Jobplane issues.
+
 ```mermaid
-flowchart TB
-    subgraph PL1["Plane 1 · People (OIDC, backend-for-frontend)"]
-        direction LR
-        U1["Lead · on-call · admin"] -->|"session cookie + CSRF header"| S1["jobplane-server<br/>UI and /api/v1"]
-        S1 -->|"authorization code exchange"| I1["Identity provider"]
+flowchart LR
+    PEOPLE["People<br/>lead · on-call ·<br/>admin"]
+    AUTO["Automation<br/>scripts · CI"]
+    CONN["Connectors<br/>starter · agent ·<br/>check-ins"]
+    subgraph SRV["jobplane-server: two doors"]
+        MGMT["Management API<br/>and web UI<br/>/api/v1"]
+        CAPI["Connector API<br/>/connect/v1"]
     end
-    subgraph PL2["Plane 2 · Automation"]
-        direction LR
-        U2["Scripts · CI · IaC"] -->|"bearer JWT from the same IdP"| S2["jobplane-server<br/>/api/v1"]
-    end
-    subgraph PL3["Plane 3 · Connectors"]
-        direction LR
-        U3["Starter · agent · jobctl · check-ins"] -->|"bearer jp_agt_ token<br/>one environment · INGEST / CONTROL"| S3["jobplane-server<br/>/connect/v1"]
-    end
-    PL1 ~~~ PL2 ~~~ PL3
+    IDP["Identity<br/>provider"]
+    PEOPLE -->|"session cookie"| MGMT
+    AUTO -->|"short-lived JWT"| MGMT
+    CONN -->|"agent token"| CAPI
+    MGMT -->|"signs people in,<br/>checks JWTs"| IDP
 ```
 
-People need single sign-on without tokens in the browser; automation needs non-interactive credentials from the same provider; connectors are machines across many hosts and need credentials that can be revoked one at a time and reach one environment only ([ADR-008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md)). Sessions end at logout or expiry, JWTs by short lifetime, agent tokens immediately on revocation.
+Read it left to right: who calls, with which credential, and which door it opens.
+
+| Caller | Credential | What it opens | When it stops working |
+|---|---|---|---|
+| **People** | Session cookie plus a CSRF header, after signing in with OIDC | The web UI and `/api/v1`, as far as their role allows | At logout or when the session expires |
+| **Automation** (scripts, CI, infrastructure as code) | JWT from the same identity provider | `/api/v1`, as far as its role allows | When it expires, after a short time |
+| **Connectors** (starter, agent, check-in scripts, and `jobctl` in the next release) | Agent token (`jp_agt_…`) for one environment, allowed to report (`INGEST`), take instructions (`CONTROL`) or both | `/connect/v1`, in that environment only | As soon as it's revoked, or when it expires |
+
+**Why three kinds.** People need single sign-on without tokens in the browser, where a malicious script could steal them. So the server completes the sign-in and keeps the tokens (a "backend-for-frontend"). Automation needs a credential that works with nobody present. Connectors are machines spread over many hosts, so each token must reach one environment only and be revocable on its own ([ADR-008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md)).
 
 ### 6.6 Authorization
 
+> **In short:** There are three roles, granted per environment. A `VIEWER` can look, an `OPERATOR` can also control jobs, and an `ADMIN` also manages access and settings.
+
 | Action | `VIEWER` | `OPERATOR` | `ADMIN` |
 |---|---|---|---|
-| View jobs, runs, statistics, instances, alerts | Yes | Yes | Yes |
-| View job logs in production environments | No | Yes | Yes |
-| Pause, resume, reschedule, run now, cancel; acknowledge alerts; job settings | No | Yes | Yes |
-| Tokens, channels, routes, role bindings, environments, audit log | No | No | Yes |
+| View jobs, runs, statistics, instances and alerts | Yes | Yes | Yes |
+| View job logs | Outside production only | Yes | Yes |
+| Pause, resume, reschedule, run now and cancel; acknowledge or resolve alerts; change job settings; remove jobs that are gone for good | No | Yes | Yes |
+| Manage tokens, channels, routes, role bindings and environments; read the audit log | No | No | Yes |
 
-Roles bind to users or identity-provider groups, per environment or for all; no binding means no access ([HLD §10](02-high-level-design.md#10-access-model)).
+A role is given to a user or to an identity-provider group, for one environment or for all of them. If several apply, the highest one counts. With no role, there's no access ([HLD §10](02-high-level-design.md#10-access-model)).
 
 ### 6.7 Most exposed surfaces
 
-| Surface or input | Threat | Containment |
-|---|---|---|
-| `/connect/v1` and check-ins (reachable from many networks) | Token guessing, flooding, oversized or crafted payloads | Tokens with 256 random bits and a checksum (garbage rejected before any database lookup); WAF and per-token rate limits; size limits; timestamp window; parameterized SQL; environment scoping |
-| Job log excerpts | Secrets or personal data stored; script injection in the UI | Redacted twice; 64 KB cap; shown as text; `OPERATOR` in production; 14-day retention |
-| Webhook URLs | SSRF to internal services or cloud metadata | SSRF guard plus egress allow-list |
-| Cron expressions (reschedule) | Malformed schedules | Validated in the job's own dialect |
-| Job keys, labels, instance attributes | Oversized values, script injection | Length and count limits; escaped in the UI |
+> **In short:** These are the places where outside input reaches Jobplane, so an attacker would start here. Each has several protections, so none has to be perfect on its own.
 
-A leaked agent token reaches one environment, can be revoked at once, and can only report runs or apply controls to jobs that already exist.
+| What's exposed | What could go wrong | What stops it |
+|---|---|---|
+| **The connector API and check-ins** (`/connect/v1`), reachable from many networks | Someone guesses tokens, floods the API, or sends huge or malformed requests | Tokens hold 256 random bits, plus a checksum that rejects garbage before any database lookup. Rate limits apply at the firewall, per token and per instance. Request sizes are capped, and events dated more than 7 days back or 5 minutes ahead are refused. SQL is parameterized, and a token sees only its own environment |
+| **Job log excerpts** | Secrets or personal data get stored, or a log line carries a script into the UI | Secrets are removed twice, in the connector and on the server. Excerpts are capped at 64 KB, shown as plain text and deleted after 14 days. In production, only an `OPERATOR` or `ADMIN` can read them |
+| **Webhook addresses** | Someone points a webhook at an internal service or cloud metadata (SSRF) | The SSRF guard, with an optional network allow-list behind it |
+| **Cron expressions**, when rescheduling | A malformed schedule | Checked against the rules of the job's own scheduler |
+| **Job keys, labels and instance attributes** | Oversized values, or scripts carried into the UI | Length and count limits; escaped in the UI |
+
+**If an agent token leaks,** whoever has it can send false reports, or take instructions meant for connectors, in that one environment. They can't pause or start a job, or open the UI. Revoking the token stops them at once.
 
 ### 6.8 Blast-radius controls
 
-- **No arbitrary execution:** control actions only pause, resume, re-run or reschedule existing jobs ([ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md)).
-- **Capabilities come from connectors**, so the server can't grant itself one.
-- **Environment isolation** for agent tokens; other environments answer `404`.
-- **Kubernetes:** namespace-scoped bindings, read-only mode, optional admission policy.
-- **Audit** of every control action, configuration change, token change and registration.
+> **In short:** If part of Jobplane is compromised, these limits decide how far the damage can spread.
+
+- **No new code.** Jobplane can only pause, resume, run now, reschedule or cancel jobs that already exist. Nobody can send it a command, script or container image to run ([ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md)).
+- **Connectors set the limits.** Each connector declares which actions its jobs allow, and the server can't grant itself more.
+- **Environments are separate.** An agent token works in one environment. For anything in another, the server answers `404`, as if it didn't exist.
+- **Kubernetes permissions are narrow.** They cover only the namespaces you list, and read-only mode and the optional admission policy narrow them further ([§6.3](#63-kubernetes-network-policies-and-permissions)).
+- **Everything is recorded.** The audit trail keeps every control action, configuration change, token change and registration, with who made it. Secrets such as webhook addresses and tokens never appear in it ([LLD §10.13](03-low-level-design.md#1013-audit-trail)).
 
 ---
 
 ## 7. Data Architecture
 
+> **In short:** Everything Jobplane knows is in one PostgreSQL database: which jobs exist, what ran, what people asked for, and who may do what. Details of each run are kept for weeks and totals for over a year, then deleted automatically. That leaves one database to back up, plus one encryption key.
+
+**Key points**
+
+- **One database, nothing else to run.** PostgreSQL stores the data, shares work between server copies, and wakes them when something changes. There's no message broker, cache or lock service.
+- **Everything hangs off the job.** An environment contains services, a service owns jobs, and a job has runs, commands and alerts.
+- **Details for weeks, totals for a year.** Runs are kept for 30 days and log excerpts for 14. Hourly totals stay for 400 days, so long-term charts still work.
+- **One writer for everything.** Each table belongs to one module. Three tables are shared on purpose, and in those every column has exactly one writer.
+- **Tokens and channel settings can't be read from the database.** Agent tokens are stored only as hashes. Channel settings, such as webhook addresses, are encrypted with a key that's kept elsewhere.
+
+| Part | The question it answers |
+|---|---|
+| [7.1 Persistence choice](#71-persistence-choice) | Why only PostgreSQL? |
+| [7.2 Logical data model](#72-logical-data-model) | What is stored, and how does it fit together? |
+| [7.3 Data lifecycle](#73-data-lifecycle) | How long is each thing kept? |
+| [7.4 Ownership and shared hot tables](#74-ownership-and-shared-hot-tables) | Which module may write what? |
+| [7.5 Isolation model](#75-isolation-model) | What keeps environments apart? |
+| [7.6 Backup, retention, and privacy](#76-backup-retention-and-privacy) | What do I back up, and what happens after a restore? |
+| [7.7 Data classification](#77-data-classification) | How sensitive is each kind of data, and what protects it? |
+| [7.8 Rules every migration is reviewed against](#78-rules-every-migration-is-reviewed-against) | What must every schema change follow? |
+
 ### 7.1 Persistence choice
 
-PostgreSQL is the only store, for four reasons that map to requirements ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)): strong consistency for desired state, commands and alerts; unique constraints that make idempotency atomic; native time-range partitioning for run history; and built-in coordination primitives (`SKIP LOCKED`, advisory locks, `LISTEN/NOTIFY`) that replace a message broker and a lock service. Aggregates use JPA; high-volume paths use `JdbcClient` with explicit SQL ([ADR-010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md)). Full schema: [LLD §5](03-low-level-design.md#5-database-schema).
+> **In short:** PostgreSQL 16 or later is the only store. It already covers what teams often add a message broker, a cache or a lock service for, so there's one thing to run, secure and back up.
+
+| Jobplane needs | What PostgreSQL offers |
+|---|---|
+| Settings, commands and alerts that are never half-saved | Transactions, with strong consistency |
+| A report or a click that arrives twice to count once | Unique constraints, which make idempotency atomic |
+| A cheap way to clear out old runs | Tables split by time (partitions), so a whole day can be dropped at once |
+| Server copies that share work and wake each other | `SKIP LOCKED`, advisory locks and `LISTEN/NOTIFY` |
+
+The server talks to the database in two ways ([ADR-010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md)): JPA for data that changes rarely, such as jobs and alerts, and hand-written SQL through `JdbcClient` for busy paths, such as saving runs. The reasons for choosing only PostgreSQL are in [ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md).
 
 ### 7.2 Logical data model
 
-**Catalogue, instances and runs:**
+> **In short:** An environment contains services, and a service owns jobs. Each running copy of a service is an *instance*, and each time a job executes is a *run*. People's requests (*commands*) and problems (*alerts*) are attached to the job.
+
+**One example**
+
+```mermaid
+flowchart LR
+    ENV["Environment<br/>production"] --> SVC["Service<br/>billing-api"]
+    SVC --> JOB["Job<br/>close the day,<br/>daily at 02:00"]
+    SVC --> INS["Instance<br/>one running<br/>billing-api pod"]
+    JOB --> CMD["Command<br/>run it now"]
+    JOB --> ALT["Alert<br/>missed run"]
+    JOB --> RUN["Run<br/>today at 02:00,<br/>succeeded"]
+    INS -->|"ran it"| RUN
+    style JOB stroke-width:3px
+```
+
+Read it left to right: in production, the `billing-api` service has a job that closes the day at 02:00. One of its instances ran it today. Someone can ask for another run, and a missed run raises an alert.
+
+**The same model as tables,** in four groups. The diagrams show only the main columns; [LLD §5](03-low-level-design.md#5-database-schema) has the full schema. On the lines, a fork means *many*, a circle means *possibly none*, and a double bar means *exactly one*.
+
+**1 · What exists**
 
 ```mermaid
 erDiagram
     ENVIRONMENT ||--o{ SERVICE : contains
     ENVIRONMENT ||--o{ AGENT : "registers in"
-    SERVICE ||--|| SERVICE_ACTIVITY : "silence state"
-    AGENT ||--o{ AGENT_SERVICE : reports
-    SERVICE ||--o{ AGENT_SERVICE : "reported by"
     SERVICE ||--o{ JOB : owns
-    JOB ||--|| JOB_ACTIVITY : "hot state"
-    AGENT ||--o{ AGENT_JOB_STATE : "applies and runs"
+    SERVICE ||--o{ AGENT_SERVICE : "reported by"
+    AGENT ||--o{ AGENT_SERVICE : reports
     JOB ||--o{ AGENT_JOB_STATE : "per instance"
-    JOB ||--o{ RUN_IN_FLIGHT : "running now"
-    JOB ||--o{ RUN : history
-    RUN ||--o| RUN_LOG : "log excerpt"
-    JOB ||--o{ RUN_ROLLUP_MINUTE : "per minute"
-    JOB ||--o{ RUN_ROLLUP_HOUR : "per hour"
-    AGENT ||--o{ INGEST_BATCH : sends
+    AGENT ||--o{ AGENT_JOB_STATE : "applies and runs"
 
     ENVIRONMENT {
         uuid id PK
@@ -1065,13 +1232,10 @@ erDiagram
         uuid id PK
         uuid environment_id FK
         string name
-        int max_replicas_hint
     }
     AGENT {
         uuid id PK
         uuid instance_id UK
-        string connector_type
-        jsonb attributes
         string status
         timestamptz last_seen_at
     }
@@ -1080,27 +1244,46 @@ erDiagram
         uuid service_id FK
         string job_key
         string schedule_kind
-        string concurrency
-        string single_run_guard
-        string work_key
         boolean desired_paused
         bigint desired_state_seq
-    }
-    JOB_ACTIVITY {
-        uuid job_id PK
-        timestamptz last_scheduled_activity_at
-        timestamptz next_check_at
-        bigint learned_p95_ms
-        string[] active_findings
     }
     AGENT_JOB_STATE {
         uuid agent_id PK
         uuid job_id PK
-        string[] capabilities
         bigint applied_state_seq
         string last_status
-        int runs_total
-        int lost_total
+    }
+```
+
+| Table | One row is |
+|---|---|
+| `environment` | A place where jobs run, such as production or staging |
+| `service` | One app in one environment |
+| `service_activity` | Whether that service has gone silent |
+| `agent` | One instance: a running copy of an app, or a Kubernetes agent. It also records the host, pod, node and version |
+| `agent_service` | A link: this instance reports for this service |
+| `job` | One scheduled job: its schedule and settings, plus any pause or schedule change people asked for |
+| `agent_job_state` | One job on one instance: what the instance can do and has applied, its last run, and its run counts |
+
+**How a pause reaches every instance:** each change people make gives the job a new, higher `desired_state_seq`. Each instance reports the last number it applied as `applied_state_seq`, so Jobplane can see which instances are up to date.
+
+**2 · What ran**
+
+```mermaid
+erDiagram
+    JOB ||--|| JOB_ACTIVITY : "latest state"
+    JOB ||--o{ RUN_IN_FLIGHT : "running now"
+    JOB ||--o{ RUN : history
+    JOB ||--o{ RUN_ROLLUP_MINUTE : "per minute"
+    RUN_IN_FLIGHT |o--o| RUN : "ends as"
+    RUN ||--o| RUN_LOG : "log excerpt"
+    RUN_ROLLUP_MINUTE }o--|| RUN_ROLLUP_HOUR : "added up into"
+
+    JOB_ACTIVITY {
+        uuid job_id PK
+        timestamptz last_started_at
+        timestamptz next_check_at
+        bigint learned_p95_ms
     }
     RUN_IN_FLIGHT {
         uuid run_id PK
@@ -1115,8 +1298,11 @@ erDiagram
         uuid agent_id
         string status
         string end_reason
-        jsonb executor
-        string kept_because
+    }
+    RUN_LOG {
+        uuid run_id PK
+        timestamptz started_at PK
+        text content
     }
     RUN_ROLLUP_MINUTE {
         uuid job_id PK
@@ -1124,24 +1310,37 @@ erDiagram
         int runs
         int failures
         int lost
-        int[] duration_hist
+    }
+    RUN_ROLLUP_HOUR {
+        uuid job_id PK
+        timestamptz bucket PK
+        int runs
+        int failures
+        int lost
     }
 ```
 
-**Control, alerting, notification and access:**
+Read it from the top: while a job is running, it has a row in `run_in_flight`. When it ends, that row is removed, the result is stored in `run`, and the run is added to the total for its minute.
+
+| Table | One row is |
+|---|---|
+| `job_activity` | The latest state of one job, such as its last run and when to check it next. It's separate from `job` so that frequent runs don't keep rewriting the bigger row |
+| `run_in_flight` | One run that's happening right now |
+| `run` | One run: when it started, which instance ran it, and how it ended |
+| `run_log` | The log excerpt of one run, by default only for failed runs |
+| `run_rollup_minute`, `run_rollup_hour` | One job's totals for a minute or an hour: runs, failures, lost runs and how long they took |
+| `ingest_batch` | The number of the last batch of events received from one instance, so a resend isn't counted twice |
+
+**3 · What people asked for, and what went wrong**
 
 ```mermaid
 erDiagram
     JOB ||--o{ COMMAND : receives
-    AGENT |o--o{ COMMAND : "claims or is pinned"
-    SERVICE ||--o{ ALERT : raises
     JOB |o--o{ ALERT : raises
+    SERVICE ||--o{ ALERT : raises
     ALERT ||--o{ NOTIFICATION_DELIVERY : "sent as"
     NOTIFICATION_CHANNEL ||--o{ NOTIFICATION_DELIVERY : delivers
     NOTIFICATION_CHANNEL ||--o{ NOTIFICATION_ROUTE : "target of"
-    ENVIRONMENT |o--o{ NOTIFICATION_ROUTE : "filters by"
-    ENVIRONMENT ||--o{ AGENT_TOKEN : issues
-    ENVIRONMENT |o--o{ ROLE_BINDING : scopes
 
     COMMAND {
         uuid id PK
@@ -1149,18 +1348,13 @@ erDiagram
         string type
         string status
         string idempotency_key
-        uuid target_agent_id
-        uuid claimed_by_agent_id
-        timestamptz lease_expires_at
     }
     ALERT {
         uuid id PK
         uuid service_id FK
         uuid job_id FK
         string type
-        string severity
         string status
-        int occurrences
     }
     NOTIFICATION_CHANNEL {
         uuid id PK
@@ -1169,17 +1363,33 @@ erDiagram
     }
     NOTIFICATION_ROUTE {
         uuid id PK
+        uuid channel_id FK
         uuid environment_id FK
         string min_severity
-        uuid channel_id FK
     }
     NOTIFICATION_DELIVERY {
         uuid id PK
         uuid alert_id FK
         uuid channel_id FK
-        string event
         string status
     }
+```
+
+| Table | One row is |
+|---|---|
+| `command` | One "run now" or "cancel" request, which instance claimed it, and what came of it. It can be pinned to one instance |
+| `alert` | One problem with a job, or with a whole service that has gone silent |
+| `notification_channel` | One place to send alerts, such as a Slack webhook. Its settings are encrypted |
+| `notification_route` | One rule for which alerts go to which channel, by environment, service and severity |
+| `notification_delivery` | One message about one alert to one channel, and whether it was sent |
+
+**4 · Who may do what**
+
+```mermaid
+erDiagram
+    ENVIRONMENT ||--o{ AGENT_TOKEN : issues
+    ENVIRONMENT |o--o{ ROLE_BINDING : scopes
+
     AGENT_TOKEN {
         uuid id PK
         uuid environment_id FK
@@ -1189,9 +1399,9 @@ erDiagram
     }
     ROLE_BINDING {
         uuid id PK
+        uuid environment_id FK
         string subject
         string role
-        uuid environment_id FK
     }
     AUDIT_EVENT {
         uuid id PK
@@ -1202,290 +1412,520 @@ erDiagram
     }
 ```
 
+| Table | One row is |
+|---|---|
+| `agent_token` | One token for connectors, stored only as a hash |
+| `role_binding` | One role for one person or group, in one environment or in all of them |
+| `audit_event` | One entry in the record of who did what |
+
+Two more sets of tables come from libraries: sign-in sessions (Spring Session), and events waiting to be handled (Spring Modulith).
+
 ### 7.3 Data lifecycle
+
+> **In short:** Each report from a connector updates a few tables at once. The detailed rows are deleted after weeks, while the hourly totals stay for over a year.
 
 ```mermaid
 flowchart LR
-    EVT["Run events<br/>from connectors"] --> INGT["ingest<br/>one transaction per batch"]
-    INGT --> INF["run_in_flight<br/>while running"]
-    INGT --> RUNT["run<br/>NORMAL: every run<br/>HIGH: failures, slow, manual, samples"]
-    INGT --> RMIN["run_rollup_minute<br/>every run"]
-    INGT --> HOTT["job_activity · agent_job_state<br/>hot state"]
-    LOGIN["Log excerpts"] --> RLOG["run_log"]
-    RMIN -->|"downsampled after each hour"| RHOUR["run_rollup_hour"]
-    MNTT["maintenance (hourly)"] -->|"drop partitions past retention"| RUNT & RLOG & RMIN & RHOUR
-    HISR["history: UI and API"] -.->|"reads"| RUNT & RMIN & RHOUR & HOTT & INF
+    REP["Run events<br/>and log excerpts<br/>from connectors"] --> ING["ingest<br/>saves them"]
+    ING --> NOW["Running now<br/>until it ends"]
+    ING --> LAT["Latest state<br/>overwritten<br/>each time"]
+    ING --> ROW["Run rows<br/>30 days"]
+    ING --> LOG["Log excerpts<br/>14 days"]
+    ING --> MIN["Minute totals<br/>30 days"]
+    MIN -->|"added up<br/>every hour"| HRS["Hour totals<br/>400 days"]
 ```
 
-| Table | Partitioning | Retention | Removed by |
+Read it left to right. The times show how long each thing is kept.
+
+- **One batch, one transaction.** If saving fails halfway, nothing is kept, and the connector can safely send the batch again. Log excerpts arrive separately.
+- **Every run is counted, but not every run gets a row.** Jobs that run more than once a minute (`HIGH`) would fill the database. For those, only failed, interrupted, lost, slow and manual runs are kept, plus one success every 10 minutes. All other jobs (`NORMAL`) keep every run.
+- **Late reports still count.** Every hour, the last 48 hours of hour totals are added up again from the minute totals.
+- **The UI uses both.** Lists of runs come from the run rows, and charts come from the totals.
+- **Old history is dropped in whole pieces.** An hourly task drops expired daily or monthly partitions, which is far cheaper than deleting rows one by one.
+
+| What | Table | Kept for | How it's removed |
 |---|---|---|---|
-| `run` | Daily on `started_at` | 30 days | Partition drop |
-| `run_log` | Daily | 14 days | Partition drop |
-| `run_rollup_minute` | Daily on `bucket` | 30 days | Partition drop |
-| `run_rollup_hour` | Monthly | 400 days | Partition drop |
-| `audit_event` | Monthly | 365 days | Partition drop |
-| `ingest_batch` | None | 7 days | Chunked deletes |
-| `command` | None | 90 days | Chunked deletes |
-| Resolved `alert` | None | 400 days | Chunked deletes |
-| Gone `agent` | None | 7 days after gone | Delete (cascades to its instance state) |
+| Runs in progress | `run_in_flight` | Until they end or are marked lost | Row deleted |
+| Latest state | `job_activity` | As long as the job; overwritten on each run | — |
+| Runs | `run` | 30 days | Daily partitions dropped |
+| Log excerpts | `run_log` | 14 days | Daily partitions dropped |
+| Minute totals | `run_rollup_minute` | 30 days | Daily partitions dropped |
+| Hour totals | `run_rollup_hour` | 400 days | Monthly partitions dropped |
+| Audit trail | `audit_event` | 365 days | Monthly partitions dropped |
+| Last batch number | `ingest_batch` | As long as the instance; overwritten by each batch | Deleted with the instance |
+| Commands | `command` | 90 days | Deleted in small batches |
+| Resolved alerts | `alert`, with its `notification_delivery` rows | 400 days | Deleted together, in small batches |
+| Stored events | Spring Modulith's `event_publication` | Until they've been handled | Deleted right after |
+| Instances that are gone | `agent`, with its `agent_service` and `agent_job_state` rows | 7 days after they're marked gone | Deleted together |
+
+Runs, log excerpts and totals are split by start time. Settings, such as environments, jobs, channels and roles, have no time limit.
 
 ### 7.4 Ownership and shared hot tables
 
-Each module writes only its own tables (§4.1), except two tables updated on almost every run, whose columns each have exactly one writer:
+> **In short:** Each module writes only its own tables ([§4.1](#41-jobplane-server)), and other modules go through it. Three tables are shared on purpose, and in those every column has exactly one writer.
+
+`job_activity` and `agent_job_state` are the *hot* tables: they change on almost every run.
 
 | Table | Columns | Written by |
 |---|---|---|
-| `job_activity` | Last start, finish and outcome; last scheduled activity; consecutive counters; observed runs; last sampled; reported next fire time | `ingest` |
-| `job_activity` | Next check, last expected check, active findings, duplicate and single windows | `detection` |
-| `job_activity` | Learned p95 | `maintenance` |
-| `agent_job_state` | Row creation, capabilities | `catalog` |
-| `agent_job_state` | Actual paused and schedule, applied sequence (from `JOB_STATE`); last start; last run; lifetime counters | `ingest` |
+| `job` | **What the job is:** its key, schedule and settings | `catalog` |
+| `job` | **What people asked for:** paused, schedule override and sequence number | `control` |
+| `job_activity` | **What happened:** last start, finish and outcome; last scheduled activity; consecutive counters; observed runs; last sampled; reported next fire time | `ingest` |
+| `job_activity` | **What to check:** next check, last expected check, active findings, duplicate and single windows | `detection` |
+| `job_activity` | **How long it usually takes:** learned p95 | `maintenance` |
+| `agent_job_state` | **What the instance can do:** the row itself and its capabilities | `catalog` |
+| `agent_job_state` | **What the instance reports:** actual paused state and schedule, applied sequence (from `JOB_STATE`), last start, last run, lifetime counters | `ingest` |
+
+The one general exception is clean-up: `maintenance` removes expired rows from other modules' tables.
 
 ### 7.5 Isolation model
 
-One organization per installation ([ADR-009](../decisions/ADR-009-single-tenant-per-install.md)). The isolation boundary inside an installation is the **environment**:
+> **In short:** One installation serves one organization ([ADR-009](../decisions/ADR-009-single-tenant-per-install.md)). Inside it, the **environment** is the boundary: a connector can touch only its own environment, and people get their roles per environment.
 
-1. Every agent token belongs to one environment; every connector query filters by it, and other environments' resources answer `404`.
-2. Role bindings are per environment (or all), so a user can be `OPERATOR` in staging and `VIEWER` in production.
-3. Notification routes filter by environment and service.
+- **Connectors:** every agent token belongs to one environment, and every connector query filters by it. Anything in another environment answers `404`, as if it didn't exist.
+- **People:** a role is given for one environment, or for all of them. The same person can be an `OPERATOR` in staging and a `VIEWER` in production.
+- **Alerts:** a notification route can be limited to one environment and one service.
 
-Row-level security isn't used: with one organization per installation, application-layer scoping with tests is the agreed control. It can be added later as a backstop if multi-tenancy ever arrives.
+**Row-level security isn't used.** With one organization per installation, checks in the application, covered by tests, are the agreed control. PostgreSQL's row-level security can be added later as a second barrier if one installation ever serves several organizations.
 
 ### 7.6 Backup, retention, and privacy
 
-- **Backups:** automated daily backups with point-in-time recovery on the managed database (self-hosted: the operator's WAL archiving to object storage), encrypted at rest.
-- **What matters most:** configuration tables (environments, tokens, role bindings, channels, routes, job settings, desired state) are small and critical; history tables are large and only matter going forward.
-- **Encryption key:** back it up in the secret store separately. A database backup without it can't decrypt channel settings, by design.
-- **Restore behaviour:** connectors heal on their own. An unknown agent ID gets `AGENT_NOT_FOUND`, so the connector registers again and receives the restored desired state. Commands in flight at the time of the failure may end `UNKNOWN`.
-- **Privacy:** personal data is minimal: user identifiers in role bindings, `requested_by`, `acknowledged_by` and audit actors, plus whatever job logs contain. Job logs are redacted twice and kept 14 days. Removing a person deletes their role bindings; audit actor IDs stay for 365 days as a security record.
+> **In short:** Back up one database and, separately, one encryption key. Jobs keep running during an outage and a restore. After a restore, every connector registers again by itself and gets the restored settings, so check anything people changed after the backup.
+
+**Backups**
+
+- **How:** daily automated backups with point-in-time recovery, encrypted at rest. A managed database does this for you. If you host PostgreSQL yourself, archive its change log (WAL) to object storage.
+- **What matters most:** the settings, which are small but critical: environments, tokens, role bindings, channels, routes, job settings and pauses. Run history is much larger, and Jobplane can work without it.
+- **The encryption key:** keep a copy in your secret store, apart from the database backup. A backup can't reveal channel settings without the key. That's intended, but it also means that losing the key loses those settings.
+- **Targets:** how much could be lost and how long a restore takes are in [§10.2](#102-backup-and-disaster-recovery).
+
+**After a restore**
+
+- **Every instance registers again by itself.** A registration runs out after 90 seconds without contact, so in a restored database they have all run out. The instance then swaps the settings it holds for the restored ones ([LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores)).
+- **Changes made after the backup point are gone.** A pause from that time ends, a new token stops working, and a revoked token works again. Check pauses, tokens and roles first.
+- **Checks wait 90 seconds.** That gives connectors time to reconnect and send what they buffered, so healthy instances don't look silent. A few jobs can still show one false alert, because run reports received after the backup point are gone too.
+- **Commands** that were in progress when the database failed may end as `UNKNOWN`.
+
+**Privacy**
+
+- **Little personal data is stored:** user identifiers, such as email addresses. They appear in role bindings, sign-in sessions and the audit trail, and on rows that show who created, requested, acknowledged or resolved something.
+- **Job logs and error messages** can hold more, because they contain whatever your apps write. Logs have secrets removed twice, in the connector and on the server, and are deleted after 14 days.
+- **Removing a person** deletes their role bindings. Their identifier stays in the audit trail for 365 days as a security record, and on rows they created or acted on until those are deleted.
 
 ### 7.7 Data classification
 
+> **In short:** Three kinds of secrets are stored: agent tokens, channel settings and sign-in sessions. Log excerpts come next, because an app can write anything into them. The rest is internal data, protected by roles. Everything is encrypted at rest, backups included.
+
 | Data | Sensitivity | Protection | Kept for |
 |---|---|---|---|
-| Agent tokens | Secret | SHA-256 hash only; prefix shown | Until revoked or expired |
-| Channel settings (webhook URLs, SMTP passwords, signing secrets) | Secret | AES-256-GCM; key from the secret store | Until deleted |
-| Job log excerpts | May contain personal data or secrets | Redacted twice; 64 KB cap; `OPERATOR` in production | 14 days |
-| Run rows (errors, hosts, trace IDs) | Internal | Role-based access | 30 days |
-| Summaries | Internal | Role-based access | 30 / 400 days |
-| Instance attributes | Internal | Role-based access | Instance life + 7 days |
-| User identifiers | Personal data | Role-based access; never in application logs | Audit: 365 days |
+| Agent tokens | Secret | Only a SHA-256 hash is stored; the UI shows a short prefix | No time limit, but useless once revoked or expired |
+| Channel settings (webhook URLs, SMTP passwords, signing secrets) | Secret | Encrypted with AES-256-GCM; the key comes from the secret store | Until deleted |
+| Sign-in sessions | Secret | Stay on the server; the browser gets only a cookie that scripts can't read | Until logout or expiry |
+| Job log excerpts | May contain personal data or secrets | Secrets removed twice; at most 64 KB; `OPERATOR` or higher in production | 14 days |
+| Runs (errors, hosts, trace IDs) | Internal; error messages can quote app data | Role-based access | 30 days |
+| Minute and hour totals | Internal | Role-based access | 30 and 400 days |
+| Instance details (host, pod, node, version) | Internal | Role-based access | As long as the instance exists, plus 7 days |
+| User identifiers | Personal data | Role-based access; never in application logs | 365 days in the audit trail |
 
 ### 7.8 Rules every migration is reviewed against
 
-1. Flyway only; library tables (Spring Modulith, Spring Session) are copied into migrations too.
-2. Time series are partitioned and dropped by partition, never deleted row by row.
-3. Anything updated per run lives in a narrow table with a lower fill factor.
-4. Idempotency is a unique constraint (batch IDs, idempotency keys, one active alert, one delivery per alert, channel and event).
-5. No plaintext secrets.
-6. Parameterized SQL only.
+> **In short:** Every change to the schema is checked against six rules. They keep changes traceable, clean-up cheap and duplicates out.
+
+1. **Flyway only.** Nobody changes the schema by hand. Tables that libraries need (Spring Modulith, Spring Session) are copied into the migrations too.
+2. **Drop history by partition.** Tables that grow with time are split by time and dropped piece by piece, never deleted row by row.
+3. **Keep busy rows small.** Anything updated on every run lives in a narrow table with a lower fill factor, which leaves room on each page for cheap updates.
+4. **Let the database stop duplicates.** One statement checks and stores an instance's batch number. Unique constraints do the rest: on idempotency keys, on one active alert per job and type, and on one delivery per alert, channel and event.
+5. **No plaintext secrets.**
+6. **Parameterized SQL only.** Values are never pasted into a query's text.
 
 ---
 
 ## 8. Runtime Integration Architecture
 
-The most important runtime decision: **connectors pull and the server never calls them.** A connector registers, ships events in batches, and keeps one long-poll open for instructions. The server answers each long-poll as soon as there's work, or after 30 s.
+> **In short:** This section shows how the parts work together at run time. Connectors always call the server, and the server never calls them. Each connector registers, and then does two things until its app shuts down: it sends run reports, and it keeps one request open to receive instructions. If Jobplane is slow or down, jobs carry on and the reports arrive later.
+
+**Key points**
+
+- **Your apps only make outgoing calls.** Connectors fetch their instructions from the server, so an app needs no open port for Jobplane.
+- **Instructions arrive almost at once.** The server answers the open request (a *long-poll*) as soon as there's something to do, or after 30 seconds if there isn't.
+- **Retrying is safe.** Networks fail, so connectors send things again, and the server recognises the copy. The one exception is a check-in without a run ID ([§8.2](#82-connector-protocol)).
+- **A pause and a "run now" travel differently.** A pause reaches every instance and stays. A "run now" goes to exactly one instance and happens once.
+- **Silence is noticed too.** Jobplane spots a run that never started, and an instance that hasn't been in contact for 90 seconds.
+
+| Part | The question it answers |
+|---|---|
+| [8.1 Connector lifecycle](#81-connector-lifecycle) | What does a connector do from startup to shutdown? |
+| [8.2 Connector protocol](#82-connector-protocol) | Which messages does it send, and what if one arrives twice? |
+| [8.3 Internal domain events](#83-internal-domain-events) | How do the server's modules tell each other what happened? |
+| [8.4 External integrations](#84-external-integrations) | What do you lose while an outside system is down? |
+| [8.5 The flows that matter](#85-the-flows-that-matter) | What are the main things Jobplane does, and what must always hold? |
+| [8.6 Sign-in and every UI request](#86-sign-in-and-every-ui-request) | What happens when someone signs in or clicks a button? |
+| [8.7 State machines](#87-state-machines) | Which statuses are there, and what changes them? |
+| [8.8 Desired state versus one-shot commands](#88-desired-state-versus-one-shot-commands) | Why do a pause and a "run now" work differently? |
+| [8.9 Detection timing](#89-detection-timing-when-is-a-run-missed) | When exactly does a run count as missed? |
 
 ### 8.1 Connector lifecycle
 
+> **In short:** A connector registers when its app starts. Then two loops run side by side: one sends reports, the other waits for instructions. When the app shuts down, the connector signs off.
+
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as Connector (starter, agent or jobctl)
-    participant S as jobplane-server
+    participant C as Connector
+    participant S as Jobplane server
     participant DB as PostgreSQL
-    C->>S: POST /connect/v1/registrations (instance attributes, jobs, capabilities)
-    S->>DB: upsert service, agent, jobs, instance state
-    S-->>C: agentId, desired state, stateSeq
+    C->>S: register: this is me, these are my jobs
+    S->>DB: save the instance and its jobs
+    S-->>C: your ID, plus any pauses and schedule changes
     par Reporting
-        loop every second or 200 events
-            C->>S: POST /connect/v1/event-batches (batchId, events)
-            S->>DB: claim batchId, write runs and summaries in one transaction
-            S-->>C: 202 accepted (202 duplicate on a replay)
+        loop every second, or every 200 events
+            C->>S: a batch of run events
+            S->>DB: save the batch once, all or nothing
+            S-->>C: received
         end
-    and Control
-        loop until shutdown
-            C->>S: POST /connect/v1/agents/{id}/polls (sinceSeq, wait 30 s)
-            S-->>C: desired-state changes and claimed commands, or 204
-            C->>S: PUT /connect/v1/commands/{id}/result
+    and Instructions
+        loop until the app shuts down
+            C->>S: anything for me?
+            S-->>C: a change or a command, or nothing after 30 s
+            C->>S: how the command went
         end
     end
-    C->>S: DELETE /connect/v1/agents/{id} (graceful shutdown)
+    C->>S: signing off
 ```
 
-**Resilience properties:** event delivery is at least once and storage is exactly once, because each `batchId` is claimed in the same transaction as its writes and retries reuse the same `batchId`. The long-poll is also the heartbeat. Instances silent for 90 s are marked `SILENT` and their in-flight runs end `LOST`. If the server is slow or down, applications are unaffected: connectors buffer and fail open. Run-now commands are claimed by exactly one instance and never repeated when their outcome is unknown.
+Read it top to bottom. The two loops run at the same time.
+
+**What makes this reliable**
+
+- **Nothing is counted twice.** Each instance numbers its batches, and the number is saved together with the events. If a connector isn't sure a batch arrived, it sends the same one again, and the server ignores the copy.
+- **Nothing gets lost without a trace.** While the server is busy or down, the connector sends the same batch again, for as long as it takes. It gives up only if the server refuses the batch as invalid or fails on it 10 times, so one bad batch can't hold up the reports behind it. That's logged and counted, and runs whose end was in the batch show as `LOST`.
+- **The app never waits.** While the server is slow or down, the connector keeps up to 10,000 events in memory, and jobs run as usual.
+- **Asking for instructions also shows the instance is alive.** After 90 seconds without contact, it's marked `SILENT`, and the runs it was executing end as `LOST`. When it comes back, it has to register again ([LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores)).
+- **"Run now" is never repeated.** If nobody can tell whether the job ran, the command ends as `UNKNOWN` instead of being tried again.
+
+How this looks from inside the connector is in [Connection states](#connection-states) (§4.2).
 
 ### 8.2 Connector protocol
 
-All under `/connect/v1` ([LLD §6](03-low-level-design.md#6-connector-protocol-contract)).
+> **In short:** Seven messages cover everything a connector and the server say to each other. The exact contract is in [LLD §6](03-low-level-design.md#6-connector-protocol-contract).
 
-| Message | Purpose | Idempotency |
-|---|---|---|
-| `POST /registrations` | Instance attributes, jobs, capabilities; returns agent ID and desired state | Same instance ID, same agent |
-| `POST /event-batches` | `RUN_STARTED`, `RUN_FINISHED`, `RUN_SKIPPED`, `JOB_STATE`, `SERVICE_TOPOLOGY` | `batchId` claimed once |
-| `POST /agents/{id}/polls` | Desired-state changes and claimable commands; heartbeat | Level-based state; commands claimed once |
-| `PUT /commands/{id}/result` | Command outcome | Same result again is a no-op |
-| `PUT /runs/{id}/log` | Redacted log excerpt | Replace |
-| `DELETE /agents/{id}` | Graceful shutdown | Idempotent |
-| `POST /check-ins` | Simplest integration | Safe to retry with `runId` |
+| Message | What it's for | Endpoint, under `/connect/v1` | If it's sent twice |
+|---|---|---|---|
+| **Register** | Says which instance this is, which jobs it has, and what can be done with them. Sent again when its jobs change. The answer holds its ID and its settings | `POST /registrations` | The same instance keeps the same ID |
+| **Report** | Runs that started, finished or were skipped, and the actual state of each job | `POST /event-batches` | The copy is ignored |
+| **Ask** | Waits up to 30 seconds for a changed setting or a command | `POST /agents/{id}/polls` | No harm: settings can be read again, and each command is handed out only once |
+| **Answer** | How a command went | `PUT /commands/{id}/result` | The same answer again changes nothing |
+| **Log** | The log excerpt of a run, with secrets removed | `PUT /runs/{id}/log` | The new copy replaces the old one |
+| **Sign off** | The instance is shutting down | `DELETE /agents/{id}` | Nothing more happens |
+| **Check in** | For scripts without a connector: started, succeeded or failed | `POST /check-ins` | Safe with a run ID. Without one, each copy counts as a run of its own |
 
-Limits: 1 MB bodies, 500 events per batch, 64 KB logs, 2,000 jobs per registration. Rate limits per token: 50 batches and 20 check-ins per second; 2 polls per second per agent.
+**Limits:**
+
+- **Size:** 1 MB per request, 500 events per batch, 64 KB per log excerpt, 2,000 jobs per registration.
+- **Rate:** 5 batches and 2 polls a second for each instance, and 500 batches and 20 check-ins for each token. Every server copy counts for itself. Above that, the server answers `429` and says when to try again.
+
+<details>
+<summary>Developer detail: the five event types in a report</summary>
+
+| Event | Sent when |
+|---|---|
+| `RUN_STARTED` | A run starts |
+| `RUN_FINISHED` | A run ends, with its status, its duration and, if it didn't succeed, the reason |
+| `RUN_SKIPPED` | A scheduled run didn't happen: the job was paused, the previous run was still going, or the scheduler missed its time |
+| `JOB_STATE` | A job's actual state changed: paused or not, its schedule, and the last setting it applied. Repeated every 10 minutes |
+| `SERVICE_TOPOLOGY` | Kubernetes agent only: how many replicas a service can have |
+
+</details>
 
 ### 8.3 Internal domain events
 
-Spring Modulith persisted events, for low-volume facts only; run signals are direct calls from `ingest` to `detection`.
+> **In short:** When something rare but important happens, such as a new alert, the module in charge saves an *event* in the database, and the modules that care about it react. Because the event is saved, a crash can't lose it.
 
-| Event | Producer → consumers | Purpose |
-|---|---|---|
-| `JobDiscovered`, `JobStale`, `AgentRegistered` | `catalog` → `audit` | Catalogue history |
-| `DesiredStateChanged`, `CommandRequested`, `CommandCompleted` | `control` → `audit` | Who changed or ran what |
-| `FindingRaised`, `FindingCleared` | `detection` → `alerting` | Open, count, resolve alerts |
-| `AlertOpened`, `AlertResolved` | `alerting` → `notification` | Deliver to matching routes |
-| `AlertAcknowledged` | `alerting` → `audit` | Who acknowledged what |
-| `AgentTokenCreated`, `AgentTokenRevoked` | `access` → `audit` | Token lifecycle |
+| When this happens | Event | Saved by | What follows |
+|---|---|---|---|
+| A problem appears or goes away | `FindingRaised`, `FindingCleared` | `detection` | `alerting` opens or resolves the alert |
+| An alert opens or is resolved | `AlertOpened`, `AlertResolved` | `alerting` | `notification` sends the messages. If a person resolved it, `audit` records who |
+| Someone acknowledges an alert | `AlertAcknowledged` | `alerting` | `audit` records who did it |
+| Someone pauses, resumes or reschedules a job | `DesiredStateChanged` | `control` | `audit` records who changed what |
+| A run or a cancel is requested, and later completed | `CommandRequested`, `CommandCompleted` | `control` | `audit` records who asked, and the outcome |
+| A job or instance appears, or a job is no longer reported | `JobDiscovered`, `AgentRegistered`, `JobStale` | `catalog` | `audit` records it |
+| Someone removes a job that's gone for good | `JobRemoved` | `catalog` | `detection` stops checking it, so its alerts close. `audit` records who removed it |
+| Someone changes a setting: of a job, a channel, a route, a role or an environment | `ConfigurationChanged` | The module the setting belongs to: `catalog`, `notification` or `access` | `audit` records who changed what. A secret, such as a webhook address, is recorded by name only |
+| An agent token is created or revoked | `AgentTokenCreated`, `AgentTokenRevoked` | `access` | `audit` records it |
+
+**Run reports don't travel this way.** There are far too many, so `ingest` calls `detection` directly, in the same transaction that saves the runs. The stored events are Spring Modulith's persisted events, and each one is deleted once it has been handled.
 
 ### 8.4 External integrations
 
-| System | Called by | Timeouts and retries | When it fails |
+> **In short:** Jobplane relies on four other systems. Every call to them has a time limit, and an outage of one never stops jobs inside your apps. The last column shows what you lose until it's back.
+
+| System | Called by | Time limits and retries | While it's down |
 |---|---|---|---|
-| Identity provider | `access` | Explicit connect and read timeouts (values set in the specs); JWKS cached | New sign-ins fail; sessions continue |
-| Slack, Discord, webhooks, SMTP | `notification` | 5 s; retries with backoff; circuit breaker per channel | Delivery `FAILED`, re-published later |
-| Kubernetes API | Agent | fabric8 defaults; informer resync | Agent silent; CronJobs keep running |
-| PostgreSQL | Server | Pool timeouts (set in the specs) | Readiness fails; connectors back off |
+| **Identity provider** | Server (`access`) | Separate limits for connecting and reading, with values still to be chosen ([LLD §16](03-low-level-design.md#16-open-items-for-the-specs)). Its signing keys are cached | Nobody new can sign in. People who are signed in carry on |
+| **Slack, Discord, webhooks, email** | Server (`notification`) | 5 seconds per call, then retries with growing pauses. A channel that keeps failing is left alone for a while (a *circuit breaker*) | The message is marked `FAILED` and tried again later. The alert still shows in the UI |
+| **Kubernetes API** | Kubernetes agent | The defaults of its client library (fabric8), which reconnects and catches up by itself | CronJobs can't be watched or controlled, and their services raise `SERVICE_SILENT`. Kubernetes can't start new runs either, but pods that are already running carry on |
+| **PostgreSQL** | Server | Limits on the connection pool, with values still to be chosen | The UI and alerts stop. Connectors keep their reports and try again |
 
 ### 8.5 The flows that matter
 
-| # | Flow | Components, in order | Contract points | Diagram |
-|---|---|---|---|---|
-| 1 | Sign-in and UI requests | Browser → `access` → identity provider → module controller | No session `401`; CSRF on changes; role per environment; no role `403` | §8.6 |
-| 2 | Connector startup | Starter → `ingest` → `catalog` → `control` | Same instance ID, same agent; startup never waits; paused jobs start paused | [HLD §6.1](02-high-level-design.md#61-registration-and-discovery) |
-| 3 | Run reporting | Aspect → buffer → shipper → `ingest` → `detection` | One transaction per batch; replays are no-ops; job threads never block | [HLD §6.2](02-high-level-design.md#62-run-reporting-and-sampling) |
-| 4 | Missed run to notification | Evaluator → rules → `alerting` → `notification` | Alert within grace + 15 s; one active alert; silent services suppress | [HLD §6.3](02-high-level-design.md#63-missed-run-alert-and-notification) |
-| 5 | Pause across instances | UI → `control` → `pg_notify` → long-polls → connectors | `If-Match`; new instances start paused; GitOps reverts visible | [HLD §6.4](02-high-level-design.md#64-pause-across-several-instances-desired-state) |
-| 6 | Run now | UI → `control` → claim by one agent → result | One claimer; `UNKNOWN` never re-queued; pinning needs `TARGETED_TRIGGER` | [HLD §6.5](02-high-level-design.md#65-run-now-one-shot-command) |
-| 7 | Instance crash mid-run | Liveness scanner → run `LOST` → `FAILED_RUN` | About 90 s; watcher silence never marks runs lost | [HLD §6.7](02-high-level-design.md#67-an-instance-crashes-mid-run) |
-| 8 | Double run | `ingest` → `DuplicateRunRule` → alert | Risk at registration; lock losers report nothing | [HLD §7.1](02-high-level-design.md#71-double-runs) |
-| 9 | Silent service | Liveness scanner → `SERVICE_SILENT` → suppression | Rolling deploys under 2 minutes raise nothing | [HLD §6.6](02-high-level-design.md#66-a-service-goes-silent) |
+> **In short:** Nine flows cover nearly everything Jobplane does. For each one, the table says what happens and what must always hold. Those rules are what the integration tests check.
+
+| # | Flow, linked to its details | What happens | What must always hold |
+|---|---|---|---|
+| 1 | [Sign-in and UI requests](#86-sign-in-and-every-ui-request) | Someone signs in through the identity provider, then works in the UI | Without a session or the right role, nothing is shown or changed |
+| 2 | [Connector startup](02-high-level-design.md#61-registration-and-discovery) | The connector registers its jobs and gets its settings back | The app's startup never waits. A paused job is paused again as soon as the settings arrive, and runs normally until then |
+| 3 | [Run reporting](02-high-level-design.md#62-run-reporting-and-sampling) | Each run is noted in memory, then sent in batches | A job never waits for Jobplane, and a batch that arrives twice counts once |
+| 4 | [Missed run to notification](02-high-level-design.md#63-missed-run-alert-and-notification) | A run doesn't start, so an alert opens and people are told | The alert comes within grace + 15 seconds. A job has only one open alert per problem |
+| 5 | [Pause across instances](02-high-level-design.md#64-pause-across-several-instances-desired-state) | One click pauses the job on every instance | Instances that start later are paused too. Two people can't overwrite each other's change. If a GitOps tool undoes the pause, the UI says so |
+| 6 | [Run now](02-high-level-design.md#65-run-now-one-shot-command) | One click runs the job once, on one instance | Only one instance takes the command, and it's never repeated. Choosing the instance is offered only where it can be guaranteed |
+| 7 | [Instance crash mid-run](02-high-level-design.md#67-an-instance-crashes-mid-run) | The instance goes quiet, so its run is marked `LOST` and an alert opens | It shows within about 90 seconds. Runs that the Kubernetes agent only watches are never marked lost because the agent went quiet |
+| 8 | [Double run](02-high-level-design.md#71-double-runs) | Two instances run a job that should run once, and an alert opens | The risk is flagged at registration, before the first double run. An instance that didn't get the lock reports nothing |
+| 9 | [Silent service](02-high-level-design.md#66-a-service-goes-silent) | Every instance of a service is gone | One alert, instead of one for each missed run. A deploy or a clean restart raises none if a new instance is up within 2 minutes |
+
+<details>
+<summary>Developer detail: the components each flow crosses, and its contract points</summary>
+
+| # | Components, in order | Contract points |
+|---|---|---|
+| 1 | Browser → `access` → identity provider → module controller | No session `401`; CSRF on changes; role per environment; no role `403` |
+| 2 | Starter → `ingest` → `catalog` → `control` | Same instance ID, same agent; registration runs in the background; desired state applied when the response arrives |
+| 3 | Aspect → buffer → shipper → `ingest` → `detection` | One transaction per batch; replays are no-ops; job threads never block |
+| 4 | Evaluator → rules → `alerting` → `notification` | Alert within grace + 15 s; one active alert per job and type; silent services suppress |
+| 5 | UI → `control` → `pg_notify` → long-polls → connectors | `If-Match`; new instances get the pause at registration; GitOps reverts visible |
+| 6 | UI → `control` → claim by one agent → result | One claimer; `UNKNOWN` never re-queued; pinning needs `TARGETED_TRIGGER` |
+| 7 | Liveness scanner → run `LOST` → `FAILED_RUN` | About 90 s; watcher silence never marks runs lost |
+| 8 | `ingest` → `DuplicateRunRule` → alert | Risk at registration; lock losers report nothing |
+| 9 | Liveness scanner → `SERVICE_SILENT` → suppression | Deploys and clean restarts under 2 minutes raise nothing |
+
+</details>
 
 ### 8.6 Sign-in and every UI request
+
+> **In short:** People sign in through your identity provider. The server handles the sign-in and keeps the tokens, so the browser only ever holds a session cookie. After that, the server checks every request: is this person signed in, and may they do this?
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant B as Browser (React UI)
-    participant S as jobplane-server (access)
+    participant B as Browser
+    participant S as Jobplane server
     participant IdP as Identity provider
     participant DB as PostgreSQL
-    B->>S: GET /api/v1/me (no session)
-    S-->>B: 401
-    B->>S: GET /oauth2/authorization/jobplane
-    S-->>B: redirect to the identity provider (authorization code flow)
+    Note over B,DB: Signing in, once
+    B->>S: open Jobplane
+    S-->>B: not signed in: go to the identity provider
     B->>IdP: sign in
-    IdP-->>B: redirect back with a code
-    B->>S: GET /login/oauth2/code/jobplane
-    S->>IdP: exchange the code for tokens (server side)
-    S->>DB: store the session (Spring Session JDBC)
-    S-->>B: session cookie (HttpOnly, Secure, SameSite=Lax) and CSRF cookie
-    B->>S: PUT /api/v1/jobs/{id}/desired-state (cookie, CSRF header, If-Match)
-    S->>S: user and groups to a role in this job's environment (cached 60 s)
-    S-->>B: 200, or 403 without the role, or 412 if the state changed meanwhile
+    IdP-->>B: back to Jobplane, with a one-time code
+    B->>S: here's the code
+    S->>IdP: exchange the code for tokens
+    S->>DB: save the session
+    S-->>B: a session cookie, never the tokens
+    Note over B,DB: Every change after that, such as a pause
+    B->>S: pause this job
+    S->>S: check the role in the job's environment
+    S-->>B: done, or one of the errors below
 ```
+
+| Answer | What it means |
+|---|---|
+| `401` | Not signed in, or the session has expired |
+| `403` | Signed in, but the role doesn't allow it, or the request lacks the CSRF header that proves it came from Jobplane's own page |
+| `412` | Someone else changed the job in the meantime. Reload it and try again |
+
+<details>
+<summary>Developer detail: the exact requests</summary>
+
+| Step | Request |
+|---|---|
+| Is there a session? | `GET /api/v1/me` answers `401` without one |
+| Start signing in | `GET /oauth2/authorization/jobplane` redirects to the identity provider (authorization code flow) |
+| Come back with the code | `GET /login/oauth2/code/jobplane`. The server exchanges the code for tokens and stores the session (Spring Session JDBC) |
+| Cookies set | Session cookie (HttpOnly, Secure, SameSite=Lax) and CSRF cookie |
+| Make a change | `PUT /api/v1/jobs/{id}/desired-state` with the session cookie, the CSRF header and `If-Match` |
+| Role check | The user and their groups map to a role in this job's environment, cached for 60 s |
+
+</details>
 
 ### 8.7 State machines
 
-| Machine | States | Moved by | Spec |
-|---|---|---|---|
-| Run | `RUNNING` → `SUCCEEDED`, `FAILED`, `INTERRUPTED`, `LOST`; or `SKIPPED` | Connector reports; liveness scanner; late reports replace `LOST` | [LLD §9.1](03-low-level-design.md#91-run) |
-| Command | `PENDING` → `CLAIMED` → `SUCCEEDED`, `FAILED`, `REJECTED`, `UNKNOWN`; or `EXPIRED` | `control`; agent result; late run evidence | [LLD §9.2](03-low-level-design.md#92-command) |
-| Alert | `OPEN` → `ACKNOWLEDGED` → `RESOLVED` | Finding transitions; operators | [LLD §9.3](03-low-level-design.md#93-alert) |
-| Desired state per instance | Not applied → applied, or reverted by another controller | `JOB_STATE` reports | [LLD §9.4](03-low-level-design.md#94-desired-state-convergence) |
-| Instance | `ACTIVE` → `SILENT` (90 s) → `GONE` (24 h) → purged (7 days) | Polls, liveness scanner, deregistration | [LLD §10.7](03-low-level-design.md#107-agent-liveness-and-silent-services) |
-| Job | `ACTIVE` → `STALE` (24 h unreported) | Registrations, maintenance | [HLD §6.1](02-high-level-design.md#61-registration-and-discovery) |
+> **In short:** Six things in Jobplane have a status that changes over time. The table shows the usual path of each, how else it can end, and what changes it.
+
+| What | Usual path | Other outcomes | What changes it | Spec |
+|---|---|---|---|---|
+| **Run** | `RUNNING` → `SUCCEEDED` | `FAILED`: it went wrong. `INTERRUPTED`: shut down or cancelled. `LOST`: nobody reported how it ended. `SKIPPED`: it never started, for example because the job was paused | The connector's reports, or the server when an instance goes silent. A late report replaces `LOST` | [LLD §9.1](03-low-level-design.md#91-run) |
+| **Command** | `PENDING` → `CLAIMED` → `SUCCEEDED` | `REJECTED`: the instance couldn't do it. `FAILED`: it tried and got an error. `EXPIRED`: nobody took it within 10 minutes. `UNKNOWN`: taken, but no answer within 60 seconds | The instance that took it. If the run shows up after all, `UNKNOWN` becomes `SUCCEEDED` | [LLD §9.2](03-low-level-design.md#92-command) |
+| **Alert** | `OPEN` → `ACKNOWLEDGED` → `RESOLVED` | Straight from `OPEN` to `RESOLVED` | The problem going away, or an operator | [LLD §9.3](03-low-level-design.md#93-alert) |
+| **Setting on one instance** | Not applied → applied | Reverted by another controller, such as Argo CD | The instance's state reports | [LLD §9.4](03-low-level-design.md#94-desired-state-convergence) |
+| **Instance** | `ACTIVE` while it stays in contact → `GONE` as soon as it signs off | If it just goes quiet: `SILENT` after 90 seconds, `GONE` after 24 hours. Either way, deleted 7 days later | Registering, polling, going silent or signing off | [LLD §9.5](03-low-level-design.md#95-instance) |
+| **Job** | `ACTIVE` while an instance has it, or a script checks in for it | `STALE`: no instance has had it for 24 hours. It's still checked. `REMOVED`: someone said it's gone for good. It's no longer checked, but its history stays | Registrations, check-ins, the `maintenance` module, or an operator | [LLD §9.6](03-low-level-design.md#96-job) |
+
+For "run now", `SUCCEEDED` means that the job was *started*. How the job went is the status of its run.
 
 ### 8.8 Desired state versus one-shot commands
 
-Every control action takes one of two paths ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)). Anything that must hold on **every** instance, including ones that start later, is desired state. Anything that must happen **once** is a command.
+> **In short:** People can ask for two kinds of things. A *setting*, such as a pause, must hold on every instance until someone changes it. A *command*, such as "run now", must happen once. Mixing them up would mean a pause that some instances never hear about, or a job that runs twice ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)).
 
 ```mermaid
 flowchart TB
-    subgraph DS["Desired state: pause · resume · reschedule"]
-        direction TB
-        DS1["PUT /desired-state<br/>If-Match"] --> DS2["desired columns updated<br/>seq = next · pg_notify"]
-        DS2 --> DS3["every instance's long-poll<br/>gets changes since its seq"]
-        DS3 --> DS4["each instance applies<br/>and reports appliedSeq"]
-        DS4 --> DS5["UI: 3 of 3 applied ·<br/>new pods start paused"]
+    subgraph DS["Setting (desired state): pause · resume · reschedule"]
+        direction LR
+        D1["Someone pauses<br/>a job"] --> D2["The server<br/>saves it with<br/>a new number"] --> D3["Every instance<br/>picks it up"] --> D4["All of them<br/>confirm:<br/>3 of 3 applied"]
     end
-    subgraph CMD["One-shot command: run now · cancel"]
-        direction TB
-        CM1["POST /commands<br/>Idempotency-Key"] --> CM2["PENDING · RUN_IN_PROGRESS<br/>check · pg_notify"]
-        CM2 --> CM3["exactly one instance claims it<br/>SKIP LOCKED · 60 s lease"]
-        CM3 --> CM4["that instance runs the job<br/>once and reports"]
-        CM4 --> CM5["SUCCEEDED · FAILED · REJECTED<br/>or UNKNOWN (never re-queued)"]
+    subgraph CMD["Command (one-shot): run now · cancel"]
+        direction LR
+        C1["Someone clicks<br/>Run now"] --> C2["The server saves<br/>one command"] --> C3["One instance<br/>takes it"] --> C4["It starts the job<br/>and reports it"]
     end
+    DS ~~~ CMD
 ```
 
-| | Desired state | One-shot command |
+Read each row left to right.
+
+| | Setting (desired state) | Command |
 |---|---|---|
-| Reaches | Every instance, now and later | Exactly one instance |
-| Delivery | Re-sent until applied (level-based) | Claimed once, with a 60 s lease |
-| If an instance misses it | It receives it on its next poll or registration | It expires, or ends `UNKNOWN` if the claimer went quiet |
-| Concurrency guard | `If-Match` on the sequence | `Idempotency-Key`, plus `RUN_IN_PROGRESS` for run-once jobs |
-| Shown in the UI as | Convergence per instance | Command status and the resulting run |
+| **Who gets it** | Every instance, also ones that start later | Exactly one instance |
+| **If an instance misses it** | It gets it with its next poll or registration | After 10 minutes it expires. If the instance that took it goes quiet, it ends as `UNKNOWN` |
+| **If two people click at once** | The second one is told that the job has changed | Each click is its own command, but one click never counts twice. A job that should run once isn't started again while it's running |
+| **What the UI shows** | How many instances have applied it | The command's status, and the run it started |
+
+<details>
+<summary>Developer detail: how each step works</summary>
+
+| Step | Setting (desired state) | Command |
+|---|---|---|
+| Request | `PUT /jobs/{id}/desired-state` with `If-Match`, the sequence number the change is based on | `POST /jobs/{id}/commands` with an `Idempotency-Key` |
+| Save | The job's desired columns, with the next sequence number | A `PENDING` command, unless a run-once job is already running (`409 RUN_IN_PROGRESS`) |
+| Wake up | `pg_notify`, so every server replica answers its waiting long-polls | The same |
+| Pick up | Every instance gets the changes after the last number it saw, again and again until it has them (level-based) | One instance claims it (`SKIP LOCKED`) and has 60 s to report back (a *lease*) |
+| Report | Each instance sends the number it applied (`appliedSeq`) | `SUCCEEDED`, `FAILED` or `REJECTED`. Without an answer in time it's `UNKNOWN`, and never re-queued |
+
+</details>
 
 ### 8.9 Detection timing: when is a run "missed"?
 
-For an hourly job due at 10:00, grace is 10% of the period (6 minutes, clamped between 60 s and 15 minutes). A scheduled start counts from 1 minute before the expected time. The evaluator checks at 10:06; if nothing started, `MISSED_RUN` opens, and the next scheduled start clears it.
+> **In short:** Every scheduled job gets some extra time, called *grace*. If the expected start plus grace has passed and nothing has started, an alert opens. It closes by itself when the next scheduled run starts.
+
+**Example: an hourly job that's due at 10:00**
 
 ```mermaid
-gantt
-    title Hourly job due at 10:00 (grace 6 min, early tolerance 1 min)
-    dateFormat HH:mm
-    axisFormat %H:%M
-    section Schedule
-    Expected start               :milestone, m1, 10:00, 0m
-    Early tolerance              :t1, 09:59, 1m
-    Grace window                 :g1, 10:00, 6m
-    section Evaluator
-    Check at expected + grace    :milestone, m2, 10:06, 0m
-    MISSED_RUN alert open        :crit, a1, 10:06, 54m
-    section Recovery
-    Next scheduled start clears it :milestone, m3, 11:00, 0m
+flowchart LR
+    A["09:59<br/>a start counts<br/>from here on"] --> B["10:00<br/>the run is due"]
+    B -->|"6 minutes<br/>of grace"| C["10:06<br/>nothing started:<br/>alert opens"]
+    C -->|"alert<br/>stays open"| D["11:00<br/>next run starts:<br/>alert closes"]
 ```
 
-| Job kind | Deadline | Example |
-|---|---|---|
-| Cron | Expected start + grace (grace = 10% of the period, 60 s to 15 minutes) | Daily 02:00 job: checked at 02:15 |
-| Fixed delay | Last finish + interval + grace (grace = larger of 3 intervals and 30 s) | Every 5 s after the previous run: missed about 35 s after the last finish |
-| Fixed rate | Last scheduled start + interval + grace | Every 60 s: missed after 4 minutes |
-| Whole service silent | No missed-run checks; one `SERVICE_SILENT` instead | All pods of a service gone for 90 s |
+Read it left to right. A start counts from 1 minute before the expected time. Grace is 10% of the time between runs, which makes 6 minutes for an hourly job.
 
-Details and the exact algorithm: [LLD §10.5](03-low-level-design.md#105-missed-runs).
+| Kind of job | When it counts as missed | Example |
+|---|---|---|
+| **Cron** | Expected start + grace. Grace is 10% of the time between runs, but at least 60 seconds and at most 15 minutes | Daily at 02:00: checked at 02:15 |
+| **Fixed delay** (waits after each run) | End of the last run + interval + grace. Grace is 3 intervals, but at least 30 seconds | 5 seconds after each run: missed about 35 seconds after the last one ended |
+| **Fixed rate** (starts at a steady pace) | Start of the last run + interval + grace, with the same grace as above | Every 60 seconds: missed 4 minutes after the last start |
+| **Any job of a silent service** | Not checked. One `SERVICE_SILENT` alert covers them all | All pods of a service gone for 90 seconds |
+
+**Good to know**
+
+- **A paused job is never missed.**
+- **A job that disappears is still checked.** If a release drops a job by accident, you find out when its next run is due. If it's gone for good, remove it in Jobplane, and the checks stop.
+- **A clean restart isn't a missed run.** If the only instance shuts down, the checks wait up to 2 minutes for a new one. A run that was due just then does count, because nothing ran it.
+- **You can set the grace yourself,** for each job.
+- **Quartz can report a miss itself.** When it does (Quartz calls it a *misfire*), the alert opens at once, without waiting for the grace.
+- **An outage of Jobplane doesn't set off a burst of alerts.** Checks first wait 90 seconds for late reports, then look only at the latest expected run.
+
+The exact algorithm is in [LLD §10.5](03-low-level-design.md#105-missed-runs).
 
 ---
 
 ## 9. Scalability & Performance
 
-The realistic first deployments are one team or one company with tens of services; the architecture is sized for graceful growth, not premature scale.
+> **In short:** Jobplane is sized for one team or one company: 5,000 jobs on 1,000 app instances, with two server copies and one small database. It keeps up by taking reports in batches, counting frequent jobs instead of storing every run, and sharing the work between server copies. If you outgrow that, you add server copies first, then a bigger database. The figures are targets, not measurements; load tests check them before each release ([§12](#12-cicd--provisioning)).
 
-| Dimension | Strategy |
+**Key points**
+
+- **Start small, grow later.** The first installs will likely be one team or one company with tens of services. The design can grow from there, but nothing is built for a scale nobody needs yet.
+- **Reports come in batches.** Each connector sends what happened in the last second in one request, and the server saves it in one go.
+- **Frequent jobs are counted, not stored run by run.** They cause almost all of the load, so this is what keeps the history small.
+- **Any server copy can do any work.** Sign-in sessions and shared work live in PostgreSQL, so more capacity means starting another copy.
+- **The database is the first real limit.** Server copies can be added, but there's only one main database. A bigger one should handle several thousand events a second; the target size needs about 400.
+
+**The targets for the first release**
+
+| What | Target |
 |---|---|
-| **Server tier** | Stateless, identical replicas behind the load balancer; horizontal scaling on CPU and request metrics. Sessions and coordination live in PostgreSQL, so any replica serves any request |
-| **Ingest** | Batched events, one transaction per batch, per-minute summaries aggregated inside the batch, sampling for high-frequency jobs |
-| **Detection** | `SKIP LOCKED` batches spread the evaluator across replicas; each tick is capped at 2 s |
-| **Long-polls** | One open request per connector, handled with servlet async support and virtual threads |
-| **Reads** | Paginated, index-backed queries; charts from summaries, never from raw runs |
-| **Storage** | Time partitions keep indexes small; retention drops whole partitions |
-| **Later** | A read replica for `history`; extracting `ingest` along its module seam above about 10,000 events per second |
+| Size | 5,000 jobs and 1,000 connected instances |
+| Run events saved | 1,000 a second all day, and 3,000 a second for one minute, for example when connectors catch up after an outage |
+| Saving one batch | 95% within 200 ms |
+| Checking for missed runs | All 5,000 jobs within one round; a round starts every 5 seconds |
+| Alert for a missed run | Within the job's grace time + 15 seconds |
+| "Run now" reaching the app | 95% within 2 seconds |
+| Lists in the UI | 95% within 300 ms |
+| Cost to your app | Under 10 MB of memory, and under 1% of a CPU at 10 events a second |
 
-| Target (first release) | Value |
+The estimate behind these targets is in [HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity), and the server and database sizes are in [§14](#14-capacity--sizing-assumptions).
+
+**What a frequent job leaves behind**
+
+The estimate assumes that one job in ten runs every 5 seconds. Those jobs cause almost all of the 400 events a second. This is what one of them, running on one instance, adds to the history in a day:
+
+```mermaid
+flowchart LR
+    JOB["One job,<br/>every 5 seconds"] -->|"17,280 runs<br/>a day"| SRV["Server<br/>counts every run"]
+    SRV --> MIN["Minute totals<br/>1,440 rows"]
+    SRV --> OK1["One success per<br/>10 minutes<br/>144 rows"]
+    SRV --> BAD["Failed, slow or<br/>cut-short runs<br/>one row each"]
+    MIN -->|"added up"| HRS["Hour totals<br/>24 rows"]
+```
+
+Read it left to right: 17,280 runs become about 1,600 rows, plus the failed, slow and cut-short ones. The counts stay exact, because every run is in the totals.
+
+**How each kind of work stays fast**
+
+| Work | How it stays fast |
 |---|---|
-| Jobs, connected instances | 5,000; 1,000 |
-| Ingest | 1,000 events/s sustained; 3,000 events/s for one minute |
-| Missed-run alert latency | Grace + 15 s |
-| Run-now delivery | p95 under 2 s |
-| UI lists | p95 under 300 ms |
+| **Saving run reports** | A connector sends its events as soon as it has 200, or after a second. The server adds up each job's totals first and writes them once per batch, not once per run |
+| **Jobs that run every few seconds** | Every run is counted. Only failed, interrupted, lost, slow and manual runs get a row, plus one success every 10 minutes |
+| **Checking for missed runs** | Each job has a time for its next check, so the server reads only the jobs that are due. The copies split them up, and each works for at most 2 seconds per round |
+| **Connectors waiting for instructions** | Each connector keeps one request open. A waiting request doesn't hold a thread, so 1,000 of them cost little |
+| **Lists and charts** | Lists load one page at a time, at most 200 rows. Charts read the totals, never the single runs |
+| **Old history** | Runs and totals are split by day or month. That keeps the indexes small, and old data is dropped in whole pieces ([§7.3](#73-data-lifecycle)) |
 
-The capacity estimate behind these targets is in [HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity).
+<details>
+<summary>Developer detail: the mechanism behind each row</summary>
+
+| Work | Mechanism | Spec |
+|---|---|---|
+| Saving run reports | One transaction per batch, which locks its jobs in a fixed order first, so two batches can't block each other. `RollupAccumulator` adds up each job's minute and `InstanceAccumulator` each instance's counters; both are written once per batch | [LLD §10.1](03-low-level-design.md#101-event-batch-ingest), [§10.14](03-low-level-design.md#1014-lock-order-and-deadlocks) |
+| Frequent jobs | `SamplingPolicy`. A job is `HIGH` when its schedule's period is under 60 s | [LLD §10.2](03-low-level-design.md#102-sampling-decision) |
+| Checks | Index on `job_activity.next_check_at`; `FOR UPDATE SKIP LOCKED` in batches of 200; one tick every 5 s, capped at 2 s | [LLD §10.4](03-low-level-design.md#104-evaluator-loop) |
+| Waiting connectors | `LongPollRegistry` with servlet async support (`DeferredResult`) and virtual threads | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify), [ADR-006](../decisions/ADR-006-long-poll-with-postgres-notify.md) |
+| Lists and charts | Paginated queries backed by indexes such as `run_job_started_idx`; charts read `run_rollup_minute` and `run_rollup_hour` | [LLD §7](03-low-level-design.md#7-management-api-contract) |
+| Old history | Daily or monthly partitions by start time | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
+| Server copies | Stateless. Spring Session JDBC holds the sessions; `LISTEN/NOTIFY` wakes the long-polls held by other copies | [§4.1](#how-replicas-cooperate) |
+
+</details>
+
+**When you outgrow it**
+
+```mermaid
+flowchart TB
+    subgraph NOW["In the first release: change a setting"]
+        direction LR
+        S1["Start<br/>2 server copies<br/>1 database"] -->|"servers<br/>busy"| S2["More<br/>server copies"] -->|"database<br/>busy"| S3["Bigger<br/>database"]
+    end
+    subgraph LATER["Later: needs new work in Jobplane"]
+        direction LR
+        S4["Read replica<br/>for history"] -->|"over 10,000<br/>events a second"| S5["Own service for<br/>run reports"]
+    end
+    NOW -->|"charts slow the<br/>database down"| LATER
+    style LATER stroke-dasharray: 5 5
+```
+
+Start at the top left, and take only the steps you need. The words on each arrow say when to take the next one.
+
+| Step | You'd notice | What to do |
+|---|---|---|
+| **More server copies** | The servers' CPU stays high | Raise the number of copies in the Helm values. Each copy opens more database connections, so check `max_connections` ([§5.6](#56-operational-notes)). The chart has no autoscaler |
+| **Bigger database** | The database's CPU or disk stays busy, or the alerts for late reports and slow checks fire ([§11](#11-observability)) | Give PostgreSQL more CPU, memory and faster disk. One database should handle several thousand events a second ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)) |
+| **Read replica for history** (later) | Charts and run lists slow down everything else | Let `history` read from a second, read-only copy of the database. It never writes, so it can move on its own |
+| **Own service for run reports** (later) | More than about 10,000 events a second | Split `ingest` out along its module boundary ([ADR-003](../decisions/ADR-003-modular-monolith-server.md)). The database is the limit by then, so the PostgreSQL-only choice ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)) is reviewed at the same time |
 
 ---
 
@@ -1509,7 +1949,8 @@ The capacity estimate behind these targets is in [HLD §11](02-high-level-design
 |---|---|
 | Recovery-point objective | A few minutes (point-in-time recovery), confirmed per installation |
 | Recovery-time objective | About one hour (restore the database, redeploy the chart), confirmed per installation |
-| During recovery | Jobs keep running; connectors buffer; after restore they re-register and receive the restored desired state |
+| During recovery | Jobs keep running, and connectors buffer their reports |
+| After a restore | Every connector registers again by itself and gets the restored settings. Check what people changed after the backup point: pauses, tokens and roles ([§7.6](#76-backup-retention-and-privacy)) |
 | Rebuild | Helm values plus infrastructure-as-code rebuild any environment; the encryption key comes from the secret store |
 
 ### 10.3 Failure-mode matrix
@@ -1517,7 +1958,7 @@ The capacity estimate behind these targets is in [HLD §11](02-high-level-design
 | Failure | Keeps working | Degrades | What people see | Recovery |
 |---|---|---|---|---|
 | **One server replica down** | Everything | Long-polls on that replica drop | Nothing | Connectors reconnect; Kubernetes restarts the pod |
-| **All server replicas down** | **Every job**; connectors buffer | Visibility, alerts, control | UI down; no alerts | Restart; buffered events arrive; only the latest expected run is checked, so no alert burst |
+| **All server replicas down** | **Every job**; connectors buffer | Visibility, alerts, control | UI down; no alerts | Restart; connectors register again and send what they buffered. Checks wait 90 s, then look only at the latest expected run, so no alert burst |
 | **PostgreSQL down** | Jobs; connectors buffer | Server readiness; connector API `503` + `Retry-After` | UI down | Failover or restore; connectors resend |
 | **Identity provider down** | Sessions, unexpired JWTs, all connectors | New sign-ins | Sign-in errors | Restore the identity provider |
 | **Channel or SMTP down** | Detection; alerts in the UI | Delivery to that channel | Late alerts or `FAILED` deliveries | Retries; circuit breaker; re-publication |
@@ -1528,6 +1969,7 @@ The capacity estimate behind these targets is in [HLD §11](02-high-level-design
 | **Network loss app ↔ Jobplane** | The app and its jobs | Reports and control | Under 90 s: nothing; longer: instance silent, runs `LOST` | Buffered events arrive; late reports correct |
 | **App restarts while Jobplane unreachable** | The app; jobs run | Pause not applied yet | A paused job may run once | Fail-open by design ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)) |
 | **Connector buffer full** | The app | Oldest events dropped | History gaps; dropped-events metric | Ends when the server is reachable |
+| **Server fails on one batch** (a bug) | Everything else, and later reports | The runs in that batch | History gap; runs `LOST` (`NO_REPORT`); dropped-events metric | The connector gives up after 10 tries. Fix the bug: both sides logged the same trace ID |
 | **Clock skew on a host** | Everything | Lock-settings check | `GUARD_MISCONFIGURED` when skew beats `lockAtLeastFor` | Fix NTP |
 | **Partition maintenance failing** | Everything for up to 7 days | Inserts after the ahead window | Readiness down at next restart | Maintenance alert fires well before |
 
@@ -1544,7 +1986,7 @@ Three pillars plus audit, all centralised:
 
 | Area | Metric | Suggested alert |
 |---|---|---|
-| Ingest | `jobplane.ingest.events` (rejected), `jobplane.ingest.lag`, `jobplane.ingest.batch.duration` | Rejected above 1% for 10 minutes; lag p95 above 30 s |
+| Ingest | `jobplane.ingest.events` (rejected), `jobplane.ingest.lag`, `jobplane.ingest.batch.duration`, `jobplane.db.deadlocks` | Rejected above 1% for 10 minutes; lag p95 above 30 s; any deadlock |
 | Detection | `jobplane.evaluator.tick.duration`, `jobplane.findings` | Tick above 2 s for 10 minutes |
 | Control | `jobplane.control.longpoll.waiters`, `jobplane.control.notify.reconnects`, `jobplane.control.commands` | Waiters drop over 20% in 5 minutes; reconnect loop |
 | Notifications | `jobplane.notifications.deliveries` (failed) | Failures on a channel for 15 minutes |
@@ -1621,12 +2063,12 @@ Sized for the first-release targets in §9: 5,000 jobs and 1,000 connected insta
 | Part | Size |
 |---|---|
 | `jobplane-server` | 2 replicas, 1 vCPU and 1 GiB each |
-| PostgreSQL | 2 vCPU, 4 GiB RAM, about 20 GB disk at steady state |
+| PostgreSQL | 2 vCPU, 4 GiB RAM, about 30 GB disk |
 | Kubernetes agent | One small pod per cluster; requests set in the chart |
 | In-app connector | Under 10 MB heap, under 1% CPU at 10 events/s |
 | Load balancer | Idle timeout 60 s (above the 30 s long-poll) |
 
-Steady-state storage is about 15 GB (summaries about 9 GB at the upper bound, runs about 2.4 GB, logs about 1.1 GB). The architecture scales horizontally beyond this without redesign; sizing is revisited against real usage, not fixed in advance.
+Steady-state storage is about 20 GB (summaries about 16 GB at the upper bound, runs about 2.4 GB, logs about 1.1 GB), so a 30 GB disk leaves room to grow. Beyond this size, add server copies first, then a bigger database ([§9](#9-scalability--performance)); sizing is revisited against real usage, not fixed in advance.
 
 ---
 
@@ -1653,7 +2095,7 @@ Open questions carried into the specs: product name and license; job identity ac
 
 | You're building | It goes in | Pattern to copy |
 |---|---|---|
-| A connector for another language or platform | A new connector speaking protocol v1 | `jobplane-connector-core`: bounded buffer, stable `batchId`, long-poll loop, fail-open |
+| A connector for another language or platform | A new connector speaking protocol v1 | `jobplane-connector-core`: bounded buffer, numbered batches, long-poll loop, fail-open |
 | A new detection rule | `detection.rule` (`TimeDrivenRule` or `RunSignalRule`) | Publish only through `FindingTransitionService`; new alert type needs a migration and an HLD §7 row |
 | A new notification channel | `notification.client`, a `NotificationSender` | Timeout, retry, circuit breaker, SSRF guard, encrypted settings |
 | A new control action | A connector capability plus `control` | Check [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) first |
@@ -1671,6 +2113,7 @@ Open questions carried into the specs: product name and license; job identity ac
 5. **Connectors fail open** and never block a job thread.
 6. **Hot state in narrow tables; time series in partitions** that are dropped, not deleted.
 7. **Permissions per environment**; agents asking about another environment get `404`.
+8. **Lock services, then instances, then jobs,** each kind in a fixed order, before writing anything that belongs to a job ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)).
 
 ### 16.3 Traceability index
 
@@ -1733,6 +2176,7 @@ Open questions carried into the specs: product name and license; job identity ac
 | Run | One execution of a job, with the instance that ran it, a status and an end reason |
 | Service | A deployable application inside an environment |
 | Single-run guard | What stops a job running on two instances at once: ShedLock, clustered Quartz, the CronJob controller, or a declared guard |
+| Stale job | A job that no instance has had for 24 hours. It's still checked for missed runs until someone removes it |
 | Work group | Jobs in different services linked by a shared work key, checked for double runs as one job |
 
 ---
