@@ -334,17 +334,17 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 
 | Component | Responsibilities | Key classes | Primary tables | Spec |
 |---|---|---|---|---|
-| `access` | Three filter chains (connector, UI and API, actuator); OIDC login as backend-for-frontend with sessions in PostgreSQL; JWT resource server; agent tokens (issue, hash, verify, revoke); role bindings; per-environment permission checks | `SecurityConfig`, `AgentTokenAuthenticationFilter`, `AgentTokenCodec`, `AgentPrincipal`, `JobplanePermissionEvaluator` | `agent_token`, `role_binding`, Spring Session tables | [LLD §12](03-low-level-design.md#12-security-implementation) |
+| `access` | Three filter chains (connector, UI and API, actuator); OIDC login as backend-for-frontend with sessions in PostgreSQL; JWT resource server; agent tokens (issue, hash, verify, revoke); role bindings; per-environment permission checks | `SecurityConfig`, `IdentityProviderClient`, `AgentTokenAuthenticationFilter`, `AgentTokenCodec`, `AgentPrincipal`, `JobplanePermissionEvaluator` | `agent_token`, `role_binding`, Spring Session tables | [LLD §12](03-low-level-design.md#12-security-implementation) |
 | `catalog` | Environments, services, instances, jobs; reconciles each registration; job settings; marks jobs `STALE`, and `REMOVED` on request | `CatalogService`, `DiscoveryReconciler` | `environment`, `service`, `agent`, `agent_service`, `job` | [HLD §6.1](02-high-level-design.md#61-registration-and-discovery), [LLD §9.6](03-low-level-design.md#96-job) |
 | `ingest` | Registrations, event batches, check-ins, run logs; claims each batch once; sampling; writes in-flight runs, runs, summaries, hot state, per-instance counters; second redaction pass | `EventBatchService`, `CheckInService`, `SamplingPolicy`, `RedactionService`, `InstanceAccumulator` | `ingest_batch`, `run_in_flight`, `run`, `run_log`, `run_rollup_minute` | [LLD §10.1](03-low-level-design.md#101-event-batch-ingest) |
 | `control` | Desired state with one global sequence; commands with idempotency keys, `RUN_IN_PROGRESS` check and pinned instances; long-poll; cross-replica wake-ups; lease and expiry sweep | `DesiredStateService`, `CommandService`, `InstructionService`, `LongPollRegistry`, `ControlNotifier`, `ControlNotificationListener` | `command`, `job` desired-state columns | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify) |
 | `detection` | Evaluator; time-driven rules (missed run, double-run risk, lock settings); event-driven rules (failure, double run, recovery); overrun and liveness scanners; schedule calculators; change-only finding events | `JobEvaluator`, `MissedRunRule`, `DuplicateRiskRule`, `GuardSettingsRule`, `FailureRule`, `DuplicateRunRule`, `RecoveryRule`, `OverrunScanner`, `AgentLivenessScanner`, `FindingTransitionService` | `service_activity` | [HLD §7](02-high-level-design.md#7-detection-rules) |
 | `alerting` | Alert lifecycle; one active alert per job and type; acknowledge and resolve with `If-Match` | `AlertService` | `alert` | [LLD §9.3](03-low-level-design.md#93-alert) |
-| `notification` | Channels, routes, delivery records; sends with timeouts, retries and a circuit breaker per channel; SSRF guard; encrypted settings; signed webhooks | `NotificationDispatcher`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §12.6](03-low-level-design.md#126-outbound-calls) |
+| `notification` | Channels and routes; stores each message, then sends it (*Transactional Outbox*), with timeouts, retries for 24 hours and a circuit breaker per channel; SSRF guard; encrypted settings; signed webhooks | `NotificationDispatcher`, `DeliverySender`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§12.6](03-low-level-design.md#126-outbound-calls) |
 | `history` | Read side: job lists with health, run history by instance, logs, time series, Instances tab | Query services | Reads only | [HLD §12](02-high-level-design.md#12-user-interface) |
 | `audit` | Append-only audit trail from the domain events of every module in which people can change something | `AuditEventListener` | `audit_event` | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
-| `maintenance` | Partitions ahead and dropped; retention; hourly check for stale jobs; minute-to-hour downsampling; learned p95; purges; event re-publication | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner` | `run_rollup_hour` | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
-| `shared` | RFC 9457 errors, pagination, ETags, `Clock`, `Uuid7`, tracing helpers, the event for changed settings, the lock order for saves | `GlobalExceptionHandler`, `ConfigurationChanged`, `JobLocks` | — | [LLD §8](03-low-level-design.md#8-error-handling) |
+| `maintenance` | Creates missing partitions and drops expired ones; retention; hourly check for stale jobs; minute-to-hour downsampling; learned p95; purges; submits unfinished events again | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner` | `run_rollup_hour` | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
+| `shared` | RFC 9457 errors, pagination, ETags, `Clock`, `Uuid7`, tracing helpers, the event for changed settings, the lock order for saves, the database's time limits | `GlobalExceptionHandler`, `ConfigurationChanged`, `JobLocks`, `DatabaseLimits` | — | [LLD §8](03-low-level-design.md#8-error-handling), [§10.15](03-low-level-design.md#1015-database-time-limits) |
 
 </details>
 
@@ -357,10 +357,11 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 | Instance-liveness scanner | Every 15 s | One `UPDATE … RETURNING`: only the copy that changed an instance's status handles its runs |
 | Command expiry sweep | Every 15 s | A conditional `UPDATE` on the command's status |
 | `LISTEN/NOTIFY` listener | Always on | One dedicated database connection per copy, outside the pool |
-| Notification dispatcher | On each alert event | Stored event publication plus a unique row per delivery |
+| Notification dispatcher: decides who gets a message | On each alert event | Stored event publication plus a unique row for each message |
+| Delivery sender: sends the messages | At once, and every 15 s for retries | Each copy claims different messages (`SKIP LOCKED`) |
 | Partitions, retention, downsampling, stale jobs | Hourly and at startup | Whichever copy gets the advisory lock runs it (`pg_try_advisory_xact_lock`) |
 | Duration learner, lock-settings check | Nightly | Advisory lock |
-| Event re-publication | Every 5 minutes | Advisory lock |
+| Submitting unfinished events again | Every minute | Advisory lock |
 
 #### Detection pipeline
 
@@ -370,19 +371,13 @@ Every rule feeds one service, `FindingTransitionService`, which turns rule resul
 flowchart TB
     SIG["Run signals<br/>from ingest"]
     CLK["Timers on<br/>every replica"]
-    subgraph EVT["Event-driven (in the ingest transaction)"]
-        direction LR
-        FR["Failure"] ~~~ DR["Double run"] ~~~ RC["Recovery"]
-    end
-    subgraph TIM["Time-driven (shared with SKIP LOCKED)"]
-        direction LR
-        MR["Missed run"] ~~~ RK["Double-run risk"] ~~~ GS["Lock settings"] ~~~ OS["Overrun"] ~~~ LS["Liveness"]
-    end
-    FT["FindingTransitionService<br/>publishes only on change"]
-    AL2["alerting<br/>one active alert per job and type"]
-    NT2["notification<br/>routes to channels"]
-    SIG --> EVT
-    CLK --> TIM
+    EVT["<b>Event-driven</b><br/>Failure<br/>Double run<br/>Recovery"]
+    TIM["<b>Time-driven</b><br/>Missed run<br/>Double-run risk<br/>Lock settings<br/>Overrun<br/>Liveness"]
+    FT["FindingTransitionService<br/>publishes only<br/>on change"]
+    AL2["<b>alerting</b><br/>one active alert<br/>per job and type"]
+    NT2["<b>notification</b><br/>routes to<br/>channels"]
+    SIG -->|"in the ingest<br/>transaction"| EVT
+    CLK -->|"shared with<br/>SKIP LOCKED"| TIM
     EVT --> FT
     TIM --> FT
     FT -->|"FindingRaised / Cleared"| AL2
@@ -398,7 +393,7 @@ flowchart TB
 | Double-run risk (`DuplicateRiskRule`) | A run-once job on several instances with nothing to stop double runs | The evaluator, and every registration | Raises `DUPLICATE_RISK` |
 | Lock settings (`GuardSettingsRule`) | A lock whose settings can't prevent double runs | Every registration, and nightly | Raises `GUARD_MISCONFIGURED` |
 | Overrun (`OverrunScanner`) | A run in flight longer than its maximum duration | Every 15 s | Raises `OVERRUN`; ends unfinished check-ins as `LOST` |
-| Liveness (`AgentLivenessScanner`) | Instances silent for 90 s | Every 15 s | Ends their runs as `LOST`; raises `SERVICE_SILENT` when every instance of a service is silent |
+| Liveness (`AgentLivenessScanner`) | Instances silent for 90 s | Every 15 s | Ends their runs as `LOST`; raises `SERVICE_SILENT` when all copies of a service's app are silent, or all Kubernetes agents that watch its CronJobs |
 
 #### How replicas cooperate
 
@@ -411,7 +406,7 @@ flowchart TB
     W2["Replica 2 · workers"]
     subgraph PGX["PostgreSQL: the only coordination point"]
         direction LR
-        SKIP["SKIP LOCKED<br/>due jobs, long<br/>runs, commands"] ~~~ ADV["Advisory locks<br/>maintenance runs once"] ~~~ NTF["LISTEN / NOTIFY<br/>jobplane_control"] ~~~ SES["Sessions<br/>event log"]
+        SKIP["SKIP LOCKED<br/>due jobs, long<br/>runs, commands,<br/>messages"] ~~~ ADV["Advisory locks<br/>maintenance runs once"] ~~~ NTF["LISTEN / NOTIFY<br/>jobplane_control"] ~~~ SES["Sessions<br/>event log"]
     end
     P1["Replica 1 · long-polls"]
     P2["Replica 2 · long-polls"]
@@ -422,8 +417,8 @@ flowchart TB
     PGX -->|"wake"| P2
 ```
 
-- **Shared work** (evaluator, overrun scanner, command claims): `FOR UPDATE SKIP LOCKED` hands each replica a different batch of rows. If a replica crashes, its rows unlock when its transaction ends, and another replica picks them up.
-- **Run-once tasks** (partitions, downsampling, learning, re-publication): each round, the replica that gets the advisory lock (`pg_try_advisory_xact_lock`) runs the task, and the others skip that round.
+- **Shared work** (evaluator, overrun scanner, command claims, messages to send): `FOR UPDATE SKIP LOCKED` hands each replica a different batch of rows. If a replica crashes, its rows unlock when its transaction ends, and another replica picks them up.
+- **Run-once tasks** (partitions, downsampling, learning, unfinished events): each round, the replica that gets the advisory lock (`pg_try_advisory_xact_lock`) runs the task, and the others skip that round.
 - **Wake-ups:** a change such as a pause calls `pg_notify` inside its own transaction. After the commit, every replica's `LISTEN` connection receives it and answers the long-polls it holds for the affected connectors. Each long-poll checks once more right after it's registered, so a change committed just before is never missed.
 - **Sessions and the event log** are in PostgreSQL too, so any request or event can be handled by any replica.
 
@@ -452,57 +447,53 @@ The connector has three layers, and only the bottom one uses the network:
 | Starter: adapters | Hook into Spring and Quartz: find jobs, check pause, record each run, capture log lines, report health | `ScheduledJobAspect`, `SpringScheduledJobSource`, `QuartzJobSource`, Logback appender, health indicator |
 | Core: engine | Buffers events, sends them, and long-polls for instructions | `RunReporter`, `EventBuffer`, `EventShipper`, `ControlLoop`, `JobplaneHttpClient` |
 
-The diagram shows every part. Read it top to bottom: arrows always point down, except the `JobSource` link, which the control loop uses in both directions.
+The diagram shows how the main parts connect; the [component map](#component-map) below has the details. Read it top to bottom: the left column finds the jobs and carries out instructions, the middle one records each run, and the right one collects log lines. On the arrows with two heads, the job list goes down and instructions come back up. The starter is the module `jobplane-spring-boot-starter`, the core `jobplane-connector-core`.
 
 ```mermaid
 flowchart TB
-    subgraph HOST["Host application · its code is unchanged"]
-        SCH["@Scheduled beans<br/>Spring TaskScheduler"]
-        QZ["Quartz scheduler"]
-        LGA["Logback · Actuator"]
+    subgraph HOST["Host application"]
+        JOBS["@Scheduled<br/>and Quartz jobs"]
+        LGA["Logback<br/>Actuator"]
     end
-    subgraph STARTER["jobplane-spring-boot-starter · adapters (Spring Boot 2.7 to 4)"]
-        ASP["ScheduledJobAspect<br/>pause gate · run tracking · MDC"]
-        SJS["SpringScheduledJobSource<br/>scanner · guards · ManualTriggerExecutor"]
-        QJS["QuartzJobSource<br/>+ JobplaneQuartzListener"]
-        LHA["Logback appender<br/>health indicator (always UP)"]
+    subgraph STARTER["Starter: adapters"]
+        SRC["<b>Find and run jobs</b><br/>SpringScheduledJobSource<br/>QuartzJobSource"]
+        REC["<b>Record each run</b><br/>ScheduledJobAspect<br/>JobplaneQuartzListener"]
+        LHA["<b>Logs and health</b><br/>JobplaneLogbackAppender<br/>JobplaneHealthIndicator"]
     end
-    subgraph CORE["jobplane-connector-core · framework-neutral engine (Java 11+)"]
-        RR["RunReporter<br/>runId · timing"]
-        DSS["DesiredStateStore<br/>lock-free isPaused"]
+    subgraph CORE["Core: engine"]
         JSI["JobSource<br/>interface"]
-        LOGB["RunLogBuffers<br/>+ LogRedactor"]
-        CONN["JobplaneConnector<br/>lifecycle · InstanceAttributes"]
-        BUF["EventBuffer<br/>10,000 · drops oldest"]
-        CTRL["ControlLoop<br/>thread jobplane-control"]
-        SHIP["EventShipper<br/>thread jobplane-shipper"]
-        HTTP["JobplaneHttpClient<br/>+ ProtocolJson"]
+        DSS["DesiredStateStore<br/>pause settings"]
+        RR["RunReporter<br/>run ID, timing"]
+        CONN["JobplaneConnector<br/>starts and stops<br/>both threads"]
+        BUF["EventBuffer<br/>10,000 events"]
+        LOGB["RunLogBuffers<br/>LogRedactor"]
+        CTRL["ControlLoop<br/>own thread"]
+        SHIP["EventShipper<br/>own thread"]
+        HTTP["JobplaneHttpClient<br/>ProtocolJson"]
     end
-    SRV["jobplane-server · /connect/v1"]
+    SRV["jobplane-server<br/>/connect/v1"]
 
-    SCH -->|"every fire"| ASP
-    SCH -.->|"beans scanned"| SJS
-    QZ -->|"callbacks"| QJS
+    JOBS <-->|"job list,<br/>run now"| SRC
+    JOBS -->|"every run"| REC
     LGA --> LHA
-    ASP --> RR
-    ASP -->|"paused?"| DSS
-    QJS --> RR
-    SJS -->|"pause state"| DSS
-    SJS -.->|"implements"| JSI
-    QJS -.->|"implements"| JSI
-    SJS -->|"jobs found"| CONN
-    LHA --> LOGB
-    LHA -.->|"reads state"| CONN
-    JSI <-->|"apply state · trigger"| CTRL
-    CONN --> CTRL
+    SRC -.->|"implements"| JSI
+    SRC -->|"pause setting"| DSS
+    REC -->|"paused?"| DSS
+    REC -->|"start, end"| RR
+    LHA -->|"log lines"| LOGB
+    DSS ~~~ CONN
     RR --> BUF
-    BUF --> SHIP
+    JSI <-->|"job list, pause,<br/>run now"| CTRL
+    CONN --> CTRL
     CONN --> SHIP
+    BUF --> SHIP
     LOGB --> SHIP
-    SHIP --> HTTP
     CTRL --> HTTP
-    HTTP -->|"HTTPS · agent token · outbound only"| SRV
+    SHIP --> HTTP
+    HTTP -->|"HTTPS, agent token,<br/>outbound only"| SRV
 ```
+
+Only `@Scheduled` jobs are checked against `DesiredStateStore` before they run. Quartz jobs are paused in Quartz itself.
 
 #### Component map
 
@@ -537,30 +528,40 @@ Every part of the connector, the module it lives in, and the thread it runs on.
 
 The job's own thread does almost nothing extra: one in-memory pause check, two hand-offs to a buffer that never block, and the job's result passed back untouched. All network work happens later, on the connector's own shipper thread.
 
+**1 · On the job's own thread**
+
 ```mermaid
 sequenceDiagram
     autonumber
-    participant T as Scheduler thread
+    participant T as Scheduler<br/>thread
     participant A as Aspect
     participant J as Job method
     participant B as EventBuffer
-    participant S as EventShipper
-    participant P as jobplane-server
     T->>A: fire closeDay()
-    A->>A: not paused · new runId · MDC
+    A->>A: not paused,<br/>new runId, MDC
     A->>B: RUN_STARTED (offer, never blocks)
     A->>J: proceed()
     J-->>A: return or throw
     A->>B: RUN_FINISHED (status, duration)
-    A-->>T: return, or rethrow the job's exception
+    A-->>T: return, or rethrow<br/>the job's exception
     Note over T,B: job thread work ends here: no network, no locks
+```
+
+**2 · Later, on the shipper's own thread**
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as EventBuffer
+    participant S as EventShipper
+    participant P as jobplane-server
     loop every 1 s or 200 events (own thread)
-        S->>B: drain up to 200 events
-        S->>P: POST event-batches (batchSeq)
+        S->>B: drain up to<br/>200 events
+        S->>P: POST event-batches<br/>(batchSeq)
         alt accepted
             P-->>S: 202
         else 429, 5xx or no answer
-            S->>S: back off 1 s to 60 s, same batch
+            S->>S: back off 1 s to 60 s,<br/>same batch
         end
     end
 ```
@@ -569,28 +570,40 @@ sequenceDiagram
 
 Instructions arrive on the control loop's long-poll, in two kinds. Desired state, here a pause, changes what happens at the job's next scheduled fire. A one-shot command, here run now, runs the job once through the same Spring proxy, so it's tracked like any other run.
 
+**Pause, a desired state**
+
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as ControlLoop
     participant P as jobplane-server
-    participant SRC as JobSource (Spring)
+    participant C as ControlLoop
+    participant SRC as JobSource<br/>(Spring)
     participant D as DesiredStateStore
-    participant M as ManualTrigger
-    participant J as Job method
-    C->>P: poll (sinceSeq 41, wait 30 s)
-    P-->>C: closeDay paused (seq 42)
+    C->>P: poll (sinceSeq 41,<br/>wait 30 s)
+    P-->>C: closeDay paused<br/>(seq 42)
     C->>SRC: applyDesiredState
-    SRC->>D: paused, appliedSeq 42
-    Note over D,J: next scheduled fire: aspect skips it (RUN_SKIPPED)
-    C-)P: JOB_STATE appliedSeq 42 (via buffer)
+    SRC->>D: paused,<br/>appliedSeq 42
+    C-)P: JOB_STATE<br/>appliedSeq 42<br/>(via buffer)
+    Note over SRC,D: next scheduled fire:<br/>the aspect skips it<br/>(RUN_SKIPPED)
+```
+
+**Run now, a one-shot command**
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as jobplane-server
+    participant C as ControlLoop
+    participant SRC as JobSource<br/>(Spring)
+    participant M as ManualTriggerExecutor
+    participant J as Job method
     C->>P: poll (sinceSeq 42)
-    P-->>C: TRIGGER closeDay (commandId)
-    C->>SRC: trigger(closeDay, commandId)
-    SRC->>M: submit (queue of 10)
-    M->>J: invoke through the proxy (MANUAL), even while paused
+    P-->>C: TRIGGER closeDay<br/>(commandId)
+    C->>SRC: trigger(closeDay,<br/>commandId)
+    SRC->>M: submit<br/>(queue of 10)
+    M->>J: invoke through the<br/>proxy (MANUAL),<br/>even while paused
     M-->>C: runId once started
-    C->>P: command result SUCCEEDED, runId
+    C->>P: command result<br/>SUCCEEDED, runId
 ```
 
 #### Threads
@@ -661,33 +674,32 @@ The rules that make the connector safe to put in any app, and how each one is en
 
 Detail: [LLD §11.3](03-low-level-design.md#113-kubernetes-agent).
 
+Read the diagram top to bottom. The Kubernetes API appears twice: at the top is what the agent reads, at the bottom what it changes. The pod runs `jobplane-agent-kubernetes`.
+
 ```mermaid
 flowchart TB
-    KAPI3["Kubernetes API"]
-    subgraph POD["jobplane-agent-kubernetes pod (Java 25)"]
-        LE["LeaderElector<br/>Lease jobplane-agent · 15 s<br/>only the leader runs what follows"]
-        subgraph INF["Informers (allowed namespaces only)"]
-            ICJ["CronJobs"]
-            IJ["Jobs"]
-            IP["Pods"]
-            IDH["Deployments · HPAs"]
-        end
-        MAP["Mappers<br/>job · run · executor · end reason · topology"]
-        LF["Log fetcher<br/>failed pod tail · redacted"]
-        KJS["KubernetesJobSource<br/>PAUSE · TRIGGER · RESCHEDULE · CANCEL"]
-        CORE2["connector-core<br/>EventShipper · ControlLoop"]
-        EXE["Command executor<br/>suspend · schedule · create Job · delete Job"]
+    KR["<b>Kubernetes API</b><br/>what the agent<br/>reads"]
+    subgraph POD["Agent pod (Java 25)"]
+        INF["<b>Informers</b><br/>CronJobs, Jobs,<br/>Pods, HPAs,<br/>Deployments"]
+        LE["<b>LeaderElector</b><br/>only the leader<br/>runs the rest"]
+        MAP["<b>Mappers</b><br/>job, run, executor,<br/>end reason,<br/>topology"]
+        LF["<b>Log fetcher</b><br/>end of the log,<br/>redacted"]
+        KJS["<b>KubernetesJobSource</b><br/>PAUSE, TRIGGER,<br/>RESCHEDULE, CANCEL"]
+        CORE2["<b>connector-core</b><br/>EventShipper<br/>ControlLoop"]
+        EXE["<b>Command<br/>executor</b><br/>suspend, schedule,<br/>create Job,<br/>delete Job"]
     end
     SRV3["jobplane-server"]
-    KAPI3 -->|"watch"| ICJ & IJ & IP & IDH
-    ICJ & IJ & IDH --> MAP
-    IP --> MAP
-    IP --> LF
-    MAP --> KJS --> CORE2
+    KW["<b>Kubernetes API</b><br/>what the agent<br/>changes"]
+    KR -->|"watch, allowed<br/>namespaces only"| INF
+    KR <-->|"Lease<br/>jobplane-agent, 15 s"| LE
+    INF --> MAP
+    INF -->|"failed pods"| LF
+    MAP --> KJS
+    KJS --> CORE2
     LF --> CORE2
-    CORE2 -->|"HTTPS · agent token"| SRV3
+    CORE2 -->|"HTTPS,<br/>agent token"| SRV3
     CORE2 -->|"commands"| EXE
-    EXE -->|"merge patch · create · delete"| KAPI3
+    EXE -->|"merge patch,<br/>create, delete"| KW
 ```
 
 How Kubernetes objects map to Jobplane's terms:
@@ -712,22 +724,22 @@ The agent never runs anything itself: it watches what the CronJob controller doe
 ```mermaid
 sequenceDiagram
     autonumber
-    participant CC as CronJob controller
-    participant K as Kubernetes API
-    participant A as Kubernetes agent
+    participant CC as CronJob<br/>controller
+    participant K as Kubernetes<br/>API
+    participant A as Kubernetes<br/>agent
     participant S as jobplane-server
-    CC->>K: create Job (scheduled time in its name)
+    CC->>K: create Job<br/>(scheduled time<br/>in its name)
     K-->>A: Job added (informer)
-    A->>A: runId = Job UID · scheduledFor
-    K-->>A: startTime set · pod on node-3
-    A->>S: RUN_STARTED (executor pod, node)
+    A->>A: runId = Job UID,<br/>scheduledFor
+    K-->>A: startTime set,<br/>pod on node-3
+    A->>S: RUN_STARTED<br/>(executor pod, node)
     alt Job condition Complete
         K-->>A: Complete
-        A->>S: RUN_FINISHED SUCCEEDED
+        A->>S: RUN_FINISHED<br/>SUCCEEDED
     else Job condition Failed
-        K-->>A: Failed (BackoffLimitExceeded, DeadlineExceeded)
-        A->>K: read last 400 lines of the failed pod
-        A->>S: RUN_FINISHED FAILED (end reason, exit code) + log
+        K-->>A: Failed<br/>(BackoffLimitExceeded,<br/>DeadlineExceeded)
+        A->>K: read last 400 lines<br/>of the failed pod
+        A->>S: RUN_FINISHED FAILED<br/>(end reason, exit code)<br/>+ log
     end
 ```
 
@@ -930,7 +942,7 @@ Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
 
 **Already handled**
 
-- **Health checks** use the management port (8081 by chart default), which the load balancer doesn't expose. A copy isn't marked ready until the database partitions for the next 7 days exist.
+- **Health checks** use the management port (8081 by chart default), which the load balancer doesn't expose. A copy isn't marked ready until every database partition exists, up to 7 days ahead.
 - **No sticky sessions.** Sign-in sessions live in PostgreSQL, so any copy can serve any request.
 - **Clean shutdown.** A copy that's stopping answers its open long-polls with `204` (nothing new), and the connectors reconnect to another copy.
 
@@ -1259,7 +1271,7 @@ erDiagram
 |---|---|
 | `environment` | A place where jobs run, such as production or staging |
 | `service` | One app in one environment |
-| `service_activity` | Whether that service has gone silent |
+| `service_activity` | Whether all copies of that service's app have gone silent, or all Kubernetes agents that watch its CronJobs |
 | `agent` | One instance: a running copy of an app, or a Kubernetes agent. It also records the host, pod, node and version |
 | `agent_service` | A link: this instance reports for this service |
 | `job` | One scheduled job: its schedule and settings, plus any pause or schedule change people asked for |
@@ -1372,6 +1384,7 @@ erDiagram
         uuid alert_id FK
         uuid channel_id FK
         string status
+        timestamptz next_attempt_at
     }
 ```
 
@@ -1381,7 +1394,7 @@ erDiagram
 | `alert` | One problem with a job, or with a whole service that has gone silent |
 | `notification_channel` | One place to send alerts, such as a Slack webhook. Its settings are encrypted |
 | `notification_route` | One rule for which alerts go to which channel, by environment, service and severity |
-| `notification_delivery` | One message about one alert to one channel, and whether it was sent |
+| `notification_delivery` | One message about one alert to one channel: whether it was sent, and if not, when it's tried again |
 
 **4 · Who may do what**
 
@@ -1439,7 +1452,7 @@ Read it left to right. The times show how long each thing is kept.
 
 - **One batch, one transaction.** If saving fails halfway, nothing is kept, and the connector can safely send the batch again. Log excerpts arrive separately.
 - **Every run is counted, but not every run gets a row.** Jobs that run more than once a minute (`HIGH`) would fill the database. For those, only failed, interrupted, lost, slow and manual runs are kept, plus one success every 10 minutes. All other jobs (`NORMAL`) keep every run.
-- **Late reports still count.** Every hour, the last 48 hours of hour totals are added up again from the minute totals.
+- **Late reports still count.** Every hour, the last 48 hours of hour totals are added up again from the minute totals, and every night the last 8 days.
 - **The UI uses both.** Lists of runs come from the run rows, and charts come from the totals.
 - **Old history is dropped in whole pieces.** An hourly task drops expired daily or monthly partitions, which is far cheaper than deleting rows one by one.
 
@@ -1661,10 +1674,10 @@ How this looks from inside the connector is in [Connection states](#connection-s
 
 | System | Called by | Time limits and retries | While it's down |
 |---|---|---|---|
-| **Identity provider** | Server (`access`) | Separate limits for connecting and reading, with values still to be chosen ([LLD §16](03-low-level-design.md#16-open-items-for-the-specs)). Its signing keys are cached | Nobody new can sign in. People who are signed in carry on |
-| **Slack, Discord, webhooks, email** | Server (`notification`) | 5 seconds per call, then retries with growing pauses. A channel that keeps failing is left alone for a while (a *circuit breaker*) | The message is marked `FAILED` and tried again later. The alert still shows in the UI |
+| **Identity provider** | Server (`access`) | 2 seconds to connect and 5 for the answer. The server keeps the provider's signing keys, and uses them for up to 24 hours if it can't load them again ([LLD §12.7](03-low-level-design.md#127-when-the-identity-provider-is-down)) | Nobody new can sign in. People who are signed in carry on, and so does automation until its token runs out |
+| **Slack, Discord, webhooks, email** | Server (`notification`) | 5 seconds per call. After a failure, Jobplane tries again after 1, 5 and 15 minutes, then every hour, for 24 hours ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)). A channel that keeps failing is left alone for a while (a *circuit breaker*) | Messages arrive late. After 24 hours, or at once if trying again can't help, they're marked `FAILED`. The alert still shows in the UI |
 | **Kubernetes API** | Kubernetes agent | The defaults of its client library (fabric8), which reconnects and catches up by itself | CronJobs can't be watched or controlled, and their services raise `SERVICE_SILENT`. Kubernetes can't start new runs either, but pods that are already running carry on |
-| **PostgreSQL** | Server | Limits on the connection pool, with values still to be chosen | The UI and alerts stop. Connectors keep their reports and try again |
+| **PostgreSQL** | Server | Every step has a limit: 2 seconds to get a connection, 5 for a whole save, 7 for an answer ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)) | The UI and alerts stop. Connectors keep their reports and try again |
 
 ### 8.5 The flows that matter
 
@@ -1680,7 +1693,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | 6 | [Run now](02-high-level-design.md#65-run-now-one-shot-command) | One click runs the job once, on one instance | Only one instance takes the command, and it's never repeated. Choosing the instance is offered only where it can be guaranteed |
 | 7 | [Instance crash mid-run](02-high-level-design.md#67-an-instance-crashes-mid-run) | The instance goes quiet, so its run is marked `LOST` and an alert opens | It shows within about 90 seconds. Runs that the Kubernetes agent only watches are never marked lost because the agent went quiet |
 | 8 | [Double run](02-high-level-design.md#71-double-runs) | Two instances run a job that should run once, and an alert opens | The risk is flagged at registration, before the first double run. An instance that didn't get the lock reports nothing |
-| 9 | [Silent service](02-high-level-design.md#66-a-service-goes-silent) | Every instance of a service is gone | One alert, instead of one for each missed run. A deploy or a clean restart raises none if a new instance is up within 2 minutes |
+| 9 | [Silent service](02-high-level-design.md#66-a-service-goes-silent) | Every copy of a service's app is gone, or every Kubernetes agent that watches its CronJobs | One alert, instead of one for each missed run. A deploy or a clean restart raises none if a new instance is up within 2 minutes |
 
 <details>
 <summary>Developer detail: the components each flow crosses, and its contract points</summary>
@@ -1690,12 +1703,12 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | 1 | Browser → `access` → identity provider → module controller | No session `401`; CSRF on changes; role per environment; no role `403` |
 | 2 | Starter → `ingest` → `catalog` → `control` | Same instance ID, same agent; registration runs in the background; desired state applied when the response arrives |
 | 3 | Aspect → buffer → shipper → `ingest` → `detection` | One transaction per batch; replays are no-ops; job threads never block |
-| 4 | Evaluator → rules → `alerting` → `notification` | Alert within grace + 15 s; one active alert per job and type; silent services suppress |
+| 4 | Evaluator → rules → `alerting` → `notification` | Alert within grace + 15 s; one active alert per job and type; silent services suppress; a message is tried for 24 h |
 | 5 | UI → `control` → `pg_notify` → long-polls → connectors | `If-Match`; new instances get the pause at registration; GitOps reverts visible |
 | 6 | UI → `control` → claim by one agent → result | One claimer; `UNKNOWN` never re-queued; pinning needs `TARGETED_TRIGGER` |
 | 7 | Liveness scanner → run `LOST` → `FAILED_RUN` | About 90 s; watcher silence never marks runs lost |
 | 8 | `ingest` → `DuplicateRunRule` → alert | Risk at registration; lock losers report nothing |
-| 9 | Liveness scanner → `SERVICE_SILENT` → suppression | Deploys and clean restarts under 2 minutes raise nothing |
+| 9 | Liveness scanner → `SERVICE_SILENT` → suppression | Deploys and clean restarts under 2 minutes raise nothing; an app and its CronJobs are judged separately |
 
 </details>
 
@@ -1819,7 +1832,7 @@ Read it left to right. A start counts from 1 minute before the expected time. Gr
 | **Cron** | Expected start + grace. Grace is 10% of the time between runs, but at least 60 seconds and at most 15 minutes | Daily at 02:00: checked at 02:15 |
 | **Fixed delay** (waits after each run) | End of the last run + interval + grace. Grace is 3 intervals, but at least 30 seconds | 5 seconds after each run: missed about 35 seconds after the last one ended |
 | **Fixed rate** (starts at a steady pace) | Start of the last run + interval + grace, with the same grace as above | Every 60 seconds: missed 4 minutes after the last start |
-| **Any job of a silent service** | Not checked. One `SERVICE_SILENT` alert covers them all | All pods of a service gone for 90 seconds |
+| **Any job whose instances are all silent** | Not checked. One `SERVICE_SILENT` alert covers them all | All pods of an app gone for 90 seconds. Its CronJobs are still checked, because the Kubernetes agent watches those |
 
 **Good to know**
 
@@ -1931,47 +1944,158 @@ Start at the top left, and take only the steps you need. The words on each arrow
 
 ## 10. Availability & Resilience
 
+> **In short:** Your jobs don't depend on Jobplane. If it goes down, you lose the view, the alerts and the controls until it's back. Every job keeps running, and connectors keep their reports and send them later. Two things make an outage rare: at least two copies of the server, and a standby database that takes over by itself. If the database is ever lost, you restore it from a backup.
+
+**Key points**
+
+- **An outage of Jobplane never stops a job.** Your apps and Kubernetes run the jobs themselves. Jobplane only watches them and passes on instructions.
+- **No server copy is special.** Everything they share is in PostgreSQL, so if one copy fails, the others carry on.
+- **Connectors keep what they can't send.** Each one holds up to 10,000 events in memory, which usually lasts for hours or days.
+- **Most failures repair themselves.** People are needed to restore a lost database, fix a bug, replace a token or correct a clock.
+- **Jobplane can't tell you that it's down itself.** Let your own monitoring watch it ([§11](#11-observability)).
+
+| Part | The question it answers |
+|---|---|
+| [10.1 High availability](#101-high-availability) | What takes over when a part fails, and what happens if Jobplane is down anyway? |
+| [10.2 Backup and disaster recovery](#102-backup-and-disaster-recovery) | If the database is lost, how much is gone, and how long does it take to get back? |
+| [10.3 Failure-mode matrix](#103-failure-mode-matrix) | What would I notice when something breaks, and how does it get better? |
+
 ### 10.1 High availability
 
-| Component | Approach |
-|---|---|
-| `jobplane-server` | 2+ replicas across zones; PodDisruptionBudget; readiness gates; graceful shutdown; no leader to fail over |
-| PostgreSQL | Multi-AZ standby with automatic failover; the pool reconnects; the `LISTEN` connection reconnects and wakes every waiter |
-| Kubernetes agent | One active replica, optional warm standby; leadership moves within one Lease period (15 s) |
-| Connectors | 10,000-event buffer, reconnect with backoff, fail open |
-| Edge | Managed, multi-AZ load balancer |
+> **In short:** The parts that must always work have a second one ready. If one fails, the other takes over: within seconds for the server, and within a minute or two for the database. The target for the server is 99.5%, which leaves room for about 3.6 hours of downtime a month ([HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity)).
 
-**The principle inherited from the design: an outage of Jobplane is a visibility outage, never a job outage.**
+**What takes over**
+
+| Part | What's ready | How long it takes |
+|---|---|---|
+| **Server** | Two or more copies in different zones. Kubernetes keeps at least one running during planned work, and replaces a copy that fails | Seconds, because the other copies are already working |
+| **PostgreSQL** | A standby in another zone, which takes over by itself | Typically 1 to 2 minutes on Amazon RDS |
+| **Kubernetes agent** | One copy does the work. A second one can wait as a standby | About 15 seconds with a standby. Without one, as long as Kubernetes needs to restart it |
+| **Load balancer** | In a cloud, the provider runs it in several zones | Handled by the provider |
+| **Connector** | Nothing, because it's part of your app. It keeps its reports and tries again | At most a minute after the server is back |
+
+**If Jobplane is down anyway**
+
+```mermaid
+sequenceDiagram
+    participant J as Your job
+    participant C as Connector<br/>in your app
+    participant S as Jobplane
+    J->>C: ran at 10:00
+    C->>S: reports the 10:00 run
+    Note over S: goes down
+    J->>C: ran at 11:00
+    C--xS: no answer, so it tries again,<br/>at most a minute apart
+    Note over J,C: The job runs as usual.<br/>The connector keeps the report.
+    Note over S: comes back
+    C->>S: registers again, if they were<br/>out of touch for 90 seconds
+    S-->>C: current pauses and schedules
+    C->>S: reports the 11:00 run
+    Note over S: 90 seconds after its return,<br/>checks for missed runs<br/>start again
+```
+
+Read it top to bottom. The job never notices the outage.
+
+- **What stops:** the UI, the alerts, and new requests to pause a job or run it now. A job that's already paused stays paused.
+- **What waits:** the run reports. One job that runs every 5 seconds fills a connector's 10,000 events in about 7 hours, ten hourly jobs in about 5 days. After that, the oldest events are dropped first.
+- **What gets lost:** check-ins from scripts, unless the script sends them again, and the reports an app was still keeping when it restarts.
+- **What comes after:** checks wait 90 seconds for late reports, then look only at the latest expected run of each job. So there's no burst of alerts, but a nightly run that really was missed is still found.
+
+<details>
+<summary>Developer detail: how each part stays available</summary>
+
+| Part | Mechanism | Spec |
+|---|---|---|
+| Server | Topology spread across zones; PodDisruptionBudget (`minAvailable: 1`); a copy gets traffic only once it's ready; a copy that shuts down answers its open long-polls with `204`. There's no leader to replace: `SKIP LOCKED` and advisory locks share out the work | [§5.1](#51-topology-aws-reference), [§4.1](#how-replicas-cooperate) |
+| PostgreSQL | Multi-AZ standby with automatic failover. Time limits make sure that dead connections are noticed within seconds. Then the connection pool reconnects, and so does the `LISTEN` connection, which wakes every waiting connector | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify), [§10.15](03-low-level-design.md#1015-database-time-limits) |
+| Kubernetes agent | Leader election with a Lease (15 s). The new leader reads all Jobs from the Kubernetes API again | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent) |
+| Load balancer | Managed and Multi-AZ | [§5.1](#51-topology-aws-reference) |
+| Connector | `EventBuffer` for 10,000 events; the wait between two tries grows from 1 s to 60 s, with jitter; fails open | [LLD §11.1](03-low-level-design.md#111-connector-core) |
+| Checks after an outage | A copy starts them once it has reached the database for 90 s without a failure (`agent-silent-after`) | [LLD §10.4](03-low-level-design.md#104-evaluator-loop), [§10.5](03-low-level-design.md#105-missed-runs) |
+
+</details>
 
 ### 10.2 Backup and disaster recovery
 
-| Item | Target |
-|---|---|
-| Recovery-point objective | A few minutes (point-in-time recovery), confirmed per installation |
-| Recovery-time objective | About one hour (restore the database, redeploy the chart), confirmed per installation |
-| During recovery | Jobs keep running, and connectors buffer their reports |
-| After a restore | Every connector registers again by itself and gets the restored settings. Check what people changed after the backup point: pauses, tokens and roles ([§7.6](#76-backup-retention-and-privacy)) |
-| Rebuild | Helm values plus infrastructure-as-code rebuild any environment; the encryption key comes from the secret store |
+> **In short:** If the database is lost, restore it from the backup and start the server with it. Plan for about an hour, and for losing the last few minutes of changes. Jobs keep running all the while. Both figures are targets, so try a restore once to confirm them for your installation.
+
+```mermaid
+flowchart LR
+    B["Last point<br/>in the backup"] -->|"a few minutes:<br/>changes made here<br/>are lost"| F["Database<br/>is lost"]
+    F -->|"about an hour:<br/>jobs keep running,<br/>reports wait"| R["Jobplane<br/>is back"]
+```
+
+Read it left to right. Recovery plans call the first gap the *recovery-point objective* (RPO) and the second one the *recovery-time objective* (RTO).
+
+**What to do**
+
+1. **Restore the database** to the latest point the backup allows (*point-in-time recovery*).
+2. **Deploy the server chart again,** with the address of the restored database and the same encryption key. Every connector then registers again by itself and gets the restored settings.
+3. **Check what people changed after that point.** Start with tokens, because one that was revoked since then works again. Then check pauses and roles. [§7.6](#76-backup-retention-and-privacy) explains what a restore can't bring back.
+
+**What to keep outside the database**
+
+- **The encryption key,** in your secret store. Without it, nobody can read the channel settings in the backup.
+- **The Helm values and the infrastructure code.** Together they rebuild everything else in an environment.
 
 ### 10.3 Failure-mode matrix
 
-| Failure | Keeps working | Degrades | What people see | Recovery |
-|---|---|---|---|---|
-| **One server replica down** | Everything | Long-polls on that replica drop | Nothing | Connectors reconnect; Kubernetes restarts the pod |
-| **All server replicas down** | **Every job**; connectors buffer | Visibility, alerts, control | UI down; no alerts | Restart; connectors register again and send what they buffered. Checks wait 90 s, then look only at the latest expected run, so no alert burst |
-| **PostgreSQL down** | Jobs; connectors buffer | Server readiness; connector API `503` + `Retry-After` | UI down | Failover or restore; connectors resend |
-| **Identity provider down** | Sessions, unexpired JWTs, all connectors | New sign-ins | Sign-in errors | Restore the identity provider |
-| **Channel or SMTP down** | Detection; alerts in the UI | Delivery to that channel | Late alerts or `FAILED` deliveries | Retries; circuit breaker; re-publication |
-| **`LISTEN` connection lost** | Everything | Instructions wait up to 30 s | Slower pause or run-now | Reconnect, then wake all waiters |
-| **Kubernetes agent down** | CronJobs | Their reporting and control | `SERVICE_SILENT` for those services | Restart; informers report real outcomes |
-| **App instance crashes mid-run** | Other instances | That run's outcome | Run `LOST` (`INSTANCE_SILENT`) in about 90 s; alert; Instances tab shows the pod | Late reports correct `LOST` |
-| **App shuts down mid-run** | Everything | That run | Run `INTERRUPTED` (`SHUTDOWN`); no alert | — |
-| **Network loss app ↔ Jobplane** | The app and its jobs | Reports and control | Under 90 s: nothing; longer: instance silent, runs `LOST` | Buffered events arrive; late reports correct |
-| **App restarts while Jobplane unreachable** | The app; jobs run | Pause not applied yet | A paused job may run once | Fail-open by design ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)) |
-| **Connector buffer full** | The app | Oldest events dropped | History gaps; dropped-events metric | Ends when the server is reachable |
-| **Server fails on one batch** (a bug) | Everything else, and later reports | The runs in that batch | History gap; runs `LOST` (`NO_REPORT`); dropped-events metric | The connector gives up after 10 tries. Fix the bug: both sides logged the same trace ID |
-| **Clock skew on a host** | Everything | Lock-settings check | `GUARD_MISCONFIGURED` when skew beats `lockAtLeastFor` | Fix NTP |
-| **Partition maintenance failing** | Everything for up to 7 days | Inserts after the ahead window | Readiness down at next restart | Maintenance alert fires well before |
+> **In short:** These tables list what can fail, sorted by where it happens, with what you'd notice and how it gets better. Jobs keep running in almost every case. The exceptions are a run whose own app goes down, and CronJobs that are due while Kubernetes itself is down.
+
+**In Jobplane itself**
+
+| What fails | What you notice | How it gets better |
+|---|---|---|
+| **One server copy** | Nothing, or a request that fails once | Connectors move to another copy, and Kubernetes starts a new one |
+| **All server copies** | The UI is down, and no alerts go out. Your own monitoring has to tell you ([§11](#11-observability)) | By itself, once a copy runs again ([§10.1](#101-high-availability)) |
+| **PostgreSQL** | The same, because the server can't work without it | The standby takes over, or you restore a backup ([§10.2](#102-backup-and-disaster-recovery)). Connectors then send what they kept |
+| **The wake-up connection** between server and database | A pause or "run now" can take up to 30 seconds to reach the app | The server notices it within 20 seconds, reconnects and wakes every waiting connector |
+| **Saving one batch of reports,** because of a bug | A gap in the history. Runs whose end was in that batch show as `LOST` | After 10 tries, the connector drops the batch, so later reports get through. To find the bug, look for the trace ID that both sides logged |
+| **Creating the daily history tables** | Nothing for up to 7 days, because they're created in advance. After that, reports can't be saved | Fix the cause. The alert for late maintenance ([§11](#11-observability)) gives you days to do it. Until then, a copy that restarts doesn't become ready |
+
+**In the systems around it**
+
+| What fails | What you notice | How it gets better |
+|---|---|---|
+| **Identity provider** | Nobody new can sign in. People who are signed in and all connectors carry on. So does automation until its token runs out, because only the provider can issue a new one | By itself, when the provider is back |
+| **Slack, Discord, a webhook or email** | Messages arrive late. The alerts show in the UI right away | Jobplane tries again for 24 hours. After that, or if the channel's address is wrong, it marks the message `FAILED` |
+| **Kubernetes API** | CronJobs can't be watched or controlled, and their services raise a `SERVICE_SILENT` alert. Kubernetes can't start new runs either, but pods that are already running carry on | The agent catches up by itself, when the API is back |
+
+**In your apps and clusters**
+
+| What fails | What you notice | How it gets better |
+|---|---|---|
+| **An app instance crashes** during a run | After about 90 seconds, the run shows as `LOST` and counts as failed, which can open an alert. The Instances tab shows which pod it was | If a late report arrives, it replaces `LOST` with the real outcome |
+| **An app shuts down** during a run | The run shows as `INTERRUPTED`. That raises no alert | Nothing to do |
+| **The network** between an app and Jobplane | Nothing, if it's back within 90 seconds. After that, the instance shows as silent and its runs as `LOST` | The reports it kept arrive and correct the history |
+| **An app restarts** while it can't reach Jobplane | It starts without its pauses and schedule changes, so a paused job runs on its normal schedule. The reports it was still keeping are gone | Pauses and changes apply again as soon as it reaches Jobplane |
+| **A connector's memory is full** | Gaps in the history. The connector counts the events it dropped | By itself, when it reaches the server again |
+| **A connector's token** is revoked or runs out | The app's jobs keep running, but its instances show as silent | Give the app a new token |
+| **The Kubernetes agent** | CronJobs still run, but Jobplane can't watch or control them. If the agent doesn't come back soon, each of their services raises a `SERVICE_SILENT` alert | Kubernetes restarts it, or the standby takes over. It then reports how the runs really ended |
+| **A host's clock is wrong** | The run times it reports are off. If it's more than 5 minutes fast, the server turns its reports down. If the copies of an app differ too much for a job's lock, you get a `GUARD_MISCONFIGURED` warning, because the job could run twice | Correct the clock (NTP) |
+
+<details>
+<summary>Developer detail: the mechanism behind each failure</summary>
+
+| What fails | Mechanism | Spec |
+|---|---|---|
+| One server copy | Its long-polls end, and the connectors poll again. PostgreSQL releases the locks of a connection that has ended, so another copy picks up the work. If the copy vanished without closing its connections, that takes 15 s at most | [LLD §10.4](03-low-level-design.md#104-evaluator-loop), [§10.8](03-low-level-design.md#108-long-poll-and-listennotify), [§10.15](03-low-level-design.md#1015-database-time-limits) |
+| All server copies, PostgreSQL | Connectors get no answer, or `503` with `Retry-After`, and send the same batch again for as long as it takes. Without PostgreSQL, the server isn't ready either. After 90 s without a poll, a registration runs out, and the connector registers again | [LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores), [§11.1](03-low-level-design.md#111-connector-core) |
+| Wake-up connection | It uses `LISTEN` and `NOTIFY`. When it has been quiet for 10 s, the server tests it with `SELECT 1`. Until it's back, a connector finds changes with its next poll, so after 30 s at most | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify) |
+| One batch | The server answered `500` ten times, over about 2 minutes. The connector then registers again, and the server ends the missing runs as `LOST` (`NO_REPORT`). `jobplane.connector.events.dropped` counts the events | [LLD §11.1](03-low-level-design.md#111-connector-core) |
+| Daily history tables | `PartitionMaintenance` runs hourly and when a copy starts. It creates every missing partition, from the oldest day still kept to 7 days ahead. So runs from before the install have a place too | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
+| Identity provider | Sessions are in PostgreSQL. JWTs are checked with the provider's signing keys. The server loads them again after 5 minutes, and if it can't, it uses the old ones for up to 24 hours. It asks for the provider's settings on first use, so a copy can start during the outage. Such a copy has no keys yet and answers automation with `503`. Connectors use tokens that Jobplane issues itself | [§6.5](#65-credential-planes), [LLD §12.7](03-low-level-design.md#127-when-the-identity-provider-is-down) |
+| Channels | Each message is a stored row. `DeliverySender` tries it again after 1, 5 and 15 minutes, then every hour. A circuit breaker for each channel keeps a dead one from slowing down the others. An event whose handling didn't finish is submitted again after a minute | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
+| Kubernetes API | The agent can't renew its Lease, so it signs off and restarts until the API answers. Then it reads all Jobs again | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent) |
+| Crash, lost network | `AgentLivenessScanner` marks the instance `SILENT` and ends its runs as `LOST` (`INSTANCE_SILENT`) | [LLD §10.7](03-low-level-design.md#107-agent-liveness-and-silent-services) |
+| Shutdown | The connector reports `INTERRUPTED` (`SHUTDOWN`), then signs off | [LLD §11.1](03-low-level-design.md#111-connector-core) |
+| Restart without Jobplane | Failing open is a design choice ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)). A pause on a CronJob stays, because it's stored in the cluster | [LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores) |
+| Full memory | `EventBuffer` drops its oldest event for each new one, and counts it in the same metric | [LLD §11.1](03-low-level-design.md#111-connector-core) |
+| Token | On `401` or `403`, the connector keeps its batch and tries again every 5 minutes | [LLD §11.1](03-low-level-design.md#111-connector-core) |
+| Kubernetes agent | Its runs stay in flight while it's silent. After a restart, it reports the Jobs it can see, up to 7 days back. Reports the server already has change nothing | [LLD §10.7](03-low-level-design.md#107-agent-liveness-and-silent-services), [§11.3](03-low-level-design.md#113-kubernetes-agent) |
+| Clock | Every poll carries the instance's time. The warning is raised when ShedLock's `lockAtLeastFor` is shorter than the gap between two copies plus 1 s | [LLD §10.3](03-low-level-design.md#103-double-runs) |
+
+</details>
 
 ---
 
@@ -1984,12 +2108,15 @@ Three pillars plus audit, all centralised:
 - **Tracing:** OpenTelemetry spans for every API call, batch, evaluator batch and delivery. Connectors forward each job's own trace ID, so a run page links to the job's trace.
 - **Audit:** `audit_event` for every change, queryable by admins.
 
+**These alerts come from your own monitoring,** not from Jobplane. That way, they also work when Jobplane is down. If you don't use Prometheus, let an uptime check inside your network call `/actuator/health/readiness` on the management port (8081 by chart default).
+
 | Area | Metric | Suggested alert |
 |---|---|---|
+| Jobplane itself | `up`, which Prometheus sets by itself | No server copy has answered for 2 minutes |
 | Ingest | `jobplane.ingest.events` (rejected), `jobplane.ingest.lag`, `jobplane.ingest.batch.duration`, `jobplane.db.deadlocks` | Rejected above 1% for 10 minutes; lag p95 above 30 s; any deadlock |
-| Detection | `jobplane.evaluator.tick.duration`, `jobplane.findings` | Tick above 2 s for 10 minutes |
+| Detection | `jobplane.evaluator.last_success`, `jobplane.evaluator.tick.duration`, `jobplane.findings` | No copy has finished a round of checks for 5 minutes; tick above 2 s for 10 minutes |
 | Control | `jobplane.control.longpoll.waiters`, `jobplane.control.notify.reconnects`, `jobplane.control.commands` | Waiters drop over 20% in 5 minutes; reconnect loop |
-| Notifications | `jobplane.notifications.deliveries` (failed) | Failures on a channel for 15 minutes |
+| Notifications | `jobplane.notifications.deliveries` (retried, failed) | Retries on a channel for 15 minutes; any failed message |
 | Instances | `jobplane.agents.connected` | Drop over 20% in 5 minutes |
 | Maintenance | `jobplane.maintenance.last_success` | Any task older than 2 hours |
 | Connector (in the app) | `jobplane.connector.buffer.size`, `jobplane.connector.events.dropped`, `jobplane.connector.ship.failures` | Buffer above 80%; any dropped events |
@@ -2085,7 +2212,7 @@ Steady-state storage is about 20 GB (summaries about 16 GB at the upper bound, r
 | Agent tokens sent in plaintext inside a cluster | Mesh mTLS or server-side TLS recommended; HTTPS mandatory outside the cluster |
 | Scope creep into a scheduler | [ADR-001](../decisions/ADR-001-control-plane-not-scheduler.md) and the one-pager's "not doing" list |
 
-Open questions carried into the specs: product name and license; job identity across renames; exact JSON Schemas for protocol v1; identity-provider and database timeout values ([LLD §16](03-low-level-design.md#16-open-items-for-the-specs)).
+Open questions carried into the specs: product name and license; job identity across renames; exact JSON Schemas for protocol v1 ([LLD §16](03-low-level-design.md#16-open-items-for-the-specs)).
 
 ---
 
@@ -2114,6 +2241,7 @@ Open questions carried into the specs: product name and license; job identity ac
 6. **Hot state in narrow tables; time series in partitions** that are dropped, not deleted.
 7. **Permissions per environment**; agents asking about another environment get `404`.
 8. **Lock services, then instances, then jobs,** each kind in a fixed order, before writing anything that belongs to a job ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)).
+9. **Store a message before you send it,** and send it outside the transaction ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)).
 
 ### 16.3 Traceability index
 
@@ -2125,7 +2253,7 @@ Open questions carried into the specs: product name and license; job identity ac
 | §6 network and security | §10 | §12 | ADR-008, ADR-011 |
 | §7 data | §2.3, §8 | §5, §10.11 | ADR-002, ADR-009, ADR-010 |
 | §8 runtime integration | §4, §6, §9 | §6, §9, §10 | ADR-005, ADR-006, ADR-012 |
-| §9 to §14 operations | §11 | §14, §15 | — |
+| §9 to §14 operations | §11 | §10.11 to §10.16, §12.7, §14, §15 | — |
 
 ---
 

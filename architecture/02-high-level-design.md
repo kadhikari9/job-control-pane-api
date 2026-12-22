@@ -52,24 +52,41 @@ For Kubernetes, the service defaults to the first label found among `app.kuberne
 
 ### 2.3 Entities
 
+The main tables, in three groups. On the lines, a fork means *many*, a circle means *possibly none*, and a double bar means *exactly one*. [System architecture §7.2](01-system-architecture.md#72-logical-data-model) shows the main columns and explains every table.
+
+**What exists**
+
 ```mermaid
 erDiagram
+    ENVIRONMENT ||--o{ AGENT_TOKEN : issues
     ENVIRONMENT ||--o{ SERVICE : contains
     ENVIRONMENT ||--o{ AGENT : connects
-    ENVIRONMENT ||--o{ AGENT_TOKEN : issues
-    AGENT }o--o{ SERVICE : "reports for"
     SERVICE ||--o{ JOB : owns
-    JOB ||--|| JOB_ACTIVITY : "hot state"
-    AGENT ||--o{ AGENT_JOB_STATE : "applies"
+    SERVICE }o--o{ AGENT : "reported by"
     JOB ||--o{ AGENT_JOB_STATE : "applied by"
+    AGENT ||--o{ AGENT_JOB_STATE : applies
+```
+
+**What ran**
+
+```mermaid
+erDiagram
+    JOB ||--|| JOB_ACTIVITY : "hot state"
     JOB ||--o{ RUN_IN_FLIGHT : "running now"
     JOB ||--o{ RUN : "history (sampled)"
-    JOB ||--o{ RUN_ROLLUP_MINUTE : "summarized"
+    JOB ||--o{ RUN_ROLLUP_MINUTE : summarized
     RUN ||--o| RUN_LOG : "log excerpt"
+```
+
+**What people asked for, and what went wrong**
+
+```mermaid
+erDiagram
     JOB ||--o{ COMMAND : receives
+    JOB |o--o{ ALERT : raises
     SERVICE ||--o{ ALERT : raises
-    JOB ||--o{ ALERT : raises
     ALERT ||--o{ NOTIFICATION_DELIVERY : "sent as"
+    NOTIFICATION_CHANNEL ||--o{ NOTIFICATION_DELIVERY : delivers
     NOTIFICATION_CHANNEL ||--o{ NOTIFICATION_ROUTE : "target of"
 ```
 
@@ -109,11 +126,11 @@ Solid arrows are synchronous calls to a module's API. Dotted arrows are domain e
 | `control` | Desired state, commands, long-poll instructions, `LISTEN/NOTIFY` wake-ups | `DesiredStateChanged`, `CommandRequested`, `CommandCompleted` |
 | `detection` | Time-driven rules (evaluator) and event-driven rules (called by `ingest`) | `FindingRaised`, `FindingCleared` (on change only) |
 | `alerting` | Alert lifecycle: open, acknowledge, resolve, one active alert per job and type | `AlertOpened`, `AlertAcknowledged`, `AlertResolved` |
-| `notification` | Channels, routes, senders, delivery records, SSRF guard | `ConfigurationChanged` |
+| `notification` | Channels, routes, senders, one stored row per message (Transactional Outbox), SSRF guard | `ConfigurationChanged` |
 | `history` | Read side: runs, run logs, per-minute and per-hour statistics | None |
 | `access` | OIDC login, JWT validation, agent tokens, role bindings, permission checks | `AgentTokenCreated`, `AgentTokenRevoked`, `ConfigurationChanged` |
 | `audit` | Writes audit events by listening to domain events | None |
-| `maintenance` | Partitions, retention, minute-to-hour downsampling, learned durations, marking stale jobs | None |
+| `maintenance` | Partitions, retention, minute-to-hour downsampling, learned durations, marking stale jobs, submitting unfinished events again | None |
 
 High-volume run signals never travel as persisted events. `ingest` calls `detection` directly inside its transaction, and detection only publishes when a finding changes state. That keeps the event log small.
 
@@ -172,17 +189,17 @@ Used by the UI (session cookie) and by automation (JWT). Base path `/api/v1`. Li
 ```mermaid
 sequenceDiagram
     autonumber
-    participant App as Spring app (starter)
+    participant App as Spring app<br/>(starter)
     participant S as jobplane-server
     participant DB as PostgreSQL
-    App->>App: scan @Scheduled methods and Quartz jobs after startup
-    App->>S: POST /connect/v1/registrations (instanceId, service, jobs, capabilities)
-    S->>DB: upsert service, agent, jobs, agent_job_state
-    S->>DB: create job_activity rows for new jobs, set first next_check_at
-    S-->>App: agentId, desired state for its jobs, stateSeq, server time
-    App->>App: apply desired state (a paused job is paused again)
+    App->>App: after startup, scan<br/>@Scheduled methods<br/>and Quartz jobs
+    App->>S: POST /connect/v1/registrations<br/>(instanceId, service, jobs, capabilities)
+    S->>DB: upsert service, agent, jobs,<br/>agent_job_state
+    S->>DB: create job_activity rows for new jobs,<br/>set first next_check_at
+    S-->>App: agentId, desired state for its jobs,<br/>stateSeq, server time
+    App->>App: apply desired state<br/>(a paused job<br/>is paused again)
     loop forever
-        App->>S: POST /connect/v1/agents/{agentId}/polls (sinceSeq)
+        App->>S: POST /connect/v1/agents/{agentId}/polls<br/>(sinceSeq)
         S-->>App: instructions, or 204 after 30 s
     end
 ```
@@ -201,16 +218,17 @@ sequenceDiagram
     participant S as jobplane-server
     participant DB as PostgreSQL
     Sch->>A: fires sweep()
-    A->>A: paused? no. New runId (UUIDv7), set MDC
-    A->>Buf: RUN_STARTED (non-blocking offer)
-    A->>A: proceed() runs the job
-    A->>Buf: RUN_FINISHED (status, duration, error)
-    Note over Buf: flush every 1 s or 200 events
-    Buf->>S: POST /connect/v1/event-batches (batchSeq, events)
-    S->>DB: claim batchSeq, all writes below in the same transaction
-    S->>DB: in-flight insert and delete, summary upsert, job_activity update
-    S->>DB: insert a run row only if NORMAL job, failed, slow, manual or sampled
-    S->>S: event-driven rules: failure, duplicate run, recovery
+    A->>A: paused? no.<br/>New runId (UUIDv7),<br/>set MDC
+    A->>Buf: RUN_STARTED<br/>(non-blocking offer)
+    A->>A: proceed()<br/>runs the job
+    A->>Buf: RUN_FINISHED<br/>(status, duration,<br/>error)
+    Note over Buf: flush every 1 s<br/>or 200 events
+    Buf->>S: POST /connect/v1/<br/>event-batches<br/>(batchSeq, events)
+    Note over S,DB: all writes below share<br/>one database transaction
+    S->>DB: claim batchSeq
+    S->>DB: in-flight insert and<br/>delete, summary upsert,<br/>job_activity update
+    S->>DB: insert a run row only if<br/>NORMAL job, failed, slow,<br/>manual or sampled
+    S->>S: event-driven rules:<br/>failure, duplicate run,<br/>recovery
     S-->>Buf: 202 accepted
 ```
 
@@ -218,22 +236,22 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant E as Evaluator (any replica)
+    participant E as Evaluator<br/>(any replica)
     participant DB as PostgreSQL
     participant AL as alerting
     participant N as notification
-    participant C as Slack or webhook
+    participant C as Slack or<br/>webhook
     loop every 5 s
-        E->>DB: claim due jobs (next_check_at <= now) with SKIP LOCKED
-        E->>E: service silent? raise SERVICE_SILENT once, skip its jobs
-        E->>E: expected start T, any scheduled start in the window around T?
-        E->>DB: next_check_at = next expected start + grace
+        E->>DB: claim due jobs<br/>(next_check_at <= now)<br/>with SKIP LOCKED
+        E->>E: are its instances<br/>all silent? then skip<br/>(SERVICE_SILENT)
+        E->>E: expected start T,<br/>any scheduled start in<br/>the window around T?
+        E->>DB: next_check_at =<br/>next expected start<br/>+ grace
         E-->>AL: FindingRaised(MISSED_RUN), only on change
     end
-    AL->>DB: insert alert (unique while active per job and type)
-    AL-->>N: AlertOpened (persisted event)
-    N->>DB: delivery row per matching route (unique per alert, channel, event)
-    N->>C: send with timeout, retry and circuit breaker
+    AL->>DB: insert alert<br/>(unique while active<br/>per job and type)
+    AL-->>N: AlertOpened<br/>(persisted event)
+    N->>DB: delivery row per matching route<br/>(unique per alert, channel, event)
+    N->>C: send, and if that<br/>fails, try again for<br/>up to 24 hours
 ```
 
 The alert resolves on its own when the next scheduled run starts, and `AlertResolved` is sent to the same channels.
@@ -242,25 +260,24 @@ The alert resolves on its own when the next scheduled run starts, and `AlertReso
 
 ```mermaid
 sequenceDiagram
-    actor U as Operator
+    participant P1 as app pod A
     participant S1 as server replica 1
     participant DB as PostgreSQL
     participant S2 as server replica 2
-    participant P1 as app pod A
     participant P2 as app pod B
     P1->>S1: long-poll waiting
     P2->>S2: long-poll waiting
-    U->>S1: PUT /api/v1/jobs/{id}/desired-state paused=true (If-Match)
-    S1->>DB: update desired state, seq = next value, audit, pg_notify
+    Note over S1: Operator pauses the job:<br/>PUT /api/v1/jobs/{id}/<br/>desired-state, paused=true<br/>(If-Match)
+    S1->>DB: update desired state,<br/>seq = next value,<br/>audit, pg_notify
     DB-->>S1: NOTIFY
     DB-->>S2: NOTIFY
-    S1-->>P1: job paused (seq 42)
-    S2-->>P2: job paused (seq 42)
-    P1->>P1: gate closed, next fire reported as RUN_SKIPPED
-    P2->>P2: gate closed
-    P1->>S1: JOB_STATE applied seq 42 (in next event batch)
-    P2->>S2: JOB_STATE applied seq 42
-    Note over U,S1: UI shows "2 of 2 instances paused"
+    S1-->>P1: job paused<br/>(seq 42)
+    S2-->>P2: job paused<br/>(seq 42)
+    Note over P1: gate closed,<br/>next fire reported<br/>as RUN_SKIPPED
+    Note over P2: gate closed
+    P1->>S1: JOB_STATE applied<br/>seq 42 (in next<br/>event batch)
+    P2->>S2: JOB_STATE applied<br/>seq 42
+    Note over S1: Operator's UI shows<br/>"2 of 2 instances paused"
 ```
 
 New pods receive the desired state when they register, so the pause reaches them too, moments after they start. That's why pause is state, not a message ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)).
@@ -272,22 +289,22 @@ sequenceDiagram
     actor U as Operator
     participant S as jobplane-server
     participant DB as PostgreSQL
-    participant A as Agent (app pod or Kubernetes watcher)
+    participant A as Agent (app pod<br/>or Kubernetes<br/>watcher)
     participant K as Kubernetes API
-    U->>S: POST /api/v1/jobs/{id}/commands TRIGGER (Idempotency-Key)
-    S->>DB: run-once job already running on any copy? then 409 RUN_IN_PROGRESS
-    S->>DB: insert command PENDING (unique per job and key), pg_notify
+    U->>S: POST /api/v1/<br/>jobs/{id}/commands<br/>TRIGGER<br/>(Idempotency-Key)
+    S->>DB: run-once job already<br/>running on any copy?<br/>Then answer 409<br/>RUN_IN_PROGRESS
+    S->>DB: insert command<br/>PENDING (unique per<br/>job and key), pg_notify
     S-->>U: 202 command
     A->>S: poll wakes up
-    S->>DB: claim one PENDING command with SKIP LOCKED, 60 s lease
+    S->>DB: claim one PENDING<br/>command with SKIP<br/>LOCKED, 60 s lease
     S-->>A: TRIGGER, commandId
     alt Spring starter
-        A->>A: run the job method once, run tagged MANUAL with commandId
+        A->>A: run the job method<br/>once, run tagged<br/>MANUAL with<br/>commandId
     else Kubernetes watcher
-        A->>K: create Job from the CronJob template, name derived from commandId
-        K-->>A: created, or AlreadyExists (already done)
+        A->>K: create Job from the<br/>CronJob template,<br/>name derived<br/>from commandId
+        K-->>A: created, or<br/>AlreadyExists<br/>(already done)
     end
-    A->>S: PUT /connect/v1/commands/{id}/result SUCCEEDED, runId
+    A->>S: PUT /connect/v1/commands/{id}/result<br/>SUCCEEDED, runId
 ```
 
 Only one agent can claim the command, so only one instance runs the job. For a job with `concurrency = SINGLE_EXPECTED`, the server also refuses "run now" with `409 RUN_IN_PROGRESS` while any copy is running it (for a work group, while any job in the group is running), so a manual run never overlaps a scheduled one. The agent repeats the check locally when it receives the command, because a scheduled run may start in between.
@@ -296,7 +313,7 @@ The operator can also pin "run now" to one instance from the Instances tab. Only
 
 ### 6.6 A service goes silent
 
-When every agent of a service stops polling for 90 s (crash, network loss, or all pods gone), the evaluator raises one `SERVICE_SILENT` alert and stops checking that service's jobs for missed runs. When any agent reports again, the alert resolves and missed-run checks resume from the current time, so the gap doesn't produce a burst of stale alerts. Graceful shutdown (`DELETE /agents/{id}`) during a rolling deploy doesn't count as silence until 2 minutes have passed with no replacement. Until then, jobs that no live instance has aren't checked for missed runs either, so restarting a service's only instance raises no alert. The exception is a cron job that was due in that gap: nothing ran it, so it counts as missed.
+A service can have two groups of agents: the copies of its app, and the Kubernetes agents that watch its CronJobs. They fail independently, so each group is looked at on its own. When every agent of a group stops polling for 90 s (crash, network loss, or all pods gone), Jobplane raises one `SERVICE_SILENT` alert for the service and stops checking that group's jobs for missed runs. The other group's jobs are still checked. When an agent of the group reports again, the alert resolves and missed-run checks resume from the current time, so the gap doesn't produce a burst of stale alerts. Graceful shutdown (`DELETE /agents/{id}`) during a rolling deploy doesn't count as silence until 2 minutes have passed with no replacement. Until then, jobs that no live instance has aren't checked for missed runs either, so restarting a service's only instance raises no alert. The exception is a cron job that was due in that gap: nothing ran it, so it counts as missed.
 
 ### 6.7 An instance crashes mid-run
 
@@ -306,15 +323,15 @@ sequenceDiagram
     participant S as jobplane-server
     participant DB as PostgreSQL
     participant AL as alerting
-    P->>S: RUN_STARTED closeDay, run r-17, instance 9e8f7a6b
-    S->>DB: run_in_flight r-17 on agent 9e8f7a6b
-    Note over P: pod is OOM-killed, nothing more is sent
+    P->>S: RUN_STARTED closeDay,<br/>run r-17,<br/>instance 9e8f7a6b
+    S->>DB: run_in_flight r-17<br/>on agent 9e8f7a6b
+    Note over P: pod is OOM-killed,<br/>nothing more is sent
     loop every 15 s
-        S->>DB: agents not seen for 90 s become SILENT
+        S->>DB: agents not seen for<br/>90 s become SILENT
     end
-    S->>DB: end r-17 as LOST (INSTANCE_SILENT), count it on instance 9e8f7a6b
+    S->>DB: end r-17 as LOST<br/>(INSTANCE_SILENT), count<br/>it on instance 9e8f7a6b
     S-->>AL: FindingRaised(FAILED_RUN) for closeDay
-    Note over S,DB: a late report from the pod would replace LOST with the real outcome
+    Note over S,DB: a late report from the pod<br/>would replace LOST with<br/>the real outcome
 ```
 
 How each ending is told apart:
@@ -335,13 +352,13 @@ How each ending is told apart:
 
 | Rule | Driven by | Raises when | Clears when | Default severity |
 |---|---|---|---|---|
-| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start, the job isn't paused or removed, and the service isn't silent | The next scheduled start arrives, or someone removes the job | Critical |
+| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start, the job isn't paused or removed, and the agents that report it aren't all silent | The next scheduled start arrives, or someone removes the job | Critical |
 | `FAILED_RUN` | Run event | `NORMAL` job: first failure. `HIGH` job: 3 failures in a row. A `LOST` run counts as a failure; an `INTERRUPTED` run doesn't | `NORMAL`: next success. `HIGH`: 10 successes in a row | Critical |
 | `OVERRUN` | Time | A run has been in flight longer than its maximum duration | The run finishes, or is marked `LOST` | Warning |
 | `DUPLICATE_RUN` | Run event | A `SINGLE_EXPECTED` job started on more than one agent within the window, or two jobs of one work group both started. Cron: one occurrence. Interval: 3 windows in a row | 3 single-agent windows in a row | Critical |
 | `DUPLICATE_RISK` | Registration and time | A `SINGLE_EXPECTED` job has no single-run guard, and either two or more live agents report it, or the Kubernetes watcher sees its Deployment allows more than one replica. Also when two or more jobs of one work group are active and they don't share one ShedLock lock name | A guard is detected, the job is marked `ALLOWED`, or only one copy (or one job of the group) remains | Warning |
 | `GUARD_MISCONFIGURED` | Registration and nightly | A ShedLock lock is set up so it can still let a double run through: `lockAtLeastFor` is shorter than the clock gap between the job's copies plus 1 s, or `lockAtMostFor` is shorter than how long the job runs (configured maximum, else learned p95) | Settings fixed, or skew and duration back within the limits | Warning |
-| `SERVICE_SILENT` | Time | Every agent of a service has been silent for 90 s | Any agent of the service reports, or its last job is removed | Critical |
+| `SERVICE_SILENT` | Time | Every copy of a service's app has been silent for 90 s, or every Kubernetes agent that watches its CronJobs | An agent of each silent group reports again, or the group's last job is removed | Critical |
 
 Defaults:
 
@@ -399,7 +416,7 @@ A run is "slow" when it takes more than twice the learned p95. The UI draws char
 | Run now, Spring starter | At most once | Single claim with a lease; on lease expiry the command becomes `UNKNOWN`, never re-queued |
 | Run now on a chosen instance | At most once, on that instance only | Only the chosen instance can claim it. Offered only where the connector can guarantee where the run executes (Spring starter, non-clustered Quartz). Expires if the instance goes silent first |
 | Run now, Kubernetes watcher | Effectively once | Job name derived from `commandId`; `AlreadyExists` counts as success |
-| Alerts to channels | At least once | Persisted event publication plus unique delivery rows; a crash right after sending can resend |
+| Alerts to channels | At least once, for up to 24 hours | Each message is a stored row, tried again until it gets through ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)); a crash right after sending can resend |
 
 Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNOWN` turns into `SUCCEEDED` if a run tagged with that `commandId` arrives later.
 
