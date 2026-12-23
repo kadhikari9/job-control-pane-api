@@ -152,10 +152,11 @@ Protocol rules:
 
 - Every request carries `Jobplane-Protocol-Version`. Registration returns the versions the server supports.
 - Changes within v1 are additive. Connectors ignore unknown fields, and the server rejects unknown event types per event without failing the batch.
+- Every connector that speaks v1 works with every server that offers v1, however old it is. A v2 would run next to v1 for at least two years ([LLD §16.1](03-low-level-design.md#161-versions)).
 - Connectors generate run IDs (UUIDv7) so that every event for one run carries the same ID and start time.
 - A registration runs out after 90 s without a poll. The connector is then told to register again and gets a fresh copy of its settings. That's how every instance recovers after an outage or a database restore ([LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores)).
 - When the list of jobs changes while a connector is running, it registers again with the new list within about a minute.
-- A connector sends a batch again until the server has stored it. It drops one only if the server refuses it as invalid or fails on it ten times, because one bad batch would otherwise hold up every report behind it ([LLD §11.1](03-low-level-design.md#111-connector-core)).
+- A connector sends a batch again until the server has stored it. It drops one only if the server refuses it as invalid or fails on it ten times, because one bad batch would otherwise hold up every report behind it. Single events that the server turns down aren't sent again either ([LLD §11.1](03-low-level-design.md#111-connector-core)).
 - Errors use one shape everywhere ([LLD §8](03-low-level-design.md#8-error-handling)).
 
 ## 5. Management API
@@ -410,7 +411,7 @@ A run is "slow" when it takes more than twice the learned p95. The UI draws char
 
 | Path | Guarantee | How |
 |---|---|---|
-| Run events, connector to server | At-least-once delivery, stored once | The batch's number is stored in the same transaction as the writes; run rows upserted. Events are dropped only when the connector's buffer is full or the server can't process their batch, and every drop is counted |
+| Run events, connector to server | At-least-once delivery, stored once | The batch's number is stored in the same transaction as the writes; run rows upserted. Events are dropped only when the connector's buffer is full, or when the server turns them down or can't process their batch, and every drop is counted |
 | Check-in without `runId` | At-least-once, may double-count | Documented; send `runId` to make retries safe |
 | Desired state to agents | Eventually consistent, reconciled until applied | Global sequence number; agents report the sequence they applied. An agent that was out of touch for 90 s registers again and gets everything |
 | Run now, Spring starter | At most once | Single claim with a lease; on lease expiry the command becomes `UNKNOWN`, never re-queued |
@@ -469,7 +470,7 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 | Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days, marked as shut down or as lost. Clicking an instance filters run history to it |
 | Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt, links to the trace and to that pod's logs |
 | Alerts | List with filters, acknowledge and resolve, timeline |
-| Agents | Every instance across all jobs: attributes, connector version, last seen, clock skew |
+| Agents | Every instance across all jobs: attributes, connector and protocol version, last seen, clock skew |
 | Admin | Tokens, channels, routes, role bindings, audit log |
 
 Job health is derived from active findings and desired state: `HEALTHY`, `FAILING`, `LATE`, `RUNNING_LONG`, `DUPLICATED`, `AT_RISK` (double-run risk or a misconfigured lock), `SILENT`, `PAUSED`, or `UNKNOWN` when there is no history yet.

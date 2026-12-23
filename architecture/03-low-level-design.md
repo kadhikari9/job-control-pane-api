@@ -6,14 +6,14 @@ Companion documents: [system architecture](01-system-architecture.md) · [high-l
 
 ## 1. Scope and conventions
 
-This document specifies packages, key types, the database schema, API contracts, state machines, algorithms, connector internals, security, configuration, observability and tests. It is the input for the implementation specs.
+This document specifies packages, key types, the database schema, API contracts, state machines, algorithms, connector internals, security, configuration, observability, tests, and how releases and upgrades work. It is the input for the implementation specs.
 
 Conventions that apply everywhere:
 
 - **Packages by responsibility** inside each module: `controller`, `service`, `repository`, `entity`, `dto` (`request`, `response`), `mapper`, `config`, `exception`, `event`, `client`.
 - **Immutability:** in the server, DTOs, events and value types are Java records. The connector modules compile for Java 11, which has no records, so their value types are immutable Lombok `@Value` classes with `@Builder` ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)). Entities use Lombok `@Getter` and explicit setters only where state changes. No `@Data` on entities.
 - **Nullness:** JSpecify annotations (`@Nullable`, `@NullMarked` per package). Public methods return `Optional` instead of `null`, and never return `null` collections.
-- **Schema changes** only through Flyway migrations.
+- **Schema changes** only through Flyway migrations, by the rules in [§16.3](#163-updating-the-database).
 - **Configuration** binds to validated `@ConfigurationProperties` records in the server. Environment-specific values are required and have no fallback. Tuning knobs have documented defaults in the records (`@DefaultValue`), never `${VAR:default}` in `application.yml` ([§13](#13-configuration-properties)). The starter is the exception: Bean Validation moved from `javax` to `jakarta` between Spring Boot 2 and 3, so it binds a JavaBean and validates it in code at startup, still failing fast.
 - **Logging** through SLF4J with parameterized messages. Never log tokens, channel settings, or job log excerpts.
 - **Design patterns are named** in Javadoc where used: Strategy (rules, schedule calculators, notification senders, job sources), Factory (schedule calculators, sender registry), Observer (domain events and their listeners).
@@ -23,21 +23,29 @@ Conventions that apply everywhere:
 | Module | Java | Depends on | Notes |
 |---|---|---|---|
 | `jobplane-protocol` | 11 | Nothing at runtime (Lombok at compile time) | Protocol value classes, enums, `Uuid7`, JSON Schemas under `src/main/resources/schemas/v1` |
-| `jobplane-connector-core` | 11 | `jobplane-protocol` | JDK `HttpClient`, buffering, control loop, redaction, vendored Gson streaming JSON (relocated, Apache 2.0 notice). No third-party runtime dependency |
-| `jobplane-spring-boot-starter` | 11 | `connector-core`; provided by the app: Spring Boot 2.7, 3.x or 4.x, Spring AOP; optional: Quartz, Logback, ShedLock (detected by class name) | Uses only Spring APIs that are the same in Spring Framework 5.3 to 7, and no `javax.*` or `jakarta.*` API. Picks integrations with `@ConditionalOnClass` |
-| `jobplane-server` | 25 | `jobplane-protocol`, Spring Boot 4, Spring Modulith, Spring Security, Spring Session JDBC, Spring Data JPA, Flyway, PostgreSQL driver, cron-utils, Resilience4j, Micrometer, OpenTelemetry, springdoc-openapi, Spring Mail, Lombok, MapStruct | |
-| `jobplane-ui` | — | Node toolchain | Built by `frontend-maven-plugin` into `jobplane-server` static resources |
-| `jobplane-agent-kubernetes` | 25 | `connector-core`, Spring Boot 4, fabric8 kubernetes-client | |
+| `jobplane-connector-core` | 11 | `jobplane-protocol` | JDK `HttpClient`, buffering, control loop, redaction, vendored Gson streaming JSON (relocated, Apache 2.0 notice). No third-party runtime dependency. Micrometer only at compile time, for the metrics of apps that have it |
+| `jobplane-spring-boot-starter` | 11 | `connector-core`; provided by the app: Spring Boot 2.7, 3.x or 4.x, Spring AOP; optional: Quartz, Logback, ShedLock, Micrometer, OpenTelemetry API (detected by class name) | Uses only Spring APIs that are the same in Spring Framework 5.3 to 7, and no `javax.*` or `jakarta.*` API. Picks integrations with `@ConditionalOnClass` |
+| `jobplane-server` | 25 | `jobplane-protocol`, Spring Boot 4.2, Spring Modulith, Spring Security, Spring Session JDBC, Spring Data JPA, Flyway, PostgreSQL driver, cron-utils, Resilience4j, Apache HttpClient, Micrometer, OpenTelemetry, springdoc-openapi, Spring Mail, Lombok, MapStruct | Apache HttpClient is only for sending to webhooks ([§12.6](#126-outbound-calls)) |
+| `jobplane-ui` | — | Node toolchain | Built by `frontend-maven-plugin` into a single HTML file, which becomes part of `jobplane-server` ([§16.5](#165-the-ui-during-an-upgrade)) |
+| `jobplane-agent-kubernetes` | 25 | `connector-core`, Spring Boot 4.2, fabric8 kubernetes-client | |
 
-Test-only: JUnit 5, Mockito, AssertJ, Awaitility, jqwik, fabric8 mock server, Gatling (Java DSL), Playwright.
+Test-only: JUnit, Mockito, AssertJ, Awaitility, fabric8 mock server, Gatling (Java DSL), Playwright.
+
+**Versions:** the server and the Kubernetes agent run on Spring Boot 4.2.x, with Spring Framework 7.1, Spring Security 7.2, Spring Modulith 2.2 and springdoc-openapi 3.3. Spring Boot 4.2 gets free updates until the end of 2027. Every version gets them for about 13 months, so plan one upgrade a year. Four things to know:
+
+- **Two versions of JUnit.** The server and the agent use JUnit 6, which comes with Spring Boot 4. The connector modules stay on JUnit 5, because their tests also run on Java 11, and JUnit 6 needs Java 17. The annotations are the same.
+- **No library for property-based tests.** The usual one, jqwik, has no version for JUnit 6, and its author asks people not to use it with AI coding tools. JUnit's own `@ParameterizedTest` is enough ([§15](#15-testing-strategy)).
+- **Resilience4j without its Spring Boot module,** which stops at Spring Boot 3. The server creates the retry, the rate limiters and the circuit breakers itself, as beans.
+- **Container images** are built with Spring Boot's buildpacks. The build sets `BP_SPRING_CLOUD_BINDINGS_DISABLED=true`, because some builders add a library that keeps Spring Boot 4.2 from starting.
 
 ## 3. Server package structure
 
 ```text
 io.jobplane.server
 ├── JobplaneServerApplication
-├── shared         config (DatabaseLimits), exception (ProblemDetail advice), web (pagination, ETag), time (Clock), id (Uuid7), observability,
-│                  event (ConfigurationChanged), repository (JobLocks)
+├── shared         config (DatabaseLimits, SkippedVersionCheck), exception (ProblemDetail advice),
+│                  web (pagination, ETag, UiController, UiPage, VersionHeaderInterceptor),
+│                  time (Clock), id (Uuid7), observability, event (ConfigurationChanged), repository (JobLocks)
 ├── access         config (SecurityConfig), controller, service, client (IdentityProviderClient), repository, entity, dto, mapper,
 │                  security (AgentTokenAuthenticationFilter, AgentPrincipal, AgentTokenCodec, JobplanePermissionEvaluator)
 ├── catalog        controller, service (CatalogService, DiscoveryReconciler), repository, entity, dto, mapper, event
@@ -56,7 +64,7 @@ io.jobplane.server
 │                  security (OutboundUrlValidator, ChannelConfigCipher), repository, entity, dto, mapper
 ├── history        controller, service, repository, dto, mapper
 ├── audit          controller, service (AuditEventListener), repository, entity, dto
-└── maintenance    service (PartitionMaintenance, RetentionService, RollupDownsampler, DurationLearner), repository
+└── maintenance    service (PartitionMaintenance, RetentionService, RollupDownsampler, DurationLearner, EventRepublisher), repository
 ```
 
 Each top-level package is a Spring Modulith module. Sub-packages are internal by default. `detection.api` is exposed with `@NamedInterface("api")` so `ingest` can call it, and every module's `event` package is exposed the same way for the modules that listen to it. `shared` is an open module (`Type.OPEN`), because every module uses it. A `ModularityTests` class runs `ApplicationModules.of(JobplaneServerApplication.class).verify()` in the build, and a circular dependency fails it.
@@ -209,7 +217,7 @@ Connector-side code is Java 11: no records, sealed types, switch expressions or 
 
 ## 5. Database schema
 
-Flyway `V1__baseline.sql`. PostgreSQL 16+. Time-based partitions are created at runtime by `PartitionMaintenance` before the server reports ready. `V2__modulith_event_publication.sql` and `V3__spring_session.sql` copy the schemas of the Spring Modulith and Spring Session versions in use, so no library creates tables on its own.
+Flyway `V1__baseline.sql`. PostgreSQL 16+. Time-based partitions are created at runtime by `PartitionMaintenance` before the server reports ready. `V2__modulith_event_publication.sql` and `V3__spring_session.sql` copy the schemas of the Spring Modulith and Spring Session versions in use, so no library creates tables on its own. What every later migration has to respect is in [§16.3](#163-updating-the-database).
 
 ```sql
 CREATE TABLE environment (
@@ -563,7 +571,7 @@ CREATE FUNCTION add_int_arrays(a integer[], b integer[]) RETURNS integer[]
     AS $$ SELECT array_agg(x + y ORDER BY i) FROM unnest(a, b) WITH ORDINALITY AS t(x, y, i) $$;
 ```
 
-The database role used by the server owns these tables. A replica reports ready once every partition exists, from the oldest day still kept to 7 days ahead ([§10.11](#1011-partitions-retention-and-downsampling)).
+The database role used by the server owns these tables. A replica reports ready once every partition exists, from the oldest day still kept to 7 days ahead ([§10.11](#1011-partitions-retention-and-downsampling)), and only while it can reach the database ([§14](#14-observability)).
 
 ## 6. Connector protocol contract
 
@@ -574,11 +582,25 @@ Common to all `/connect/v1` requests:
 | Authentication | `Authorization: Bearer jp_agt_…` ([§12.2](#122-agent-tokens)) |
 | Version header | `Jobplane-Protocol-Version: 1` (required) |
 | Content | `application/json`, UTF-8. Timestamps are ISO-8601 UTC. Enums are UPPER_SNAKE strings. Field names are camelCase |
-| Unknown fields | Ignored by both sides (forward compatibility) |
+| Unknown fields and values | Both sides ignore a field they don't know (forward compatibility). What the server does with a value it doesn't know is described below |
 | Limits | Body up to 1 MB. Batches up to 500 events. Run log 64 KB. Registration up to 2,000 jobs |
 | Timestamps accepted | A run event must have happened between 7 days ago and 5 minutes from now: `startedAt` counts for a start, `finishedAt` for an end, `occurredAt` for a skip. Any other is rejected on its own (`TIMESTAMP_OUT_OF_RANGE`), and the rest of the batch is stored |
 | Client time header | `Jobplane-Client-Time` on every poll. The server stores a smoothed `client time − received time` as the agent's clock skew ([§10.3](#103-double-runs)) |
 | Response header | `Jobplane-Server-Time` on every response, so connectors can log their own offset |
+
+**Values the server doesn't know.** A connector that's newer than the server can send a value the server has never heard of ([§16.1](#161-versions)). The server turns down as little as possible and stores the rest:
+
+| Where the unknown value is | What the server does |
+|---|---|
+| An event's `type`, `status` or `reason` | Turns down this one event (`INVALID_EVENT`), as it does when a required field is missing |
+| A job's `sourceType` or `concurrency` | Leaves this one job out, and says so in `warnings` |
+| A job's `schedule` | Stores the job with `schedule.kind = NONE`, and says so in `warnings` |
+| `singleRunGuard.type` | Stores `DECLARED`: there is a guard, but the server can't check it. Otherwise it would warn about double runs that can't happen |
+| `trigger.type` | Stores `UNKNOWN` |
+| `capabilities` | Ignores it, so the UI offers no button for it |
+| Anything else, such as `endReason` | Treats it as missing |
+
+For this, the JSON mapper of `/connect/v1` reads an unknown enum value as `null` (`READ_UNKNOWN_ENUM_VALUES_AS_NULL`), and the server checks each event and each job on its own. With Jackson's defaults, one unknown value would make the whole request invalid, and the connector would drop the batch.
 
 ### 6.1 Registration
 
@@ -776,6 +798,8 @@ Base path `/api/v1`. JSON, camelCase, UPPER_SNAKE enums. OpenAPI is generated by
 
 **Idempotency:** `POST /jobs/{id}/commands` requires `Idempotency-Key` (1–128 printable ASCII). The key is claimed by the unique `(job_id, idempotency_key)` constraint. Same key and same body returns the existing command with `200`. Same key and a different body returns `422 IDEMPOTENCY_KEY_REUSED`. Keys live as long as commands (90 days).
 
+**Versions:** within v1, the API only grows ([§16.1](#161-versions)), so clients have to ignore fields they don't know. Every answer carries `Jobplane-Version`, the version of the replica that gave it. That's how an open page notices an upgrade ([§16.5](#165-the-ui-during-an-upgrade)). Only signed-in callers see it.
+
 | Method and path | Request | Response | Errors |
 |---|---|---|---|
 | `GET /jobs` | filters: `environment`, `service`, `health`, `status`, `q`. Removed jobs are listed only with `status=REMOVED` | `Page<JobSummaryResponse>` | |
@@ -841,7 +865,6 @@ One `@RestControllerAdvice` in `shared.exception` turns every error into RFC 945
   "title": "Capability not supported",
   "status": 409,
   "detail": "Job billing/ledger-export does not support RESCHEDULE.",
-  "instance": "/api/v1/jobs/0193…/desired-state",
   "code": "CAPABILITY_NOT_SUPPORTED",
   "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
   "errors": [ { "field": "scheduleOverride", "message": "…" } ]
@@ -872,7 +895,7 @@ One `@RestControllerAdvice` in `shared.exception` turns every error into RFC 945
 | Any other exception caused by an `SQLException` whose state starts with `08`, or is `25P03` or `25006` ([§10.15](#1015-database-time-limits)) | 503 + `Retry-After` | `SERVICE_UNAVAILABLE` |
 | `PessimisticLockingFailureException` (a deadlock or a busy lock that three tries didn't get past, [§10.14](#1014-lock-order-and-deadlocks)) | 503 + `Retry-After` | `SERVICE_UNAVAILABLE` |
 | `AuthenticationServiceException`, `JwtDecoderInitializationException` (the identity provider's keys can't be loaded, [§12.7](#127-when-the-identity-provider-is-down)) | 503 + `Retry-After` | `SERVICE_UNAVAILABLE` |
-| Anything else | 500 | `INTERNAL_ERROR` (no message, no stack trace; logged at error with the trace ID) |
+| Anything else | 500 | `INTERNAL_ERROR` (no message, no stack trace; logged at error with the trace ID, and counted in `jobplane.api.errors`) |
 
 **`503` and `500` mean different things to a connector.** It sends a batch again for as long as the answer is `503`, but drops it after ten answers of `500` ([§11.1](#111-connector-core)). So every problem that can go away by itself has to end as a `503`. `CannotCreateTransactionException` is easy to miss: it isn't a `DataAccessException`, but it's what a database outage looks like at the start of a transaction.
 
@@ -935,7 +958,7 @@ stateDiagram-v2
 
 A finding that returns after resolution opens a new alert. Manual resolution of a finding that is still active is allowed, and it re-opens on the next evaluation that still sees the condition.
 
-**Late events.** An event that has to be submitted again ([§10.11](#1011-partitions-retention-and-downsampling)) can arrive after a newer one. So before `AlertService` opens or resolves an alert, it locks the job or the service, and asks `ActiveFindings` in `detection` whether the problem is still there:
+**Late events.** An event that has to be tried again ([§10.17](#1017-internal-events-that-arent-handled)) can arrive after a newer one. So before `AlertService` opens or resolves an alert, it locks the job or the service, and asks `ActiveFindings` in `detection` whether the problem is still there:
 
 - **`FindingRaised`, but the problem is over:** the alert is opened and resolved in one go. It's on record, people get both messages, and it doesn't stay open forever.
 - **`FindingCleared`, but the problem is back:** nothing happens, because the open alert is right.
@@ -1041,6 +1064,8 @@ handle(principal, request):
         inst = new InstanceAccumulator()                            -- per (agent, job): last run and counters
         reRegister = the agent's registration ran out               -- §10.12
         for each other event, in order:
+            if a required field is missing or has an unknown value:
+                reject it (INVALID_EVENT); next event               -- §6
             if a run event happened more than 7 days ago or more than 5 minutes from now:
                 reject it (TIMESTAMP_OUT_OF_RANGE); next event      -- §6
             if it names a job that isn't in jobs: reject it (UNKNOWN_JOB); reRegister = true; next event
@@ -1461,7 +1486,7 @@ Bucket upper bounds in milliseconds: `10, 50, 100, 250, 500, 1000, 2500, 5000, 1
 - Mark jobs `STALE` that no instance has any more ([§9.6](#96-job)). After a start or an outage, this step waits until connectors are back ([§10.4](#104-evaluator-loop)).
 - In chunks of 10,000, each in its own transaction, delete commands older than 90 days and alerts that were resolved more than 400 days ago. An alert's delivery records go with it (`ON DELETE CASCADE`).
 
-**Unfinished events don't wait for the hourly round.** Every minute, one replica (`pg_try_advisory_xact_lock(7301003)`) submits Spring Modulith's incomplete event publications again if they're older than a minute. If they waited for the hourly round, an alert could come an hour late after a crash. Submitting an event twice is safe, because every listener is one short transaction that changes nothing the second time. Completed events need no clean-up: `spring.modulith.events.completion-mode: delete` removes each one as soon as its listener has finished.
+Internal events that weren't handled don't wait for the hourly round. They have a round of their own, every minute ([§10.17](#1017-internal-events-that-arent-handled)). Otherwise, an alert could come an hour late after a crash.
 
 ### 10.12 Registering again: outages and restores
 
@@ -1479,7 +1504,7 @@ The server decides from `agent.last_seen_at` and `agent.deregistered_at`, not fr
 **Registering again replaces what both sides know:**
 
 - **Settings:** the connector replaces every pause and schedule override it had received with the ones in the response, even when their numbers are lower. A pause that the restored database doesn't know ends, and new changes arrive normally. It does this in one step, so a job that stays paused never runs in between. Jobs that Jobplane never changed aren't touched.
-- **Changes stored outside the connector:** a pause on a CronJob is stored in the cluster, and Quartz with a database job store keeps one in its own tables. A connector that restarted during the outage has to recognise its own changes there. The Kubernetes agent does, by its annotations ([§11.3](#113-kubernetes-agent)). For Quartz this is still open ([§16](#16-open-items-for-the-specs)).
+- **Changes stored outside the connector:** a pause on a CronJob is stored in the cluster, and Quartz with a database job store keeps one in its own tables. A connector that restarted during the outage has to recognise its own changes there. The Kubernetes agent does, by its annotations ([§11.3](#113-kubernetes-agent)). For Quartz this is still open ([§17](#17-open-items-for-the-specs)).
 - **Jobs:** the list in the registration replaces the old one. A job that's no longer in it loses its link to this instance (its `agent_job_state` row). A listed job that was `STALE` or `REMOVED` becomes `ACTIVE` again ([§9.6](#96-job)), and so does the instance itself.
 - **Runs in progress:** an in-flight run of this instance that isn't in `openRuns` ends as `LOST` (`NO_REPORT`). The others stay in flight, so an outage of Jobplane doesn't turn running jobs into lost ones.
 - **Kubernetes runs:** the Kubernetes agent sends no `openRuns`, so none of its runs end here. It reports the Jobs it can see again, as it does after a restart ([§11.3](#113-kubernetes-agent)).
@@ -1506,7 +1531,7 @@ Everything people change leaves an entry in `audit_event`. The module that makes
 | `AgentRegistered`, `JobDiscovered` | `catalog` | The instance, or the token when a check-in created the job | The instance's attributes and connector version, or the job's key. A live instance that only sends a changed job list isn't recorded again |
 | `JobStale` | `catalog` | The system | The job's key |
 
-- **No entry is lost.** The event is stored together with the change, and submitted again if writing the row failed ([§10.11](#1011-partitions-retention-and-downsampling)).
+- **No entry is lost.** The event is stored together with the change, and tried again if writing the row failed. If that never works, the event stays in the table and an alert tells you ([§10.17](#1017-internal-events-that-arent-handled)).
 - **No entry is doubled.** Every audited event carries its own ID, time and trace ID. The ID and time become the row's primary key, so a second delivery changes nothing (`ON CONFLICT DO NOTHING`).
 - **No secret is recorded.** A channel's settings hold webhook addresses and passwords, so the event carries only the names of the fields that changed. The values stay out of the event log too, where they would be stored unencrypted.
 - **No endpoint is forgotten.** An integration test calls every `/api/v1` endpoint that changes something, and fails if one leaves no entry. Only test deliveries are exempt, because they change nothing.
@@ -1578,7 +1603,7 @@ They're constants, not settings, because they only work together:
 
 `DatabaseLimits` in `shared.config` sets them on the connection pool and on the connection that listens for changes ([§10.8](#108-long-poll-and-listennotify)). PostgreSQL's own limits travel in the connection's `options`, so nobody has to change the database's configuration. Two more things belong to it:
 
-- **Migrations:** Flyway uses a connection of its own that keeps only the lock limit, because a migration may take longer than 5 s.
+- **Migrations:** Flyway uses connections of its own that keep only two of these limits, because a migration may take longer than 5 s. One is the 2 s for a lock. The other is noticing that a replica has vanished. Without it, PostgreSQL would keep Flyway's lock for about two hours after a node has failed, and nobody could upgrade ([§16.3](#163-updating-the-database)).
 - **Primary only:** the driver refuses a server that only reads (`targetServerType=primary`). After a failover, the old address can lead to one.
 
 **Every one of these limits has to end as a `503`** ([§8](#8-error-handling)). With Spring's defaults, two of them don't:
@@ -1612,13 +1637,43 @@ send, in parallel and without an open transaction:
 | Answer | Kind of problem | What happens |
 |---|---|---|
 | None, `408`, `429`, `5xx`, or a mail server's temporary error (SMTP `4xx`) | Temporary | Tried again after 1, 5 and 15 minutes, then every hour, for 24 hours. After that it's `FAILED` |
-| Any other `4xx`, a redirect, an address that `OutboundUrlValidator` refuses ([§12.6](#126-outbound-calls)), a mail server's permanent error (SMTP `5xx`), or a channel that has been switched off | Permanent | `FAILED` at once, because trying again wouldn't help |
+| Any other `4xx`, a redirect, an address that the server refuses to call ([§12.6](#126-outbound-calls)), a mail server's permanent error (SMTP `5xx`), or a channel that has been switched off | Permanent | `FAILED` at once, because trying again wouldn't help |
 
 - **The alert is never lost.** It stays in the UI the whole time, and its page shows each message with its status and last error.
 - **A crash needs no clean-up.** Claiming a row already sets its next try. If the replica stops while it's sending, another one tries again after the pause, so a message can arrive twice.
 - **"Resolved" never overtakes "opened".** After an outage of the channel, people get both, in the right order.
 - **One dead channel doesn't slow down the others.** Each has its own circuit breaker (Resilience4j). While that's open, its messages are put off by a minute, which doesn't count as a try.
 - **Test messages** from the UI are sent at once, without a row and without retries, because the person is waiting for the result.
+
+### 10.17 Internal events that aren't handled
+
+Some work happens in a second step. An event is stored together with the change, and a listener in another module handles it right after the commit ([system architecture §8.3](01-system-architecture.md#83-internal-domain-events)). Spring Modulith keeps the event in `event_publication` until its listener has finished, and then deletes it (`spring.modulith.events.completion-mode: delete`). It deletes it in the listener's own transaction, so the listener's changes and the deletion are saved together or not at all. Two things can leave an event behind:
+
+- **The replica stops** before the listener has finished. Every 15 s, each replica looks for events that have been in progress for more than a minute, and marks them `FAILED`.
+- **The listener fails.** Spring Modulith then marks the event `FAILED` right away.
+
+`EventRepublisher` gives these events to their listeners again. Every replica runs it once a minute:
+
+```text
+for each FAILED event, oldest first:
+    wait = 1 min after the first try, 5 min after the second, 15 min after the third, then always 1 h
+    due  = the last try was longer ago than that, and less than 24 h after the event was published
+           or the last try was before this replica started        -- a new version may contain the fix
+    if due: mark it RESUBMITTED and commit, then call its listener  -- skip it if another replica was faster
+```
+
+- **Trying twice is safe,** because every listener is one short transaction that changes nothing the second time.
+- **No transaction covers the whole round.** Spring Modulith marks each event in a short transaction of its own, so two replicas never take the same one. In one long transaction, the listeners would have to wait for it before they can finish, and would run into the lock limit ([§10.15](#1015-database-time-limits)).
+- **After 24 hours, an event is set aside.** It stays in the table as `FAILED`, so nothing is lost, but it isn't tried again and again. The last try is logged as an error, with the event's ID, type and listener. This is the idea of a dead-letter queue, without a queue. Spring Modulith has its own way to give up, the `AbandonPolicy`, but it isn't used: with `completion-mode: delete`, it would delete the event.
+- **You hear about it long before that.** `jobplane.events.oldest_unfinished` is the age of the oldest event in the table, and the suggested alert opens after 10 minutes ([system architecture §11](01-system-architecture.md#11-observability)). It stays open until the event has been handled or its row was deleted.
+- **A fix needs no extra step.** Once the corrected version is deployed, its first round tries every set-aside event again. If an event can never be handled, delete its row by hand.
+- **Old and new replicas side by side:** a replica leaves an event alone if it doesn't know its type or its listener. A replica of the other version handles it ([§16.2](#162-what-two-versions-share)).
+- **A renamed method still finds its events,** because every listener has a fixed ID (`@ApplicationModuleListener(id = …)`). Without one, Spring Modulith looks for the old method name.
+
+Two settings matter here:
+
+- **`spring.modulith.events.staleness`:** `published`, `processing` and `resubmitted` are 1 minute, and `check-interval` is 15 s. All three are off by default, and without them an event would be stuck for good if its replica stopped. The minute counts from the latest try, not from the first. Every check writes three log lines, even if it finds nothing, so the class behind it (`DefaultEventPublicationRegistry`) logs only warnings.
+- **Batch size 10,000** in `FailedEventPublications.resubmit(…)`. It reads the oldest events first and checks only then which ones are due. With the default of 100, a hundred events that were set aside would hide every newer one.
 
 ## 11. Connector internals
 
@@ -1629,11 +1684,13 @@ send, in parallel and without an open transaction:
 | `JobplaneConnector` | Facade with `start()` and `stop()`. Registers in the background so app startup never waits. On stop, it reports any run still in progress as `INTERRUPTED` (`SHUTDOWN`), flushes for at most 2 s, then deregisters |
 | `InstanceAttributes` | Builds the instance's OpenTelemetry attributes once at startup: `service.instance.id` (the instance ID), `host.name`, `process.pid`, `service.version`, and `k8s.pod.name`, `k8s.node.name`, `k8s.namespace.name` from the `POD_NAME`, `NODE_NAME` and `POD_NAMESPACE` environment variables (Kubernetes Downward API; the docs ship the snippet). Merges `OTEL_RESOURCE_ATTRIBUTES` when set, and `jobplane.instance.attributes` last |
 | `JobplaneHttpClient` | JDK `HttpClient`: 2 s connect timeout, 10 s request timeout, poll timeout = wait + 5 s. Adds auth and version headers. Honours JVM proxy settings |
-| `EventBuffer` | `ArrayBlockingQueue` (10,000). `offer` never blocks a job thread. When full, the oldest event is dropped and counted |
+| `EventBuffer` | `ArrayBlockingQueue` (10,000). `offer` never blocks a job thread. When full, the oldest event is dropped and counted (`buffer_full`) |
 | `EventShipper` | Daemon thread `jobplane-shipper`. Drains up to 200 events or 1 s, gives each batch the next `batchSeq`, and sends one batch at a time. The next one starts only when the last was stored or dropped (see the table below) |
-| `ControlLoop` | Daemon thread `jobplane-control`. Long-polls, applies desired state through `JobSource`s, executes commands and reports results. Once a minute, between two polls, it asks every `JobSource` for its jobs and registers again if the list or a schedule has changed. Also registers again on `404 AGENT_NOT_FOUND`, when an event batch is answered with `reRegister: true`, and after a batch was dropped (for the last two, at most once a minute). Each time, it replaces everything in `DesiredStateStore` with the response ([§10.12](#1012-registering-again-outages-and-restores)). A command result that doesn't get through is sent again until the command's lease ends, because after that the command is `UNKNOWN` anyway |
+| `ControlLoop` | Daemon thread `jobplane-control`. Long-polls, applies desired state through `JobSource`s, executes commands and reports results. Once a minute, between two polls, it asks every `JobSource` for its jobs and registers again if the list or a schedule has changed. Also registers again on `404 AGENT_NOT_FOUND`, when an event batch is answered with `reRegister: true`, and after a batch was dropped or the end of a run was turned down (for the last three, at most once a minute). Each time, it replaces everything in `DesiredStateStore` with the response ([§10.12](#1012-registering-again-outages-and-restores)). A command result that doesn't get through is sent again until the command's lease ends, because after that the command is `UNKNOWN` anyway |
 | `DesiredStateStore` | `ConcurrentHashMap` of job key to desired state plus the applied sequence. Lock-free `isPaused(key)` read on job threads |
-| `RunReporter`, `RunHandle` | Creates run IDs (`Uuid7`), records wall-clock start and `System.nanoTime()` for duration, emits events. For `openRuns`, it remembers each run until its finish report was accepted by the server or dropped |
+| `RunReporter`, `RunHandle` | Creates run IDs (`Uuid7`), records wall-clock start and `System.nanoTime()` for duration, emits events. For `openRuns`, it remembers each run until its finish report was accepted, turned down or dropped |
+| `ConnectorStats` | Plain counters in memory: events waiting, events dropped and failed sends, each with its reason. They need no library, so every connector has them |
+| `ConnectorMetrics` | Shows `ConnectorStats` as the `jobplane.connector.*` metrics ([§14](#14-observability)). It's a Micrometer `MeterBinder`, and is only loaded if the app has Micrometer |
 | `RunLogBuffers` | One bounded buffer per running run: first 100 lines plus last 400 lines, 64 KB cap, at most 50 concurrent buffers |
 | `LogRedactor` | Replaces secrets with `[REDACTED]` before upload: bearer tokens, `password=`/`secret=`/`token=`/`api_key=` pairs, AWS access keys, JWTs, GitHub tokens (`ghp_`, `github_pat_`), `jp_agt_` tokens, PEM private keys |
 | `ProtocolJson` | Reads and writes protocol messages with the vendored Gson streaming `JsonReader` and `JsonWriter` (relocated to `io.jobplane.connector.internal.json`): ISO-8601 dates, camelCase fields, unknown fields ignored. No JSON library on the app's classpath is touched, so apps pinned to old Jackson versions can't conflict |
@@ -1642,7 +1699,7 @@ send, in parallel and without an open transaction:
 
 | Answer | To an event batch | To a registration or a poll |
 |---|---|---|
-| `2xx` | Goes on with the next batch | Goes on |
+| `2xx` | Goes on with the next batch. Single events that the server turned down aren't sent again (see below) | Goes on |
 | `429`, `502`, `503`, `504`, or no usable answer (a timeout, a broken connection, a redirect) | Sends the same batch again, for as long as it takes | Tries again, for as long as it takes |
 | `500` or any other `5xx` | Sends the same batch again, but drops it after 10 such answers (about 2 minutes). Otherwise one batch that the server can't process would hold up every report behind it | Tries again, for as long as it takes |
 | `400`, `409`, `413`, `422`, or any `4xx` not listed below | Drops the batch, because sending it again can't help | Logs it once and tries again every 5 minutes, because only a change to the app or the server can help |
@@ -1650,7 +1707,8 @@ send, in parallel and without an open transaction:
 | `404` | Keeps the events, waits until the instance has registered again, and sends them as a new batch with the new agent ID | Registers again |
 
 - **Waiting:** the wait between two tries grows from 1 s to 60 s with full jitter, and is never shorter than the server's `Retry-After`.
-- **Dropping a batch:** the connector logs one error with the server's answer and its trace ID, and counts the events in `jobplane.connector.events.dropped`. Then it registers again. Runs whose end was in that batch are no longer in `openRuns`, so the server ends them as `LOST` (`NO_REPORT`). Otherwise they would look like they're still running until the app restarts, which blocks "run now" and hides missed runs. The Kubernetes agent leaves this step out, because it would only report the same runs again and fail on them again.
+- **Dropping a batch:** the connector logs one error with the server's answer and its trace ID, and counts the events in `jobplane.connector.events.dropped` (`batch_dropped`). Then it registers again. Runs whose end was in that batch are no longer in `openRuns`, so the server ends them as `LOST` (`NO_REPORT`). Otherwise they would look like they're still running until the app restarts, which blocks "run now" and hides missed runs. The Kubernetes agent leaves this step out, because it would only report the same runs again and fail on them again.
+- **Events the server turns down:** a `202` can list single events in `rejected`, for example because the host's clock is wrong ([§6](#6-connector-protocol-contract)). Sending them again can't help either. They count as dropped too (`turned_down`), and the connector logs a warning with the server's reason, at most once a minute. If one of them was the end of a run, it registers again, just as after a dropped batch.
 
 Host-app safety rules: no blocking on job threads, bounded memory, two daemon threads (plus the run-now thread, created only when the first run-now command arrives), no exceptions thrown into job code, and fail-open when the server is unreachable.
 
@@ -1667,10 +1725,11 @@ Host-app safety rules: no blocking on job threads, bounded memory, two daemon th
 
 | Component | Behaviour |
 |---|---|
-| `JobplaneAutoConfiguration` | `@ConditionalOnProperty(prefix = "jobplane", name = "enabled", havingValue = "true")`. Builds the connector and turns on the `@Scheduled`, Quartz and Logback integrations with `@ConditionalOnClass` |
+| `JobplaneAutoConfiguration` | `@ConditionalOnProperty(prefix = "jobplane", name = "enabled", havingValue = "true")`. Builds the connector and turns on the `@Scheduled`, Quartz and Logback integrations with `@ConditionalOnClass`. If the app has Micrometer, it also registers `ConnectorMetrics`, which Spring Boot adds to the app's own metrics |
 | `ScheduledMethodScanner` | `BeanPostProcessor` that records every `@Scheduled` and `@Schedules` method on the target class (`AopUtils.getTargetClass`, `MethodIntrospector`, `AnnotatedElementUtils.getMergedRepeatableAnnotations`). Resolves `${…}` placeholders and duration strings the same way Spring does. Uses only public API |
 | `SpringScheduledJobSource` | `JobSource` for `@Scheduled`. Computes `nextFireAt` with Spring's own `CronExpression`, so daylight-saving behaviour matches the real scheduler. Capabilities: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` (a manual run always executes in the JVM that claimed it) |
 | `ScheduledJobAspect` | `@Around` advice on `@Scheduled` methods. When the job is paused (and this is not a manual run), it emits `RUN_SKIPPED` and returns without calling the method. Otherwise it starts a run, sets MDC (`jobplane.runId`, `jobplane.jobKey`), proceeds, reports the outcome and rethrows the original exception unchanged. Once the application context has started closing, a run that ends with an exception is reported as `INTERRUPTED` (`SHUTDOWN`) instead of `FAILED`, because the shutdown most likely caused it |
+| `RunTraceId` | Reads the trace ID once, when a run starts: `traceId` from the MDC, where Micrometer Tracing and Spring Cloud Sleuth put it, or otherwise OpenTelemetry's `Span.current()`, if the app has that API. The second way covers apps that run with the OpenTelemetry Java agent, because the agent adds its ID only to log lines. If there's neither, the run is reported without one, and the UI shows no link. Used by the aspect and by the Quartz listener |
 | `ManualTriggerExecutor` | Single thread (`jobplane-manual-trigger`), created on the first run-now command, with a queue of 10. Invokes the method on the bean proxy, so the aspect records the run as `MANUAL` with the command ID (passed in a `ThreadLocal` that is set and cleared around the call on this thread only). Rejects when the queue is full, or when a run of the same `SINGLE_EXPECTED` job is already in progress in this JVM. The server has already refused the command if any other copy was running it ([§10.3](#103-double-runs)) |
 | `QuartzJobSource` | Discovers jobs and triggers (`CronTrigger` maps to `QUARTZ` dialect, `SimpleTrigger` to `FIXED_RATE`). Uses Quartz's own `getNextFireTime()`. Pause and resume use `pauseJob` and `resumeJob`. Trigger uses `triggerJob` with `jobplane.commandId` in the `JobDataMap`. Reschedule is offered only for jobs with exactly one `CronTrigger`. `TARGETED_TRIGGER` is offered only when the scheduler isn't clustered, because a clustered scheduler may run a triggered job on any node |
 | `JobplaneQuartzListener` | `JobListener` and `TriggerListener`: `jobToBeExecuted` maps to `RUN_STARTED`, `jobWasExecuted` to `RUN_FINISHED`, `triggerMisfired` to `RUN_SKIPPED` with reason `MISFIRED` |
@@ -1678,9 +1737,9 @@ Host-app safety rules: no blocking on job threads, bounded memory, two daemon th
 | `GuardDetector` | Detects ShedLock's `@SchedulerLock` by class name (no compile dependency) and reads its `name`, `lockAtMostFor` and `lockAtLeastFor`, resolving placeholders and falling back to the defaults set in `@EnableSchedulerLock`. Also detects clustered Quartz, `@DisallowConcurrentExecution`, and `@JobplaneJob(singleRunGuard = …)` |
 | Aspect order | `ScheduledJobAspect` must run *inside* any lock advice, so a copy that loses the lock reports nothing. In ShedLock's `PROXY_SCHEDULER` mode the lock wraps the scheduled task, so this holds by construction. In `PROXY_METHOD` mode the starter gives its advisor lower precedence than ShedLock's |
 | `@JobplaneJob` | Optional metadata: `key`, `displayName`, `owner`, `concurrency`, `workKey`, `graceSeconds`, `maxDurationSeconds`, `singleRunGuard` |
-| `JobplaneHealthIndicator` | Always reports `UP` with details (connected, buffer size, dropped events). Monitoring must never fail the app's health check. Two small variants: one for the Spring Boot 2.7 and 3.x health API (`org.springframework.boot.actuate.health`), one for Spring Boot 4 (`org.springframework.boot.health.contributor`), each selected by class name |
+| `JobplaneHealthIndicator` | Always reports `UP` with details from `ConnectorStats` (connected, buffer size, dropped events). Monitoring must never fail the app's health check. Two small variants: one for the Spring Boot 2.7 and 3.x health API (`org.springframework.boot.actuate.health`), one for Spring Boot 4 (`org.springframework.boot.health.contributor`), each selected by class name |
 
-Known limits, to confirm in an early spike: the aspect needs the bean to be proxyable (not `final`, including Kotlin classes without the `all-open` plugin). Such jobs are discovered and watched but have no capabilities. The spike also confirms the aspect order against both ShedLock modes.
+Known limits, to confirm in an early spike: the aspect needs the bean to be proxyable (not `final`, including Kotlin classes without the `all-open` plugin). Such jobs are discovered and watched but have no capabilities. The spike also confirms the aspect order against both ShedLock modes, and that the trace ID is already there when a run starts. Whoever starts the trace has to come before Jobplane's aspect, and that isn't certain for Spring Cloud Sleuth.
 
 ### 11.3 Kubernetes agent
 
@@ -1698,6 +1757,7 @@ Known limits, to confirm in an early spike: the aspect needs the bean to be prox
 | Run now | Creates a Job from `spec.jobTemplate`, named `<cronjob, truncated>-jp-<first 8 hex of commandId>`, annotated with `jobplane.io/command-id` and `cronjob.kubernetes.io/instantiate: manual`, owned by the CronJob. `AlreadyExists` counts as success. `TARGETED_TRIGGER` is never offered, because Kubernetes picks the pod |
 | Cancel | Deletes the Job with background propagation |
 | Replica hints | Finds the Deployment for each service by the same label rules as job mapping and reports `max(spec.replicas, hpa.maxReplicas)` as `SERVICE_TOPOLOGY` |
+| Health and metrics | Spring Boot Actuator on port 8081, and nothing else listens: `/actuator/health/liveness` and `/readiness` for Kubernetes, and `/actuator/prometheus` with the `jobplane.connector.*` metrics. The chart opens this port only to the monitoring namespace, and can add a `PodMonitor` for Prometheus Operator |
 | Read-only mode | `jobplane.agent.read-only=true` declares no capabilities. The chart then binds a role without `patch`, `create` or `delete` |
 
 RBAC. Bind the ClusterRole with a RoleBinding in each watched namespace, not a ClusterRoleBinding:
@@ -1747,8 +1807,16 @@ rules:
 | Order | Matcher | Configuration |
 |---|---|---|
 | 1 | `/connect/**` | Stateless. CSRF off (no cookies). `AgentTokenAuthenticationFilter`. Registrations, event batches, check-ins and run logs need `SCOPE_INGEST`; polls and command results need `SCOPE_CONTROL` |
-| 2 | `/api/**`, `/oauth2/**`, `/login/**`, `/logout`, UI assets | OIDC login (backend-for-frontend) with Spring Session JDBC, so any replica serves any session. Session cookie `__Host-JOBPLANE_SESSION` (Secure, HttpOnly, SameSite=Lax). CSRF on, using Spring Security's SPA cookie-to-header pattern. Requests with a bearer JWT use the resource-server path and skip CSRF. RP-initiated logout at the IdP. What still works while the IdP is down is in [§12.7](#127-when-the-identity-provider-is-down) |
+| 2 | `/api/**`, `/oauth2/**`, `/login/**`, `/logout`, the UI | OIDC login (backend-for-frontend) with Spring Session JDBC, so any replica serves any session. Session cookie `__Host-JOBPLANE_SESSION` (Secure, HttpOnly, SameSite=Lax). CSRF on, using Spring Security's SPA cookie-to-header pattern. Requests with a bearer JWT use the resource-server path and skip CSRF. RP-initiated logout at the IdP. What still works while the IdP is down is in [§12.7](#127-when-the-identity-provider-is-down) |
 | 3 | Actuator, on the management port (not exposed by the Ingress) | Health probes and Prometheus scrape permitted. Everything else denied |
+
+**Content security policy.** The UI is one file with its script and styles inside ([§16.5](#165-the-ui-during-an-upgrade)), and a browser runs inline code only if the policy names its hash. So the page is sent with:
+
+```text
+default-src 'self'; script-src 'sha256-…'; style-src 'sha256-…'; img-src 'self' data:; font-src data:; frame-ancestors 'none'
+```
+
+Any other script is blocked, also one that someone managed to put into a job's name or log.
 
 ### 12.2 Agent tokens
 
@@ -1779,6 +1847,8 @@ rules:
 - HTTPS only.
 - The host is resolved, and every resolved address is rejected if it is loopback, private, link-local, unique-local, or a cloud metadata address, unless `notifications.allow-private-networks` is true.
 - Redirects are not followed.
+
+**The HTTP client checks the address once more while it connects.** A name can lead to a public address during our check, and to an internal one a moment later (DNS rebinding). So the senders use Apache HttpClient with Spring Boot's `InetAddressFilter.externalAddresses()`, which connects only to an address the filter has let through. Java's own `HttpClient` would look the name up a second time. With `allow-private-networks`, the filter is off. If the server reaches the internet through a proxy, the proxy looks up the name, so it has to refuse internal addresses itself.
 
 `WebhookSender` signs payloads: `Jobplane-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "t.body">` with a per-channel secret.
 
@@ -1833,6 +1903,9 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | `jobplane.server.ui.logs-url-template` | No | (none: links hidden) | Link from an instance or run to its logs; placeholders are instance attributes such as `{k8s.pod.name}` |
 | `jobplane.server.notifications.timeout` | No | `5s` | Per outbound call |
 | `jobplane.server.notifications.allow-private-networks` | No | `false` | SSRF guard override |
+| `management.opentelemetry.tracing.export.otlp.endpoint` | No | (none: no traces are sent) | Address of your trace viewer or collector, e.g. `http://tempo.monitoring:4318/v1/traces` |
+| `management.opentelemetry.tracing.export.otlp.headers.*` | No | (none) | For one that wants a key, e.g. `Authorization`. The value comes from the secret store |
+| `management.tracing.sampling.probability` | No | `0.1` | Share of requests that leave a trace. Set it to `1.0` while you're looking for a bug |
 
 **Spring Boot starter (`jobplane.*`)**
 
@@ -1853,17 +1926,34 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 
 ## 14. Observability
 
+**Health checks** (Spring Boot Actuator, on the management port)
+
+| Check | What it looks at | When it fails |
+|---|---|---|
+| `/actuator/health/liveness` | The replica itself, and nothing else | Kubernetes restarts the replica |
+| `/actuator/health/readiness` | The replica has started with every partition in place, and it can reach the database (`readinessState`, `db`) | The replica gets no new requests until the check passes again |
+
+- **The database counts for readiness.** Spring Boot leaves it out by default, so `application.yml` adds it: `management.endpoint.health.group.readiness.include: readinessState,db`. Without its database, a replica can't answer anything. If only one replica has lost it, the others take over its requests. If all of them have, the load balancer answers with `503`, or there's no answer at all. Connectors try again in both cases, for as long as it takes ([§11.1](#111-connector-core)).
+- **It never counts for liveness.** A restart can't bring the database back, so an outage would only restart every replica over and over.
+- **A new replica gets 10 minutes to start.** While it updates the database, it answers no health check at all. The chart has a startup probe for that ([§16.3](#163-updating-the-database)).
+- **A short peak does no harm.** The chart's probe asks every 10 s, waits up to 5 s for the answer, and takes a replica out only after three failures in a row. So it doesn't matter if the connection pool is used up for a moment.
+
+**Metrics**
+
 | Metric | Type | Tags |
 |---|---|---|
-| `jobplane.ingest.events` | Counter | `type`, `outcome` (`accepted`, `rejected`, `duplicate_batch`) |
+| `jobplane.ingest.events` | Counter | `type` (`UNKNOWN` for one the server doesn't know), `outcome` (`accepted`, `rejected`, `duplicate_batch`), `code` (why an event was rejected: `INVALID_EVENT`, `TIMESTAMP_OUT_OF_RANGE`, `UNKNOWN_JOB` or `UNKNOWN_SERVICE`; otherwise `none`) |
 | `jobplane.ingest.batch.duration` | Timer | |
-| `jobplane.ingest.lag` | Distribution | (received time minus event time) |
+| `jobplane.ingest.lag` | Timer with a bucket at 30 s | (received time minus event time, see below) |
+| `jobplane.api.errors` | Counter | `api` (`connect`, `management`). Every answer with `500` ([§8](#8-error-handling)) |
 | `jobplane.evaluator.tick.duration` | Timer | |
 | `jobplane.evaluator.jobs.checked` | Counter | |
 | `jobplane.evaluator.last_success` | Gauge (timestamp) | (when this replica last finished a round of checks) |
 | `jobplane.findings` | Counter | `type`, `transition` (`raised`, `cleared`) |
 | `jobplane.alerts.active` | Gauge | `type`, `severity` |
 | `jobplane.notifications.deliveries` | Counter | `channelType`, `outcome` (`sent`, `retried`, `failed`) |
+| `jobplane.notifications.oldest_waiting` | Gauge (seconds) | (age of the oldest message that's still `PENDING`; 0 if there's none) |
+| `jobplane.events.oldest_unfinished` | Gauge (seconds) | (age of the oldest internal event that hasn't been handled; 0 if there's none, [§10.17](#1017-internal-events-that-arent-handled)) |
 | `jobplane.control.longpoll.waiters` | Gauge | |
 | `jobplane.control.commands` | Counter | `type`, `outcome` |
 | `jobplane.control.notify.reconnects` | Counter | |
@@ -1871,25 +1961,35 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | `jobplane.agents.connected` | Gauge | `connectorType` |
 | `jobplane.maintenance.last_success` | Gauge (timestamp) | `task` (partitions, retention, downsampling, learning, republish) |
 | `jobplane.connector.buffer.size` | Gauge | (connector side) |
-| `jobplane.connector.events.dropped` | Counter | (connector side) |
-| `jobplane.connector.ship.failures` | Counter | `reason` (connector side) |
+| `jobplane.connector.events.dropped` | Counter | `reason` (`buffer_full`, `batch_dropped`, `turned_down`; connector side) |
+| `jobplane.connector.ship.failures` | Counter | `reason` (`no_answer`, `busy`, `server_error`, `refused`, `token`; connector side) |
 
+- **Counters start at 0.** Every counter is registered with all its tag values as soon as the process starts, which works because the values come from enums. Prometheus looks for increases. A counter that first shows up with a 1, such as `jobplane.db.deadlocks`, would hide exactly that first case.
+- **A new replica isn't overdue.** Its `last_success` gauges begin with the time it started.
+- **Four gauges describe the whole installation, not one replica:** `jobplane.alerts.active`, `jobplane.agents.connected`, `jobplane.notifications.oldest_waiting` and `jobplane.events.oldest_unfinished`. Every replica reads them from the database once a minute, so all of them show the same number. An alert takes the highest one, not the sum.
+- **Late reports need the bucket.** Prometheus can't work out a percentile from a plain timer. So `jobplane.ingest.lag` also counts how many reports arrived within 30 s (`serviceLevelObjectives`), and the rest are the late ones. It covers starts and ends that are new and belong to a job Jobplane already knew (`isKnownJob` in [§10.1](#101-event-batch-ingest)). Otherwise, runs from before the install would look late, and so would everything a restarted Kubernetes agent reports again. If a host's clock is fast, the difference can be negative. It then counts as 0, because a timer refuses negative values.
+- **The connector's numbers belong to the app.** They appear next to the app's own metrics, wherever those go, so the app's team sees them and Jobplane doesn't. The Kubernetes agent has a port of its own for them ([§11.3](#113-kubernetes-agent)).
 - **Logs:** Spring Boot structured logging (JSON). MDC carries `traceId`, `spanId`, `environment`, `agentId`, `jobId`, `runId`. Major events log at info. Failures log at error, with the trace ID and without secrets.
-- **Traces:** OpenTelemetry spans for each API call, batch ingest, evaluator batch and notification delivery. Connectors forward the job's `traceId` in run events so the UI can link to the trace.
+- **Traces:** OpenTelemetry spans for each API call, batch ingest, evaluator batch and notification delivery. The server sends them over HTTP (OTLP) to the address in [§13](#13-configuration-properties), in the background and with at most 10 s for each try. If the trace viewer is down, they're thrown away, and nothing waits for it. One request in ten leaves a trace, unless you change that, but every request has a trace ID in its log lines and in an error answer. Spans don't hold headers or bodies, so no token ends up in the trace viewer.
+- **Every request starts a trace of its own.** By default, Spring Boot takes over the trace ID that a caller sends, and with it the caller's choice whether to keep the trace. An app that traces everything would then make the server do the same, for every batch and every poll. So `management.tracing.propagation.consume` is set to an empty list.
+- **Work after the commit belongs to the same trace.** A listener runs on another thread, and by default it would lose the trace ID there. With `spring.task.execution.propagate-context` switched on, its log lines and spans carry the ID of the request that caused them. Only an event that's tried again later ([§10.17](#1017-internal-events-that-arent-handled)) has lost it.
+- **A run's trace** belongs to the app that ran the job. The connector sends its ID with the run ([§11.2](#112-spring-boot-starter)), and the UI links to it.
 - **When Jobplane itself is down,** it can't tell anyone. That alert has to come from your own monitoring: no replica has answered for 2 minutes, or none has finished a round of checks for 5 minutes ([system architecture §11](01-system-architecture.md#11-observability)).
 
 ## 15. Testing strategy
 
 | Level | What | How |
 |---|---|---|
-| Unit | Rules (including double-run risk and lock settings at their boundaries), calculators, sampling, redactor, token codec, cipher, URL validator, protocol validation | JUnit 5, Mockito, AssertJ. No Spring context |
-| Property-based | Calculator invariants (`nextExpectedAfter(lastExpectedAtOrBefore(t)) > t`, monotonic results), histogram merge associativity, sampling never drops failures | jqwik |
+| Unit | Rules (including double-run risk and lock settings at their boundaries), calculators, sampling, redactor, token codec, cipher, URL validator, protocol validation, and the rules for migration files ([§16.3](#163-updating-the-database)) | JUnit, Mockito, AssertJ. No Spring context |
+| Property-based | Calculator invariants (`nextExpectedAfter(lastExpectedAtOrBefore(t)) > t`, monotonic results), histogram merge associativity, sampling never drops failures | JUnit's `@ParameterizedTest` with a few thousand random inputs. The seed is fixed, so every run gets the same inputs, and a failure can be repeated |
 | Characterization | Calculator against the real scheduler for two years of times, including daylight-saving days in `America/New_York`, `Europe/London`, `Australia/Lord_Howe` (30-minute shift) and `Asia/Kathmandu` (+05:45) | Spring `CronExpression` and Quartz `CronExpression` directly. Kubernetes fixtures generated once from robfig/cron, the library the CronJob controller uses, and committed |
-| Integration | Repositories (upserts, `SKIP LOCKED` claims and desired-state changes with two concurrent transactions, two event batches that name the same jobs in opposite order, an event batch and a registration for the same jobs at the same moment, a provoked deadlock that the retry gets past, partition routing, retention deletes including an alert with delivery records), controllers with security, an audit entry from every endpoint that changes something ([§10.13](#1013-audit-trail)), long-poll wake-up across two server contexts sharing one database, and `SHOW` for the three PostgreSQL timeouts in [§10.15](#1015-database-time-limits) | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
-| Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, ShedLock guard and lock settings reported, and a copy that loses the ShedLock lock reports nothing (both ShedLock modes) | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5 on Java 17, 21 and 25; Spring Boot 4.0 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
+| Integration | Repositories (upserts, `SKIP LOCKED` claims and desired-state changes with two concurrent transactions, two event batches that name the same jobs in opposite order, an event batch and a registration for the same jobs at the same moment, a provoked deadlock that the retry gets past, a webhook whose name leads to an internal address only on the second lookup, partition routing, retention deletes including an alert with delivery records), controllers with security, an audit entry from every endpoint that changes something ([§10.13](#1013-audit-trail)), long-poll wake-up across two server contexts sharing one database, `SHOW` for the three PostgreSQL timeouts in [§10.15](#1015-database-time-limits), and a new server whose `/actuator/prometheus` lists every counter at 0 ([§14](#14-observability)) | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
+| Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, a run's end that the server turns down (counted, and the connector registers again), an app without Micrometer, the trace ID from the MDC and from OpenTelemetry, ShedLock guard and lock settings reported, and a copy that loses the ShedLock lock reports nothing (both ShedLock modes) | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
 | Kubernetes agent | Informers, mapping, suspend, trigger, `AlreadyExists`, read-only mode, a CronJob deleted while the agent runs | fabric8 `KubernetesMockServer` (CRUD mode). Nightly CI end-to-end on kind |
 | End-to-end flows | Each flow below, happy path and primary failure path | Server + local PostgreSQL + demo Spring app + fake webhook receiver |
 | UI | Login, job list, pause, run now | Playwright against the Compose stack in CI |
+| Older connectors | Every release adds the messages that its connectors send to the test data: registrations, event batches, polls, results and check-ins. The server, with its clock set to the day of the recording, has to accept all of them, and they have to match today's JSON Schemas | JSON files in `jobplane-protocol/src/test/resources/messages/<version>/`. Checked in every build, however many versions there are |
+| Upgrade | The newest release is upgraded to the new version while reports keep coming in, and then taken back. No migration takes longer than a minute on a database of full size | The Compose stack with the published images of that release and two replicas behind a load balancer. On the main branch with a small database, before every release with one of about 20 GB |
 | Performance | 1,000 events/s sustained with ingest p95 under 200 ms; a full batch of 500 events stored in well under 5 s; 5,000 jobs evaluated within one tick; 1,000 instances sharing one token never get a `429`, and `jobplane.db.deadlocks` stays at 0 | Gatling (Java DSL) |
 
 End-to-end business flows:
@@ -1900,6 +2000,7 @@ End-to-end business flows:
 | Run reporting | Runs and statistics appear | Server down: events buffered, delivered once later. A batch sent twice is stored once. A batch the server can't process is dropped: the run it would have ended becomes `LOST`, and later reports get through |
 | Missed run | Alert, notification, auto-resolve | Channel answers `500` for an hour: "opened" and "resolved" then arrive in that order. `404`: `FAILED` at once. No success for 24 hours: `FAILED`, and visible on the alert |
 | An event is handled late | The server stops between storing `FindingRaised` and opening the alert: the alert opens within about 2 minutes | The problem was over by then: the alert is opened and resolved in one go |
+| A step keeps failing | A listener fails twice and then works: the alert opens at the third try, about 7 minutes later | It always fails: it's tried less and less often, set aside after 24 hours, and tried once more after a restart. `jobplane.events.oldest_unfinished` keeps rising all the while, and events for other listeners are handled as usual |
 | Failed run | Alert and notification | Muted job: finding recorded, no notification |
 | Pause across two instances | Both skip, resume works | Job without `PAUSE`: 409 |
 | Run now | Exactly one run on one of two instances | Agent dies after claim: command becomes `UNKNOWN` |
@@ -1918,7 +2019,7 @@ End-to-end business flows:
 | Silent service | One `SERVICE_SILENT`, no missed-run storm | Rolling deploy within 2 minutes: no alert |
 | Only one group silent | The Kubernetes agent is down while the app runs: one `SERVICE_SILENT`, no `MISSED_RUN` for CronJobs, and the app's own jobs are still checked | All copies of the app are gone while the Kubernetes agent runs: one `SERVICE_SILENT`, and the CronJobs are still checked |
 | Server outage | Down for 5 minutes with a job in progress: no alerts, and the run finishes normally. Down for a day: no job becomes `STALE` | An instance that crashed during the outage: its run becomes `LOST` once the 90 s wait is over |
-| Database stops answering | A small TCP proxy between server and database stops forwarding during a save: `503` after about 9 s, and once it forwards again, the same batch is stored once | The wake-up connection dies the same way: noticed within 20 s, and a pause made in between still arrives. A lock that stays busy: `503` after three tries, and nothing is dropped |
+| Database stops answering | A small TCP proxy between server and database stops forwarding during a save: `503` after about 9 s, and once it forwards again, the same batch is stored once. In between, readiness answers `503` and liveness `200` | The wake-up connection dies the same way: noticed within 20 s, and a pause made in between still arrives. A lock that stays busy: `503` after three tries, and nothing is dropped |
 | Database restore | A pause made after the backup ends, and a new pause reaches running instances without a restart | An instance the restored database doesn't know gets `404`, registers again, and its buffered events are stored once |
 | Kubernetes control | Suspend, run now, reschedule; undoing a pause or a reschedule still works after the agent restarted | `AlreadyExists` treated as success; read-only mode offers no controls |
 | First install with CronJobs | The runs of the last week fill the history and raise no alert. The next run that fails does | A run that ended three weeks ago, sent anyway: `TIMESTAMP_OUT_OF_RANGE`, and the rest of its batch is stored |
@@ -1928,13 +2029,141 @@ End-to-end business flows:
 | Access control | Operator triggers a run | Viewer gets 403; production logs need `OPERATOR` |
 | Token revocation | Revoked token stops working | Next call returns 401 |
 | Audit trail | A pause, a run now, a job setting, a channel, a role and an alert resolved by hand each leave one entry with the person's name | A changed Slack address leaves the field's name, never the address. An event delivered twice leaves one entry |
+| Server upgrade | Old and new replicas share the work: every report is stored once, there's no false alert, and connectors and open pages keep working. After going back, the old version reads everything the new one has stored | A migration fails: nothing of it stays, the new replica never gets ready, and the old ones keep working. A minor version was skipped: the new replica changes nothing and names the version to install first |
+| A long database update | On `kind`, one that takes 3 minutes finishes without a restart, and a second new replica waits for it | The replica is killed in the middle: the next one starts the update from the beginning |
+| Connectors of other ages | The starters of 1.0 and of the release before go through every flow with the new server | A newer connector sends an event type, a guard and an end reason that the server doesn't know: only the event is turned down, and the rest is stored ([§6](#6-connector-protocol-contract)) |
+| A page that's open during an upgrade | It keeps working, and offers to reload 2 minutes after the last old replica has gone | While both versions answer, every page that's loaded is complete |
 
 Coverage target: 90% line and branch per module (JaCoCo, enforced in CI).
 
-## 16. Open items for the specs
+## 16. Releases and upgrades
+
+During an upgrade, old and new replicas share one database, and connectors of any age talk to both. This section says what a version number promises, what two versions may share, how the database changes, and how a release gets out ([ADR-014](../decisions/ADR-014-one-version-number-and-compatibility.md)).
+
+### 16.1 Versions
+
+The server, the UI, the Kubernetes agent, the charts and the libraries share one version number, `MAJOR.MINOR.PATCH`. One Git tag, such as `v1.5.0`, releases all of them.
+
+| Step | What it may change | How to install it |
+|---|---|---|
+| Patch (1.4.2 to 1.4.3) | Fixes only. Nothing changes in the database, the protocol or the settings | At any time. Skipping some is fine |
+| Minor (1.4 to 1.5) | New features. It may change the database ([§16.3](#163-updating-the-database)). APIs, protocol and settings only grow | One at a time. Going back one is fine |
+| Major (1.9 to 2.0) | Takes away something people rely on, or ends the support for an old version of Java, Spring Boot, Kubernetes or PostgreSQL | From the last minor version before it, after the steps in its release notes |
+
+- **What people rely on** is more than the two APIs: also webhook messages, settings, chart values, metric names, and the starter's annotations and public classes. None of these is renamed or removed within a major version. The release notes say at least one minor version ahead what the next major version will take away.
+- **The promises start with 1.0.** Before that, every minor version may change anything.
+- **Only the newest release gets fixes.** Each older one that's kept alive would multiply the work for every fix, and minor versions are made to be installed without risk.
+
+From here on, "one release" means one minor version.
+
+**Connectors of any age.** Every connector that speaks protocol v1 works with every server that offers v1, and it can skip as many releases as its team likes. A legacy app may not be deployed for years, so promising only the release before wouldn't be enough.
+
+| Pair | What happens |
+|---|---|
+| Old connector, new server (the normal case) | Everything works as before. The connector only lacks what came later |
+| New connector, old server | It works, but the server doesn't store what it doesn't know ([§6](#6-connector-protocol-contract)). That's why the server is upgraded first |
+
+- **A breaking change** needs `/connect/v2`. The server then offers both for at least two years, and taking v1 away is a new major version. `agent.protocol_version` shows who would be left behind, and so does the Agents screen.
+- **A new control always comes with a new capability.** The server sends it only to instances that have declared it, so a connector never gets an instruction it doesn't know. If one does anyway, it answers `REJECTED`.
+- **A new endpoint is announced** by a new field in the answer to a registration. An older server doesn't send that field, so a newer connector knows that it can't use the endpoint yet.
+- **The same holds for `/api/v1`.** It only grows, and a breaking change would mean `/api/v2` next to it.
+
+### 16.2 What two versions share
+
+During an upgrade, and after going back a release, each version meets what the other one has stored. So a change takes two steps. The pattern is called *expand, then contract*: add first, remove one release later.
+
+| What they share | The first release | One release later |
+|---|---|---|
+| New tables and columns | Adds them. A new column may be empty or has a constant default, because the old version doesn't fill it | May rely on them, once its own migration has filled the gaps |
+| Tables and columns that aren't needed any more | Stops using them. A column that can't be empty gets a default, so that new rows can leave it out | Drops them |
+| Status values, formats of stored JSON and encrypted values, and the Kubernetes agent's annotations on CronJobs | Can read the new one, but doesn't write it yet. The `CHECK` already allows it | Writes it |
+| New internal events, listeners and fields (`event_publication`) | Adds them. A new field can be `null`, because the events of the old version don't have it | May rely on them |
+| Internal events that aren't needed any more | Stops publishing them, but keeps the type and its listener for the ones still waiting | Removes both |
+| The wake-up message (`pg_notify`) | Adds optional fields | — |
+
+- **Why a new status value takes two releases:** a replica that reads a value it doesn't know fails with an error, because it can't turn it into its enum. That would hit the old replicas during the upgrade, and every replica after going back.
+- **Nothing is renamed.** A rename would take several releases, and a poor name isn't worth that.
+- **A new listener doesn't hear everything.** An event is stored only for the listeners that the publishing replica knows. What old replicas publish during the upgrade never reaches a new one. If it can't miss anything, it has to catch up from the tables.
+- **An event that an old replica doesn't know** stays in the table until a new replica handles it ([§10.17](#1017-internal-events-that-arent-handled)).
+- **Sign-in sessions** contain only classes of Spring Security, which can read those of another version. Nothing of our own goes into a session.
+- **The tables of Spring Modulith and Spring Session** follow the same rule when a new version of theirs changes them.
+
+### 16.3 Updating the database
+
+Flyway runs when a replica starts, before anything else, while the old replicas keep working. So an update has to be safe at every moment, and quick.
+
+**Safe at every moment:**
+
+- **Every migration runs in one transaction,** which is Flyway's default for PostgreSQL. If it fails or is cut off, nothing of it stays, and the next try runs it again. Migrations that were finished before it stay, which does no harm, because the old replicas can ignore them. A statement that can't run in a transaction, such as `CREATE INDEX CONCURRENTLY`, isn't allowed. If one failed, Flyway would refuse every later start until someone had repaired it by hand. A unit test checks every file for this.
+- **One replica at a time.** The others wait for Flyway's lock. By default they'd give up after 50 s, so `application.yml` sets `spring.flyway.lock-retry-count: -1`, which means "keep waiting".
+- **No version is skipped.** Every release knows the oldest database it can update. If the database is older than that, the replica stops before it changes anything, and its log says which version to install first (`SkippedVersionCheck`, a Flyway callback). Otherwise, the new version could rely on work that the skipped one would have done, such as a background task.
+- **Enough time.** While Flyway works, no health check answers. The chart's startup probe asks `/actuator/health/liveness` every 5 s and allows 120 failures, so a replica has 10 minutes before Kubernetes restarts it. The other two probes start only after that. `progressDeadlineSeconds` is 900 instead of 600, so that Kubernetes doesn't report the upgrade as stuck too early.
+
+**Quick:** a migration may take one minute at most on a database of full size ([HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity)). The upgrade test measures it ([§15](#15-testing-strategy)), and the release notes say how long to expect. These rules keep it that way:
+
+| Change | How it's done |
+|---|---|
+| A new column | Without a default, or with a constant one, so PostgreSQL leaves the existing rows alone. In the history tables, old rows stay empty until they're dropped. In a small table, the migration fills them |
+| A new status value | The `CHECK` is replaced by a wider one with `NOT VALID`, so PostgreSQL doesn't read the whole table. New rows are checked all the same |
+| A new index on a history table | It's created `ON ONLY` the parent table, which takes no time, and every new partition gets it by itself. The older partitions get it from `PartitionMaintenance`, one at a time and with `CONCURRENTLY`, so no save has to wait. That step doesn't exist yet: the first release that needs such an index adds it |
+| New values in many old rows | Not in a migration. A background task does it in small steps. Before the next release relies on it, its migration checks that nothing is left. If something is, the new replica stops, the old ones finish the work, and a later try succeeds |
+| Changes to several busy tables | One migration for each, because a migration keeps its locks until it ends |
+
+**When something goes wrong:**
+
+| What goes wrong | What happens |
+|---|---|
+| A table is busy for more than 2 s ([§10.15](#1015-database-time-limits)) | The migration is undone, the replica stops, and Kubernetes starts it again |
+| The replica is killed in the middle | PostgreSQL undoes the migration, and the next replica starts it from the beginning |
+| Its node fails | The same, as soon as PostgreSQL has noticed it, which takes about 90 s |
+| The migration contains a mistake | It fails at every try. The new replica never gets ready, so the upgrade stops, and the old replicas keep working. `helm rollback` ends the attempt |
+| It takes longer than 10 minutes | Kubernetes would cut it off again and again. A release that needs more time says so in its notes, and the chart value `startupProbe.failureThreshold` gives it |
+
+- **Going back:** the old version starts on the newer database, because Flyway ignores migrations it doesn't know (`*:future`, its default). `helm rollback` doesn't undo a migration, and doesn't need to.
+- **`helm upgrade` with `--wait` or `--rollback-on-failure` needs `--timeout 15m`.** Otherwise Helm gives up after 5 minutes, and with the second one it also goes back to the old version.
+- **No separate Kubernetes Job for the update.** It would need its own access to the database and its secrets, and Docker Compose would need yet another way. The startup probe is a few lines in the chart.
+
+### 16.4 Publishing a release
+
+Only the release workflow in GitHub Actions publishes. Nobody does it from their own computer, so nobody has to have the keys there.
+
+1. A maintainer creates the version tag. Nobody else can.
+2. The workflow runs every check again, plus the load and upgrade tests ([§15](#15-testing-strategy)).
+3. The job that publishes belongs to the protected environment `release`, so it waits until a maintainer has approved it. The keys exist only there, and no other job can read them. As soon as there are two maintainers, nobody can approve their own release.
+4. It publishes the images and charts first and the libraries after that, because nothing can be taken back from Maven Central. The release page on GitHub comes last.
+
+| What | Where | How to check where it comes from |
+|---|---|---|
+| The images of the server and the Kubernetes agent, and both charts | GitHub's container registry (charts as OCI artifacts) | A GitHub artifact attestation, which names the workflow and the commit. It's signed without a key of our own. `gh attestation verify` checks it |
+| `jobplane-protocol`, `jobplane-connector-core` and `jobplane-spring-boot-starter`, with sources and Javadoc | Maven Central | The project's GPG signature. Maven Central requires one |
+| OpenAPI for both APIs, the JSON Schemas, and a list of the libraries in the server and the agent (SBOM, made by the CycloneDX plugin) | The release page on GitHub | The release is immutable: GitHub signs the list of its files, and nobody can change them or move the tag afterwards |
+
+- **A number is never used twice.** If publishing stops halfway, the next patch version replaces it.
+- **The GPG key** has one more copy, offline.
+- **The workflow has few rights itself.** Each job gets only the `permissions` it needs. Actions from others are named by commit, not by tag, so nobody can swap them.
+- **The approval step and the attestations need a public repository,** unless you have GitHub Enterprise.
+
+**Vulnerabilities that become known later.** A library can be fine on the day of the release and known to be vulnerable a month later. So the scan that runs on every pull request also runs every night on the newest release: on its libraries and on both images.
+
+- **A finding opens an issue.** If it affects Jobplane, a patch release follows, also when only the Java or the operating system inside an image has to be newer.
+- **Users hear about it** from a security advisory on GitHub and from the release notes.
+- **Anyone can report a problem privately.** `SECURITY.md` says how.
+- **GitHub switches scheduled workflows off** when nothing has happened in a public repository for 60 days. So its own alerts for vulnerable libraries are on as well.
+
+### 16.5 The UI during an upgrade
+
+There are no sticky sessions. During an upgrade, one request of a page can reach an old replica, and the next one a new replica. In a normal build, a page and its scripts are separate files, and every version gives them new names. A new page could then ask an old replica for a script that it doesn't have, and would stay blank. So the UI is built and served differently:
+
+- **The UI is one file.** The build puts all scripts and styles into `index.html` (Vite with `vite-plugin-singlefile`, no code splitting). The first answer is the complete page, whichever replica gives it. Every address of the UI, such as `/jobs/…`, returns this page.
+- **The browser asks every time whether the page has changed** (`Cache-Control: no-cache`). `UiPage` answers by content, with the file's SHA-256 as the `ETag`, and never by date (`spring.web.resources.cache.use-last-modified: false`). The build of the image can give every file the same date. The browser would then be told that nothing has changed, and keep the old page after an upgrade.
+- **The content security policy** allows only this script and these styles, by their hashes. `UiPage` computes them from the file at startup, so they always match ([§12.1](#121-filter-chains)).
+- **An open page keeps working.** The API only grows, so an old page understands the answers of new replicas. For a few minutes, a new page can also meet an old replica. So for one release, it treats every new field as optional, and says "not available right now" when an endpoint is missing.
+- **It offers to reload.** Every answer of `/api/v1` names the version of the replica that gave it (`Jobplane-Version`). Once a page has heard only from other versions for 2 minutes, the upgrade is over, and it shows a note with a button. It never reloads by itself, because someone may be filling in a form.
+
+## 17. Open items for the specs
 
 1. JSON Schemas for protocol v1 in `jobplane-protocol`, generated from the protocol classes and checked in CI.
-2. Spike: confirm the `@Scheduled` aspect sees every scheduled invocation on Spring Boot 2.7 to 4.x, including virtual-thread schedulers on Java 21+, that one starter artifact loads cleanly on every version in the CI matrix, and runs inside ShedLock's interception in both of ShedLock's modes.
+2. Spike: confirm the `@Scheduled` aspect sees every scheduled invocation on Spring Boot 2.7 to 4.x, including virtual-thread schedulers on Java 21+, that one starter artifact loads cleanly on every version in the CI matrix, that it runs inside ShedLock's interception in both of ShedLock's modes, and that a run's trace ID is already there when the run starts.
 3. Characterization results for daylight-saving behaviour per framework.
 4. Job identity across renames, and whether a work key should also carry identity across a rename.
 5. UI wireframes.
