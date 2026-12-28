@@ -34,7 +34,7 @@ The connector libraries run inside other teams' applications, and a library comp
 ### Java 8
 - Pros: reaches the oldest apps, including Spring Boot 2.7 on Java 8.
 - Cons: no built-in HTTP client (`java.net.http` arrived in Java 11), so more transport code to write and test.
-- Deferred: apps on Java 8 can still be watched through the check-in API, `jobctl` or the Kubernetes watcher. Revisit if users ask.
+- Deferred: apps on Java 8 can still be watched through the check-in API, `jobctl` or the Kubernetes agent. Revisit if users ask.
 
 ### One starter artifact per Spring Boot generation
 - Pros: each artifact compiles against exactly one Spring Boot API.

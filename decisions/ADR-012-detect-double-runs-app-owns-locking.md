@@ -12,8 +12,8 @@ A Spring service usually runs several copies. A `@Scheduled` job without a lock 
 ## Decision
 Jobplane identifies double runs and never provides the lock that prevents them.
 
-- **Before the first double run:** `DUPLICATE_RISK` when two or more live copies (or a Deployment allowing more than one replica) report a run-once job with no single-run guard. Also when two jobs sharing a work key are active without one shared lock.
-- **When one happens:** `DUPLICATE_RUN` when two copies (or two jobs of one work group) start the same scheduled run.
+- **Before the first double run:** `DUPLICATE_RISK` when two or more live copies (or a Deployment allowing more than one replica) report a run-once job with no single-run guard. Also when two jobs sharing a work key are active without one shared lock. Copies count once they've been there for 5 minutes, so a rolling deploy raises nothing. Quartz's `@DisallowConcurrentExecution` isn't a guard, because without clustering it works only inside one copy.
+- **When one happens:** `DUPLICATE_RUN` when two copies (or two jobs of one work group) run a cron job for the same due time, or each keep a rhythm of their own for an interval job. Two starts close together aren't enough, because copies that share a lock take turns ([LLD §10.3](../architecture/03-low-level-design.md#103-double-runs)).
 - **When the guard can't hold:** `GUARD_MISCONFIGURED` when ShedLock's `lockAtLeastFor` is shorter than the measured clock gap between copies, or `lockAtMostFor` is shorter than the job's runtime.
 - **Jobplane's own actions:** "run now" is claimed by one copy, refused with `409 RUN_IN_PROGRESS` while a run-once job is running, and never repeated when its outcome is unknown.
 

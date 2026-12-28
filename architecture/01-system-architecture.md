@@ -360,7 +360,7 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 | Notification dispatcher: decides who gets a message | On each alert event | Stored event publication plus a unique row for each message |
 | Delivery sender: sends the messages | At once, and every 15 s for retries | Each copy claims different messages (`SKIP LOCKED`) |
 | Partitions, retention, downsampling, stale jobs | Hourly and at startup | Whichever copy gets the advisory lock runs it (`pg_try_advisory_xact_lock`) |
-| Duration learner, lock-settings check | Nightly | Advisory lock |
+| Duration learner | Nightly | Advisory lock |
 | Encrypting channel settings with the newest key | Nightly | It locks one channel at a time, and skips those another copy has locked (`SKIP LOCKED`) |
 | Submitting unfinished events again | Every minute | Advisory lock |
 
@@ -388,11 +388,11 @@ flowchart TB
 | Rule (class) | Catches | When it runs | Result |
 |---|---|---|---|
 | Failure (`FailureRule`) | A run that failed or was lost | Every finished run, and every run ended as `LOST` | Raises `FAILED_RUN` |
-| Double run (`DuplicateRunRule`) | Two instances starting the same scheduled run | Every scheduled run start. Starts of the same job or work group are checked one after the other | Raises `DUPLICATE_RUN` |
+| Double run (`DuplicateRunRule`) | Two instances starting the same scheduled run, or each running an interval job at its own pace | Every scheduled run start. Starts of the same job or work group are checked one after the other | Raises `DUPLICATE_RUN` |
 | Recovery (`RecoveryRule`) | A job that is running normally again | Every run event | Clears `MISSED_RUN` and `OVERRUN` |
 | Missed run (`MissedRunRule`) | A run that didn't start in time | The evaluator, every 5 s; at once on a Quartz misfire | Raises `MISSED_RUN` |
-| Double-run risk (`DuplicateRiskRule`) | A run-once job on several instances with nothing to stop double runs | The evaluator, and every registration | Raises `DUPLICATE_RISK` |
-| Lock settings (`GuardSettingsRule`) | A lock whose settings can't prevent double runs | Every registration, and nightly | Raises `GUARD_MISCONFIGURED` |
+| Double-run risk (`DuplicateRiskRule`) | A run-once job on several instances with nothing to stop double runs | The evaluator. New instances count once they've been there for 5 minutes | Raises `DUPLICATE_RISK` |
+| Lock settings (`GuardSettingsRule`) | A lock whose settings can't prevent double runs | The evaluator, in the same way | Raises `GUARD_MISCONFIGURED` |
 | Overrun (`OverrunScanner`) | A run in flight longer than its maximum duration | Every 15 s | Raises `OVERRUN`; ends unfinished check-ins as `LOST` |
 | Liveness (`AgentLivenessScanner`) | Instances silent for 90 s | Every 15 s | Ends their runs as `LOST`; raises `SERVICE_SILENT` when all copies of a service's app are silent, or all agents that watch its jobs from outside, such as the Kubernetes agents |
 
@@ -523,7 +523,7 @@ Every part of the connector, the module it lives in, and the thread it runs on.
 | `SpringScheduledJobSource` | starter | Discovery, next fire time from Spring's `CronExpression`, pause, run now; `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` | Control loop |
 | `ManualTriggerExecutor` | starter | Run-now, through a wrapper that knows the command; queue of 10; refuses when the job is already running here, or when its lock is taken | One thread, created on the first run-now |
 | `QuartzJobSource`, `JobplaneQuartzListener` | starter | Quartz discovery, pause, run now, reschedule; job and misfire callbacks | Quartz threads, control loop |
-| `GuardDetector` | starter | ShedLock (with lock settings), clustered Quartz, `@DisallowConcurrentExecution`, declared guards | Startup |
+| `GuardDetector` | starter | ShedLock (with lock settings), clustered Quartz, declared guards. Quartz's `@DisallowConcurrentExecution` doesn't count, because it works only inside one copy | Startup |
 | `JobplaneLogbackAppender` | starter | Captures lines whose MDC carries the run ID | Job threads |
 | `JobplaneHealthIndicator` | starter | Connection details; always `UP` | Actuator |
 
@@ -1541,10 +1541,10 @@ Runs, log excerpts and totals are split by start time. Settings, such as environ
 | `job` | **What the job is:** its key, schedule and settings | `catalog` |
 | `job` | **What people asked for:** paused, schedule override and sequence number | `control` |
 | `job_activity` | **What happened:** last start, finish and outcome; last scheduled activity; consecutive counters; observed runs; how many runs of the current 10 minutes were kept; reported next fire time | `ingest` |
-| `job_activity` | **What to check:** next check, last expected check, active findings, duplicate and single windows | `detection` |
+| `job_activity` | **What to check:** next check, last expected check, active findings, and what the double-run rule remembers | `detection` |
 | `job_activity` | **How long it usually takes:** learned p95 | `maintenance` |
 | `agent_job_state` | **What the instance can do:** the row itself and its capabilities | `catalog` |
-| `agent_job_state` | **What the instance reports:** actual paused state and schedule, applied sequence (from `JOB_STATE`), last start, last run, lifetime counters | `ingest` |
+| `agent_job_state` | **What the instance reports:** actual paused state and schedule, applied sequence (from `JOB_STATE`), last scheduled run, last run of any kind, lifetime counters | `ingest` |
 
 The one general exception is clean-up: `maintenance` removes expired rows from other modules' tables.
 
@@ -1753,7 +1753,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | 5 | [Pause across instances](02-high-level-design.md#64-pause-across-several-instances-desired-state) | One click pauses the job on every instance | Instances that start later are paused too. Two people can't overwrite each other's change. If a GitOps tool undoes the pause, the UI says so |
 | 6 | [Run now](02-high-level-design.md#65-run-now-one-shot-command) | One click runs the job once, on one instance | Only one instance takes the command, and it's never repeated. Choosing the instance is offered only where it can be guaranteed. For CronJobs, run now is offered only where you've switched it on |
 | 7 | [Instance crash mid-run](02-high-level-design.md#67-an-instance-crashes-mid-run) | The instance goes quiet, so its run is marked `LOST` and an alert opens | It shows within about 90 seconds. Runs that the Kubernetes agent only watches are never marked lost because the agent went quiet |
-| 8 | [Double run](02-high-level-design.md#71-double-runs) | Two instances run a job that should run once, and an alert opens | The risk is flagged at registration, before the first double run. An instance that didn't get the lock reports nothing |
+| 8 | [Double run](02-high-level-design.md#71-double-runs) | Two instances run a job that should run once, and an alert opens | The risk is flagged about 5 minutes after the instances start. For a nightly job, that's long before the first double run. An instance that didn't get the lock reports nothing |
 | 9 | [Silent service](02-high-level-design.md#66-a-service-goes-silent) | Every copy of a service's app is gone, or every Kubernetes agent that watches its CronJobs | One alert, instead of one for each missed run. A deploy or a clean restart raises none if a new instance is up within 2 minutes |
 
 <details>
@@ -1767,8 +1767,8 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | 4 | Evaluator → rules → `alerting` → `notification` | Alert within grace + 15 s; one active alert per job and type; silent services suppress; a message is tried for 24 h |
 | 5 | UI → `control` → `pg_notify` → long-polls → connectors | `If-Match`; new instances get the pause at registration; GitOps reverts visible |
 | 6 | UI → `control` → claim by one agent → result | One claimer; `UNKNOWN` never re-queued; pinning needs `TARGETED_TRIGGER` |
-| 7 | Liveness scanner → run `LOST` → `FAILED_RUN` | About 90 s; watcher silence never marks runs lost |
-| 8 | `ingest` → `DuplicateRunRule` → alert | Risk at registration; lock losers report nothing |
+| 7 | Liveness scanner → run `LOST` → `FAILED_RUN` | About 90 s; runs that the Kubernetes agent watches aren't marked lost when it goes silent |
+| 8 | `ingest` → `DuplicateRunRule` → alert | Risk about 5 minutes after the instances start; lock losers report nothing |
 | 9 | Liveness scanner → `SERVICE_SILENT` → suppression | Deploys and clean restarts under 2 minutes raise nothing; an app and its CronJobs are judged separately |
 
 </details>
@@ -3002,7 +3002,7 @@ Read the upper row left to right, then the lower one.
 | **Job** here and in Kubernetes | In Kubernetes, the plan is a *CronJob*, and each time it starts, it creates a *Job*. For Jobplane, the CronJob is the job, and each of those Jobs is a run | [§4.3](#43-kubernetes-agent) |
 | **Service** here and in Kubernetes | Here it's one of your apps. In Kubernetes, a *Service* is the address of a group of pods | [§5.2](#52-what-the-helm-charts-install) |
 | **Instance** and **server copy** | An instance is a running copy of a connector. A server copy is a running copy of Jobplane's server. The HLD and the LLD call that a *replica* | [§3](#3-container-architecture-c4-level-2) |
-| **Agent** here and in the HLD and LLD | Here it's the Kubernetes agent. There it's any instance, also one with the starter. The Kubernetes agent is sometimes called the *watcher* there | [§4.3](#43-kubernetes-agent), [HLD §2.1](02-high-level-design.md#21-concepts) |
+| **Agent** here and in the HLD and LLD | Here it's the Kubernetes agent. There it's any instance, also one with the starter | [§4.3](#43-kubernetes-agent), [HLD §2.1](02-high-level-design.md#21-concepts) |
 | **Agent token** and **JWT** | An agent token comes from Jobplane and works in one environment only. Connectors use it, and so do scripts that report their own runs. A JWT comes from your identity provider. Scripts that manage Jobplane use it, for example in a CI pipeline | [§6.5](#65-credential-planes) |
 | **Setting** and **command** | A setting, such as a pause or another schedule, holds on every instance until someone changes it (*desired state*). A command, such as run now, is done once, by exactly one instance | [§8.8](#88-desired-state-versus-one-shot-commands) |
 | **Failed**, **interrupted** and **lost** | *Failed:* the job went wrong, or Kubernetes stopped it, for example because it used too much memory. *Interrupted:* the job was fine, but its app shut down or someone cancelled the run. *Lost:* nobody reported how the run ended, for example because the app crashed | [§8.7](#87-state-machines) |

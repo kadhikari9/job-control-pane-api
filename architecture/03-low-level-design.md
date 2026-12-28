@@ -146,7 +146,7 @@ classDiagram
     NotificationSender <|.. WebhookSender
 ```
 
-`OverrunScanner` and `AgentLivenessScanner` are not rules: they scan in-flight runs and agents in bulk and emit outcomes through the same `FindingTransitionService`. `DuplicateRiskRule` and `GuardSettingsRule` also run at registration, through `AgentSignalHandler.onAgentRegistered(serviceId)`, so risks show up before the first run ([§10.3](#103-double-runs)).
+`OverrunScanner` and `AgentLivenessScanner` are not rules: they scan in-flight runs and agents in bulk and emit outcomes through the same `FindingTransitionService`. A registration brings the next check of its jobs forward, through `AgentSignalHandler.onAgentRegistered(serviceId)`. So `DuplicateRiskRule` and `GuardSettingsRule` look at new copies about 5 minutes after they start, even if the job isn't due before tomorrow ([§10.4](#104-evaluator-loop)).
 
 ```java
 /** Computes expected start times for one job (Strategy; created by ScheduleCalculatorFactory). */
@@ -270,7 +270,7 @@ CREATE TABLE service (
     id                  uuid         PRIMARY KEY,
     environment_id      uuid         NOT NULL REFERENCES environment (id),
     name                varchar(128) NOT NULL,
-    max_replicas_hint   integer,              -- from the Kubernetes watcher (Deployment or HPA)
+    max_replicas_hint   integer,              -- from the Kubernetes agent (Deployment or HPA)
     replicas_hint_at    timestamptz,
     created_at          timestamptz  NOT NULL,
     last_seen_at        timestamptz,
@@ -327,7 +327,7 @@ CREATE TABLE job (
     interval_ms                bigint,
     time_zone                  varchar(64)   NOT NULL,
     concurrency                varchar(16)   NOT NULL CHECK (concurrency IN ('SINGLE_EXPECTED', 'ALLOWED')),
-    single_run_guard           varchar(32),  -- SHEDLOCK, QUARTZ_CLUSTER, QUARTZ_NO_CONCURRENCY, K8S_CONTROLLER, DECLARED; null = none detected
+    single_run_guard           varchar(32),  -- SHEDLOCK, QUARTZ_CLUSTER, K8S_CONTROLLER, DECLARED; null = none detected
     guard_lock_name            varchar(256), -- ShedLock lock name
     guard_lock_at_most_ms      bigint,       -- ShedLock lockAtMostFor
     guard_lock_at_least_ms     bigint,       -- ShedLock lockAtLeastFor
@@ -360,11 +360,12 @@ CREATE TABLE job_activity (
     last_started_at              timestamptz,
     last_finished_at             timestamptz,
     last_outcome                 varchar(16),
-    last_scheduled_activity_at   timestamptz,  -- latest scheduled start or pause skip (never a manual run)
+    last_scheduled_activity_at   timestamptz,  -- latest scheduled start, or skip other than MISFIRED (never a manual run)
     consecutive_failures         integer       NOT NULL,
     consecutive_successes        integer       NOT NULL,
-    duplicate_windows            integer       NOT NULL,
-    single_windows               integer       NOT NULL,
+    alone_since                  timestamptz,  -- cron: the first clean run since the last double run, §10.3
+    rhythm_since                 timestamptz,  -- intervals: since when the next column is added up, §10.3
+    rhythm_ms                    bigint        NOT NULL,  -- for how long its instances have kept a rhythm since then, added together
     last_expected_checked_at     timestamptz   NOT NULL,  -- runs due up to this time are no longer checked
     next_check_at                timestamptz,
     reported_next_fire_at        timestamptz,  -- from the framework, when the connector knows it
@@ -386,7 +387,9 @@ CREATE TABLE agent_job_state (
     actual_paused      boolean,
     actual_schedule    varchar(128),  -- the override in force here; null = the job runs on its own schedule
     applied_state_seq  bigint,
-    last_started_at    timestamptz,  -- scheduled starts on this agent; used for duplicate detection
+    last_scheduled_due_at    timestamptz,  -- latest scheduled run of this job on this instance: when it was due (cron only), §10.3
+    last_scheduled_start_at  timestamptz,  -- when it started
+    last_scheduled_end_at    timestamptz,  -- when it ended
     last_run_id        uuid,         -- latest run of this job on this instance (any trigger)
     last_run_started_at timestamptz,
     last_finished_at   timestamptz,
@@ -663,6 +666,7 @@ What the server has to know about a job is in fields of its own:
 | What people can do with the job | `capabilities` |
 | When it's due | `schedule`, and `nextFireAt` if its scheduler can tell. An expression has to mean what its dialect says ([§10.5](#105-missed-runs)). If the scheduler reads it differently, the connector translates it. In Python's APScheduler, for example, weekday `0` is Monday |
 | Whether two runs at once are a problem, and what prevents them | `concurrency` and `singleRunGuard` |
+| Which runs of a cron job belong to the same due time, so a double run is noticed | `scheduledFor` in each `RUN_STARTED` ([§10.3](#103-double-runs)) |
 | Whether its runs go on when the instance stops | `connector.runsElsewhere` ([§6.1](#61-registration)) |
 
 The server does more for the names it knows in one place only: when it calculates due times. It knows how Kubernetes reads a cron expression, and what Spring, Quartz and Kubernetes do in the hour that comes twice when the clocks go back ([§10.5](#105-missed-runs)).
@@ -752,7 +756,7 @@ Same `instanceId` returns the same `agentId`. A schedule that the server can't r
 
 Instance attributes use OpenTelemetry resource attribute names, so the UI can show "billing-api · billing-api-7f9c-x2k4p on node-3" and build links to the same pod's traces and logs. At most 32 attributes, values up to 256 characters, all as strings. `host.name` is required; the rest are optional.
 
-`TARGETED_TRIGGER` means "run now" can be pinned to this instance and is guaranteed to run here. The Spring starter offers it. Clustered Quartz doesn't (any node may pick up the triggered job), and neither does the Kubernetes watcher (Kubernetes picks the pod).
+`TARGETED_TRIGGER` means "run now" can be pinned to this instance and is guaranteed to run here. The Spring starter offers it. Clustered Quartz doesn't (any node may pick up the triggered job), and neither does the Kubernetes agent (Kubernetes picks the pod).
 
 ### 6.2 Event batches
 
@@ -792,11 +796,11 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 
 | Event | Required fields | Notes |
 |---|---|---|
-| `RUN_STARTED` | `runId`, `jobKey`, `startedAt`, `trigger.type` | `trigger.commandId` for manual runs |
+| `RUN_STARTED` | `runId`, `jobKey`, `startedAt`, `trigger.type` | `trigger.commandId` for manual runs. `scheduledFor` says when a run of a cron job was due. Without it, a double run of that job isn't noticed ([§10.3](#103-double-runs)) |
 | `RUN_FINISHED` | `runId`, `jobKey`, `startedAt`, `finishedAt`, `durationMs`, `status` (`SUCCEEDED`, `FAILED` or `INTERRUPTED`) | `durationMs` comes from a monotonic clock. `endReason` for anything but success: `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT`, `SHUTDOWN`, `CANCELLED`. `executor` (OpenTelemetry attributes) when the run executed somewhere other than the agent, such as a CronJob's pod |
 | `RUN_SKIPPED` | `jobKey`, `occurredAt`, `reason` (`PAUSED`, `OVERLAP`, `MISFIRED`) | `MISFIRED` counts as a missed run, not activity |
 | `JOB_STATE` | `jobKey`, `appliedSeq` | Sent on change and every 10 minutes. `paused` and `schedule` say what's really in force. `schedule` is `null` unless it's another one than the job's own |
-| `SERVICE_TOPOLOGY` | `service`, `maxReplicas` | Kubernetes watcher only |
+| `SERVICE_TOPOLOGY` | `service`, `maxReplicas` | Kubernetes agent only |
 
 ### 6.3 Polls
 
@@ -1092,7 +1096,7 @@ stateDiagram-v2
 | `FAILED` | The job itself failed, or was killed by the platform | `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT` |
 | `INTERRUPTED` | Stopped from outside while healthy: the instance shut down, or someone cancelled the run | `SHUTDOWN`, `CANCELLED` |
 | `LOST` | No outcome known: the instance stopped reporting mid-run (crash, out-of-memory kill, network loss), the report of the run's end was lost, or a check-in never finished | `INSTANCE_SILENT`, `NO_REPORT` |
-| `SKIPPED` | Not run because the job was paused | |
+| `SKIPPED` | Never started: the job was paused (`PAUSED`), its previous run was still going (`OVERLAP`), or the scheduler missed its time (`MISFIRED`, which also raises `MISSED_RUN`). So far, skips are only counted, and none gets a row of its own ([§17](#17-open-items-for-the-specs)) | |
 
 A `RUN_FINISHED` that arrives before its `RUN_STARTED` creates the terminal row directly. A late `RUN_STARTED` never overwrites a terminal status. A late report on a `LOST` run replaces `LOST` with the real outcome. `FAILED_RUN` counts `FAILED` and `LOST` runs as failures; `INTERRUPTED` runs don't count, so deploys and cancels don't raise alerts.
 
@@ -1158,7 +1162,7 @@ stateDiagram-v2
 
 After that the instance is treated like one whose registration ran out ([§10.12](#1012-registering-again-outages-and-restores)), and a poll it left open can't claim a command any more ([§10.9](#109-command-claim-and-expiry)). Registering again makes it `ACTIVE`, clears `deregistered_at` and sets `registered_at` to now.
 
-A live instance that only sends a changed job list keeps its `registered_at`. The check for missed runs counts from it ([§10.5](#105-missed-runs)), so an app that changes its jobs all the time would otherwise never be reported.
+A live instance that only sends a changed job list keeps its `registered_at`. The checks for missed runs ([§10.5](#105-missed-runs)) and for missing locks ([§10.3](#103-double-runs)) count from it. Otherwise, an app that changes its jobs all the time would never be reported.
 
 ### 9.6 Job
 
@@ -1226,7 +1230,7 @@ handle(principal, request):
         JobLocks.lock(the jobs in the batch + the representatives of their work groups)              -- §10.14
         activity = the job_activity rows of the batch's jobs        -- read once they're locked
         acc = new RollupAccumulator()
-        inst = new InstanceAccumulator()                            -- per (agent, job): last run and counters
+        inst = new InstanceAccumulator()                            -- per (agent, job): last runs and counters
         reRegister = the agent's registration ran out               -- §10.12
         for each other event, in order:
             if a required field is missing or has an unknown value:
@@ -1241,8 +1245,8 @@ handle(principal, request):
                 if not isNew: next event                            -- a repeat changes nothing else
                 if job.frequencyClass == NORMAL: upsert run (status RUNNING, kept_because ALWAYS, log_wanted false)
                 update job_activity.last_started_at, and last_scheduled_activity_at when trigger is SCHEDULE
-                inst.started(agent, job, runId, startedAt)
-                if isKnownJob: detection.onRunStarted(signal)       -- §10.3, recovery of MISSED_RUN
+                if isKnownJob: detection.onRunStarted(signal)       -- §10.3, recovery of MISSED_RUN; signal includes what inst has so far
+                inst.started(agent, job, event)                     -- only now, so the rules still see the run before this one
             RUN_FINISHED:
                 open = DELETE FROM run_in_flight WHERE run_id = ? RETURNING *
                 isTooOld = it started before the oldest day kept    -- no row, no totals and no log, see below
@@ -1255,7 +1259,7 @@ handle(principal, request):
                     if choice.keepsLog: logsWanted.add(runId)
                     if previous == LOST: acc.moveFromLost(job, minute(startedAt), event)
                     else: acc.addRun(job, minute(startedAt), event)
-                inst.finished(agent, job, event)                    -- last status, end reason, counters
+                inst.finished(agent, job, open, event)              -- end, last status, end reason, counters. open says whether it was a scheduled run
                 update job_activity: last_finished_at, last_outcome, consecutive counters, observed_runs
                 if isKnownJob: detection.onRunFinished(signal)      -- failure, overrun recovery
             RUN_SKIPPED:
@@ -1285,7 +1289,7 @@ If the same batch arrives twice at the same moment, the second one waits here un
 
 `acc.moveFromLost` subtracts one from `lost` and adds the run to its real outcome in the same minute bucket, so a run reported late is counted once. Lost runs have no known duration, so they stay out of the histogram until a late report supplies one.
 
-Rollups count each run once: `NORMAL` runs through the run row's first terminal transition, `HIGH` runs through batch idempotency. A `HIGH` run that the server has already ended has a row as well, so a late report for it goes through that row and is moved, not counted again. In-app connectors never replay history. The Kubernetes watcher replays Jobs after a restart, but CronJobs are always `NORMAL` (their minimum period is one minute), so replays hit the run-row check.
+Rollups count each run once: `NORMAL` runs through the run row's first terminal transition, `HIGH` runs through batch idempotency. A `HIGH` run that the server has already ended has a row as well, so a late report for it goes through that row and is moved, not counted again. In-app connectors never replay history. The Kubernetes agent reports its Jobs again after a restart, but CronJobs are always `NORMAL` (their minimum period is one minute), so these repeats hit the run-row check.
 
 **Repeats, old runs and very long runs:**
 
@@ -1373,51 +1377,106 @@ decide(job, activity, finished) -> Choice(keepsRow, keepsLog, keptBecause):
 
 Jobplane detects double runs and never provides the lock that prevents them ([ADR-012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md)). Jobs with `concurrency = ALLOWED` are left out of every check below.
 
-**Detection (`DUPLICATE_RUN`).** Runs inside the ingest transaction for `RUN_STARTED` events with `trigger = SCHEDULE`. It counts the recent starts of the job, or of its whole work group when it has a work key:
+**Detection (`DUPLICATE_RUN`).** `DuplicateRunRule` looks at every `RUN_STARTED` with `trigger = SCHEDULE`, inside the ingest transaction. Two starts on two instances, one shortly after the other, don't prove a double run. With a working lock, the instances take turns, so that's normal for a job that runs often. What does prove one depends on the schedule:
+
+| Schedule | It's a double run when | The alert opens | It closes |
+|---|---|---|---|
+| Cron | Two instances ran the job for the same due time | At the second start | After three clean runs in a row that cover at least 5 minutes |
+| Interval | Two or more instances each keep a rhythm of their own. They share no due time, because each one counts from its own last run | After 5 minutes, or after 3 to 5 runs if that takes longer | After 5 minutes without a double run, or after 6 to 12 runs if that takes longer |
+
+**Cron jobs.** The connector says when each run was due (`scheduledFor`). Quartz and Kubernetes know it, and for `@Scheduled` the starter works it out ([§11.2](#112-spring-boot-starter)). The instance does this, not the server, because it knows the schedule that's in force there, even while a deploy is replacing an old one. A run without a due time isn't compared. The server keeps the latest due time of each instance, and compares a new one with those of the other instances and of the other cron jobs in the work group:
 
 ```sql
-UPDATE agent_job_state SET last_started_at = :startedAt WHERE agent_id = :agentId AND job_id = :jobId;
-SELECT count(*)
+SELECT s.job_id, s.last_scheduled_due_at
 FROM agent_job_state s
 JOIN job j     ON j.id = s.job_id
 JOIN service v ON v.id = j.service_id
-WHERE s.last_started_at >= :startedAt - make_interval(secs => :windowSeconds)
-  AND j.concurrency = 'SINGLE_EXPECTED'
-  AND ((:workKey IS NULL AND s.job_id = :jobId)
-    OR (j.work_key = :workKey AND v.environment_id = :environmentId));
+WHERE (s.agent_id, s.job_id) <> (:agentId, :jobId)
+  AND s.last_scheduled_due_at IS NOT NULL
+  AND j.schedule_kind = 'CRON' AND j.concurrency = 'SINGLE_EXPECTED'
+  AND (s.job_id = :jobId OR (j.work_key = :workKey AND v.environment_id = :environmentId));
 ```
 
-- **Window:** cron jobs use the grace period. Interval jobs use 0.8 × interval. A work group uses the largest window among its jobs.
-- **Count above 1:** cron jobs raise `DUPLICATE_RUN` at once. Interval jobs increment `duplicate_windows` and raise at 3.
-- **Count of 1:** reset `duplicate_windows` and increment `single_windows`. Clear at 3.
-- **Where the alert goes:** for a work group, on the group's representative job (earliest `first_seen_at`, then lowest ID), with the jobs and agents involved in its details, so one problem gives one alert.
-
-The batch has already locked the job and its group's representative ([§10.14](#1014-lock-order-and-deadlocks)). So starts of the same job, or of two jobs in one group, are counted one after the other, and neither misses the other. A pod that lost a ShedLock lock reports no start at all ([§11.2](#112-spring-boot-starter)), so a working lock never causes a false alarm.
-
-**Risk (`DUPLICATE_RISK`).** `DuplicateRiskRule` runs at registration (for every job of the registering service) and in the evaluator:
+Runs from the same batch that aren't saved yet count too.
 
 ```text
-risk(job):
-    copies   = ACTIVE agents with an agent_job_state row for the job
-    replicas = service.max_replicas_hint if updated within the last hour, else 0
-    jobRisk  = job.singleRunGuard == null and (copies >= 2 or replicas >= 2)
+cronStart(job, dueAt):
+    if another instance of this job has the same due time,
+       or another job of the work group has one less than half a period away:       -- the shorter period of the two
+        alone_since = null; return Raise(DUPLICATE_RUN)
+    if the start is reported late: alone_since = null; return NoChange             -- see below
+    if one of the others was due later: return NoChange
+    if alone_since is null: alone_since = dueAt; return NoChange
+    return dueAt - alone_since >= max(5 min, 2 × period) ? Clear(DUPLICATE_RUN) : NoChange      -- the longest period in the work group
+```
+
+**Interval jobs.** The rule adds up for how long each instance keeps its rhythm, which means that it doesn't leave out a turn. With a working lock, a copy that doesn't get the lock leaves out its turn, so all copies together keep one rhythm at most. Without a lock, each copy keeps its own:
+
+```text
+intervalStart(job, instance, startedAt):
+    if the start is reported late: rhythm_since = null; return NoChange            -- see below
+    if rhythm_since is null: rhythm_since = startedAt; rhythm_ms = 0; return NoChange
+    last    = this instance's last scheduled run of the job
+    turn    = FIXED_DELAY ? last.end + interval : the later of last.start + interval and last.end
+    cycle   = last exists and startedAt <= turn + interval / 2 ? startedAt - last.start : 0     -- 0: it left out a turn
+    rhythm_ms += the part of the cycle that lies after rhythm_since
+    passed  = startedAt - rhythm_since
+    longest = the longer of cycle and interval
+    if passed < max(5 min, 3 × longest): return NoChange
+    copies  = rhythm_ms / passed                                                   -- how many kept a rhythm at the same time
+    if copies <= 1.5 and passed < 6 × longest: return NoChange                     -- closing takes longer, so a deploy doesn't do it
+    rhythm_since = startedAt; rhythm_ms = 0
+    return copies > 1.5 ? Raise(DUPLICATE_RUN) : copies < 1.2 ? Clear(DUPLICATE_RUN) : NoChange
+```
+
+- **One copy alone never raises it,** however irregular its runs are, because its cycles can't add up to more than the time that has passed. A deploy doesn't raise it either, as long as the old and the new copy overlap for less than 2 minutes.
+- **Runs that someone starts by hand** don't count, and don't disturb the rhythm: `last` is the last *scheduled* run.
+- **A late report says nothing about the other instances,** because theirs may still be on the way. So the count begins anew after an outage. *Late* means more than 30 s after the start, by the instance's own clock (`now + clock_skew_ms - startedAt`). For a cron job, the same due time still proves a double run.
+- **A deploy can cause a real double run,** even if the app has only one copy: if a cron job is due while the old and the new copy run side by side, both start it. Jobplane reports that, because it did happen. A lock prevents it.
+- **Work groups:** the representative job (earliest `first_seen_at`, then lowest ID) keeps the count for the whole group and gets the alert, with the jobs and agents involved in its details. So one problem gives one alert. A cron job and an interval job in one group aren't compared, because they have no rhythm in common. The warning below covers them.
+- **Jobs without a schedule** ([§10.5](#105-missed-runs)) aren't compared either.
+
+The batch has already locked the job and its group's representative ([§10.14](#1014-lock-order-and-deadlocks)). So starts of the same job, or of two jobs in one group, are handled one after the other, and neither misses the other. A copy that doesn't get the ShedLock lock reports no start at all ([§11.2](#112-spring-boot-starter)), so a working lock never causes a false alarm.
+
+**How sure this is:** the rule was simulated in 116 situations, such as deploys, crashes, late starts, runs by hand, clocks that differ, and an outage of Jobplane. It raised no alert for a job with a working lock, and found every double run except those between a cron job and an interval job of one group. If the runs of a job without a lock take 1 minute one time and 10 the next, its alert can close and open again. None of this has been tried with real apps yet.
+
+**Risk (`DUPLICATE_RISK`).** `DuplicateRiskRule` warns before the first double run, whenever there's time for that. It's one of the evaluator's rules ([§10.4](#104-evaluator-loop)):
+
+```text
+atRisk(job, agents):
+    copies    = how many of these agents have the job                              -- an agent_job_state row
+    replicas  = service.max_replicas_hint if updated within the last hour, else 0
+    jobRisk   = job.singleRunGuard == null and (copies >= 2 or replicas >= 2)
     groupRisk = job.workKey != null and job is its group's representative
-                and (jobs in the group with at least one ACTIVE agent) >= 2
+                and (jobs in the group that at least one of these agents has) >= 2
                 and not (every such job reports SHEDLOCK with the same guard_lock_name)
-    return (jobRisk or groupRisk) ? Raise(DUPLICATE_RISK, copies, replicas, group) : Clear
+    return jobRisk or groupRisk
+
+steady = ACTIVE agents that registered at least 5 minutes ago
+recent = agents that were heard from in the last 5 minutes, even if they have signed off since
+return atRisk(job, steady) ? Raise(DUPLICATE_RISK, copies, replicas, group)
+     : atRisk(job, recent) ? NoChange                                              -- a deploy may be going on
+     : Clear(DUPLICATE_RISK)
 ```
 
-Because registration runs the rule, a nightly job registered by three copies with no lock is flagged within seconds of startup, long before 02:00. Registrations of one service run one after another ([§10.14](#1014-lock-order-and-deadlocks)), so copies that start in the same second still see each other.
+- **Why 5 minutes:** in a rolling deploy, the old and the new copy run side by side for a moment, even if the app only ever has one. Without the wait, every deploy of such an app would raise a warning.
+- **When it comes:** a registration brings the next check of its jobs forward ([§10.4](#104-evaluator-loop)). So a nightly job that three copies registered without a lock is flagged about 5 minutes after they start, long before 02:00. A job that runs more often can have its first double run before that. Then `DUPLICATE_RUN` comes first.
+- **What doesn't count as a guard:** Quartz's `@DisallowConcurrentExecution` without a clustered job store. It works only inside one copy, and the warning says so ([§11.2](#112-spring-boot-starter)).
 
-**Lock settings (`GUARD_MISCONFIGURED`).** `GuardSettingsRule` runs at registration and nightly after `DurationLearner`, for jobs whose guard is `SHEDLOCK`:
+**Lock settings (`GUARD_MISCONFIGURED`).** `GuardSettingsRule` is one of the evaluator's rules too, for jobs whose guard is `SHEDLOCK`. It uses the same two groups of agents:
 
 ```text
-skews   = clock_skew_ms of ACTIVE agents reporting the job
-gap     = size(skews) >= 2 ? max(skews) - min(skews) : 0
-runtime = job.maxDurationSeconds * 1000, else activity.learnedP95Ms, else unknown
-leastTooShort = size(skews) >= 2 and job.guardLockAtLeastMs < gap + 1000
-mostTooShort  = runtime known and job.guardLockAtMostMs < runtime
-return (leastTooShort or mostTooShort) ? Raise(GUARD_MISCONFIGURED, gap, runtime, lock settings) : Clear
+tooShort(job, agents):
+    skews   = clock_skew_ms of those of these agents that have the job
+    gap     = size(skews) >= 2 ? max(skews) - min(skews) : 0
+    runtime = job.maxDurationSeconds * 1000, else activity.learnedP95Ms, else unknown
+    leastTooShort = size(skews) >= 2 and job.guardLockAtLeastMs < gap + 1000
+    mostTooShort  = runtime known and job.guardLockAtMostMs < runtime
+    return leastTooShort or mostTooShort
+
+return tooShort(job, steady) ? Raise(GUARD_MISCONFIGURED, gap, runtime, lock settings)
+     : tooShort(job, recent) ? NoChange
+     : Clear(GUARD_MISCONFIGURED)
 ```
 
 - `leastTooShort`: a fast job releases the lock before a copy with a slower clock reaches the same fire time, so both run.
@@ -1457,9 +1516,11 @@ For each claimed job, in the same short transaction:
 1. Skip the job in two cases. Both look only at the group of instances that reports it (`reported_by`): the copies of the app, or for a CronJob the Kubernetes agents ([§10.7](#107-agent-liveness-and-silent-services)). Check-in jobs are never skipped, because they don't need an instance.
    - **The service has such instances, but none is live.** Either `SERVICE_SILENT` covers the job, or that's decided within about 2 minutes.
    - **Others are live, but the last one that had this job signed off less than 2 minutes ago.** That's a deploy that stops the old copy before it starts the new one. The job is checked again when the 2 minutes are up.
-2. Run the time-driven rules (`MissedRunRule`, `DuplicateRiskRule`).
+2. Run the time-driven rules (`MissedRunRule`, `DuplicateRiskRule`, `GuardSettingsRule`).
 3. Pass each outcome to `FindingTransitionService`.
-4. Write the new `next_check_at`.
+4. Write the new `next_check_at`: the earliest time that one of the rules asks for, and a day from now at the latest. For `MissedRunRule`, that's in [§10.5](#105-missed-runs). The other two ask for the moment when the next copy will have been there for 5 minutes, and for 5 minutes from now while one of their findings is open.
+
+**A registration brings the next check forward.** `AgentSignalHandler.onAgentRegistered` sets `next_check_at` to 5 minutes from now, unless it's earlier already. It does so for every job of the service that hasn't been removed, and for the representatives of their work groups.
 
 The loop repeats while full batches come back, for at most 2 s per tick. Replicas never see the same job twice in one pass. Each tick that finishes sets `jobplane.evaluator.last_success` ([§14](#14-observability)).
 
@@ -1543,7 +1604,7 @@ Linux cron's reading is the stricter one, so it's the safer one for a scheduler 
 
 - **One search finds the last due time.** No class can say reliably when a job was last due, only when it's due next. So `CronScheduleCalculator` does a binary search through the time since the last check. If nothing was due, one question is enough. After a week without checks, it's about 20, which takes less than a millisecond.
 - **A wrong answer doesn't stop the checks.** Around a clock change, a library can answer with a time that isn't later than the question, or with none at all. Spring does so on Lord Howe Island ([report](https://github.com/spring-projects/spring-framework/issues/37689)), and Quartz 2.5.2 makes a similar mistake ([report](https://github.com/quartz-scheduler/quartz/issues/1138)). The calculator then asks again from an hour later, up to three times.
-- **Some schedules can't be worked out,** such as `@every`, `@reboot` or a random time (`~`). Such a job is stored with `schedule.kind = NONE` and a warning. Its runs are recorded, but a missing one isn't noticed.
+- **Some schedules can't be worked out,** such as `@every`, `@reboot` or a random time (`~`). Such a job is stored with `schedule.kind = NONE` and a warning. Its runs are recorded, but neither a missing nor a double one is noticed.
 - **A new schedule that someone enters** is read by the same classes. If it can't be read, or is never due, the answer is `422 INVALID_SCHEDULE`.
 
 **When the clocks go back, one hour comes twice.** Schedulers treat that hour differently:
@@ -1605,7 +1666,7 @@ The update runs in `catalog`, which owns the `agent` table, and returns the newl
 - **Pinned commands** for an instance that's no longer active expire in `control`'s own sweep ([§10.9](#109-command-claim-and-expiry)).
 - **Gone:** an agent becomes `GONE` at once when it signs off, or after 24 hours of silence ([§9.5](#95-instance)). Gone agents (and their `agent_job_state` and `ingest_batch` rows) are deleted after `retention.gone-agents` (7 days); run rows keep their `agent_id` and `host`, so history still names the instance.
 - **Silent service:** a service can have two groups of instances, which fail independently: the copies of its app, which run their jobs themselves, and the instances that watch jobs from outside (`runsElsewhere`), such as the Kubernetes agents for its CronJobs. Each group answers for the jobs it reports (`reported_by`). It's silent when none of its instances is `ACTIVE`, the latest sign-off among them is more than 2 minutes old, and at least one of its jobs hasn't been removed ([§9.6](#96-job)). Check-in jobs belong to neither. The scanner then sets `app_silent_since` or `watchers_silent_since` in `service_activity`, and raises `SERVICE_SILENT`, in a transaction of its own. A service has one such alert at most, and its text says which group is silent.
-- **Recovery:** a silent instance becomes `ACTIVE` only by registering again ([§10.12](#1012-registering-again-outages-and-restores)). If its group was silent, `AgentSignalHandler.onAgentRegistered` ends that silence, and sets `last_expected_checked_at = now` and `next_check_at = now + grace` for the group's jobs, so the gap doesn't raise stale missed-run alerts. The finding clears when neither group is silent any more.
+- **Recovery:** a silent instance becomes `ACTIVE` only by registering again ([§10.12](#1012-registering-again-outages-and-restores)). If its group was silent, `AgentSignalHandler.onAgentRegistered` ends that silence, and sets `last_expected_checked_at = now` and `next_check_at = now + grace` for the group's jobs, or 5 minutes from now if that's earlier. So the gap doesn't raise stale missed-run alerts. The finding clears when neither group is silent any more.
 - **Two clusters:** if a service has CronJobs in two clusters of one environment, both Kubernetes agents belong to one group. When only one of them is down, its CronJobs raise `MISSED_RUN` instead of one `SERVICE_SILENT`. An environment for each cluster avoids that.
 - **Heartbeat writes:** polls update `last_seen_at` at most once every 15 s per agent.
 
@@ -1802,7 +1863,7 @@ Only then does a save write the rest: runs, totals, instance states, commands an
 |---|---|---|---|
 | Event batch ([§10.1](#101-event-batch-ingest)) | Those in its `SERVICE_TOPOLOGY` events | — | Every job it reports on, and the representative of each work group they belong to |
 | Check-in ([§6.5](#65-check-ins)) | Its service, if it's new | — | Its job |
-| Registration ([§6.1](#61-registration)) | Those it names, and those it had before | The instance | All jobs of those services |
+| Registration ([§6.1](#61-registration)) | Those it names, and those it had before | The instance | All jobs of those services, and the representatives of their work groups |
 | Sign-off ([§9.5](#95-instance)) | — | The instance | The jobs of the runs it ends |
 | Liveness scan ([§10.7](#107-agent-liveness-and-silent-services)) | — | Up to 50 that went silent | The jobs of the runs it ends |
 | Overrun scan ([§10.6](#106-overruns-and-lost-runs)) | — | — | One |
@@ -1985,14 +2046,14 @@ Host-app safety rules: no blocking on job threads, bounded memory, two daemon th
 | `ScheduledJobProcessor` | Subclass of Spring's own `ScheduledAnnotationBeanPostProcessor`, which finds the `@Scheduled` methods and hands them to the scheduler. It overrides `processScheduled`, which is the same in Spring Framework 5.3 to 7.1. For each method, it records the job and lets Spring run it through a proxy (see below). Placeholders (`${…}`) and durations are resolved the way Spring does it, and a job that's switched off (cron `-`) isn't recorded. When a bean is destroyed or the app starts to shut down, it also stops the jobs that run through a proxy of that bean |
 | `ScheduledJobProcessorRegistrar` | `BeanDefinitionRegistryPostProcessor` that puts this subclass in the place of Spring's class, under the same bean name and with the same settings. It does nothing where scheduling is off, so an instance that runs no jobs doesn't report any. If the app has put in a version of its own, that one stays, and the connector logs a warning that it can't see the `@Scheduled` jobs |
 | `ScheduledJobProxyFactory` | Builds the proxy that the scheduler calls, or says why it can't (see below) |
-| `SpringScheduledJobSource` | `JobSource` for `@Scheduled`. Computes `nextFireAt` with Spring's own `CronExpression`, so daylight-saving behaviour matches the real scheduler. For a job with an interval, `nextFireAt` is its first run, as long as that's still ahead (`initialDelay`). A method with several schedules, or one that's meant to run only once, is registered without a schedule ([§17](#17-open-items-for-the-specs)). Capabilities: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` (a manual run always executes in the JVM that claimed it) |
+| `SpringScheduledJobSource` | `JobSource` for `@Scheduled`. Computes `nextFireAt` with Spring's own `CronExpression`, so daylight-saving behaviour matches the real scheduler. It also works out when each scheduled run of a cron job was due (`scheduledFor`): the last due time up to half a second after the start, because a scheduler can wake up a little early. For a job with an interval, `nextFireAt` is its first run, as long as that's still ahead (`initialDelay`). A method with several schedules, or one that's meant to run only once, is registered without a schedule ([§17](#17-open-items-for-the-specs)). Capabilities: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` (a manual run always executes in the JVM that claimed it) |
 | `ScheduledJobInterceptor` | The last step before the job's method, inside everything else that's wrapped around it. When the job is paused (and this is not a manual run), it emits `RUN_SKIPPED` and returns without calling the method. Otherwise it starts a run, sets MDC (`jobplane.runId`, `jobplane.jobKey`), proceeds, reports the outcome and rethrows the original exception unchanged. Once the application context has started closing, a run that ends with an exception is reported as `INTERRUPTED` (`SHUTDOWN`) instead of `FAILED`, because the shutdown most likely caused it |
 | `RunTraceId` | Reads the trace ID once, when a run starts: `traceId` from the MDC, where Micrometer Tracing and Spring Cloud Sleuth put it, or otherwise OpenTelemetry's `Span.current()`, if the app has that API. The second way covers apps that run with the OpenTelemetry Java agent, because the agent adds its ID only to log lines. If there's neither, the run is reported without one, and the UI shows no link. Used by the interceptor and by the Quartz listener |
 | `ManualTriggerExecutor` | Single thread (`jobplane-manual-trigger`), created on the first run-now command, with a queue of 10. Calls the job through a proxy that's built for this one command, so its interceptor knows the command ID and records the run as `MANUAL`. That also works for an `@Async` job, which runs on another thread. If the call comes back without a run (for an `@Async` job: if none has started within 10 s), the job's own lock was taken, and the command is rejected with that reason. It's also rejected when the queue is full, or when a run of the same `SINGLE_EXPECTED` job is already in progress in this JVM. The server has already refused the command if any other copy was running it ([§10.3](#103-double-runs)) |
 | `QuartzJobSource` | Discovers jobs and triggers (`CronTrigger` maps to `QUARTZ` dialect, `SimpleTrigger` to `FIXED_RATE`). Uses Quartz's own `getNextFireTime()`. Pause and resume use `pauseJob` and `resumeJob`. Trigger uses `triggerJob` with `jobplane.commandId` in the `JobDataMap`. Reschedule is offered only for jobs with exactly one `CronTrigger`. `TARGETED_TRIGGER` is offered only when the scheduler isn't clustered, because a clustered scheduler may run a triggered job on any node |
-| `JobplaneQuartzListener` | `JobListener` and `TriggerListener`: `jobToBeExecuted` maps to `RUN_STARTED`, `jobWasExecuted` to `RUN_FINISHED`, `triggerMisfired` to `RUN_SKIPPED` with reason `MISFIRED` |
+| `JobplaneQuartzListener` | `JobListener` and `TriggerListener`: `jobToBeExecuted` maps to `RUN_STARTED`, `jobWasExecuted` to `RUN_FINISHED`, `triggerMisfired` to `RUN_SKIPPED` with reason `MISFIRED`. `scheduledFor` is Quartz's `getScheduledFireTime()`. When a clustered Quartz repeats a run that a crash cut off (`isRecovering()`), it's left out: the repeat has the due time of the first try, and would look like a double run |
 | `JobplaneLogbackAppender` | Attached to the root logger at startup. Captures lines whose MDC holds `jobplane.runId`. Child threads don't inherit MDC, so their lines aren't captured (documented) |
-| `GuardDetector` | Detects ShedLock's `@SchedulerLock` by class name (no compile dependency) and reads its `name`, `lockAtMostFor` and `lockAtLeastFor`, resolving placeholders and falling back to the defaults set in `@EnableSchedulerLock`. Also detects clustered Quartz, `@DisallowConcurrentExecution`, and `@JobplaneJob(singleRunGuard = …)` |
+| `GuardDetector` | Detects ShedLock's `@SchedulerLock` by class name (no compile dependency) and reads its `name`, `lockAtMostFor` and `lockAtLeastFor`, resolving placeholders and falling back to the defaults set in `@EnableSchedulerLock`. Also detects Quartz with a clustered job store (`Scheduler.getMetaData().isJobStoreClustered()`) and `@JobplaneJob(singleRunGuard = …)`. `@DisallowConcurrentExecution` doesn't count. It keeps a job from overlapping with itself, but without a clustered store, each copy knows only its own runs. That's how Quartz works by default in Spring Boot (`spring.quartz.job-store-type: memory`) |
 | `@JobplaneJob` | Optional metadata: `key`, `displayName`, `owner`, `concurrency`, `workKey`, `graceSeconds`, `maxDurationSeconds`, `singleRunGuard` |
 | `JobplaneHealthIndicator` | Always reports `UP` with details from `ConnectorStats` (connected, buffer size, dropped events). Monitoring must never fail the app's health check. Two small variants: one for the Spring Boot 2.7 and 3.x health API (`org.springframework.boot.actuate.health`), one for Spring Boot 4 (`org.springframework.boot.health.contributor`), each selected by class name |
 
@@ -2025,7 +2086,7 @@ Tasks that an app schedules in code, without `@Scheduled`, aren't found at all.
 | Leadership | fabric8 `LeaderElector` with a `LeaseLock` named `jobplane-agent` (15 s lease, 10 s renew). Only the leader runs informers and the connector. A replica that loses leadership deregisters and exits, and Kubernetes restarts it |
 | Registering | Says `runsElsewhere` and sends no `openRuns`, because its runs are pods ([§6.1](#61-registration)). When it has to register again, it then reports the Jobs it can see, oldest first, as it does after a restart. It leaves out starts and ends that are more than 7 days old, because the server would turn them down ([§6](#6-connector-protocol-contract)). Reports the server already has change nothing ([§10.1](#101-event-batch-ingest)). It also registers again when a CronJob was added, changed or deleted. It reads the list only once its informers have synced, so a restart never reports half a list |
 | Job mapping | `jobKey = <namespace>/<name>`. `sourceType = KUBERNETES_CRONJOB`, so the server reads the schedule as Kubernetes does ([§10.5](#105-missed-runs)). Schedule uses the `UNIX` dialect with `spec.timeZone`, or the configured cluster default (usually UTC). `concurrencyPolicy: Allow` maps to `ALLOWED`; `Forbid` and `Replace` map to `SINGLE_EXPECTED`. Guard is `K8S_CONTROLLER`. Owner comes from `jobplane.io/owner`, work key from `jobplane.io/work-key` |
-| Run mapping | `runId` = Job UID. `startedAt` = `status.startTime`. Finished on the `Complete` or `Failed` condition. `scheduledFor` comes from the `batch.kubernetes.io/cronjob-scheduled-timestamp` annotation, or from the Job name suffix (scheduled time in minutes since epoch). `MANUAL` when annotated `cronjob.kubernetes.io/instantiate: manual`. `executor` is the pod and node that ran it (`k8s.pod.name`, `k8s.node.name`), so the run page names the real machine, not the watcher. Exit code and end reason from the last pod's termination (`OOMKilled` maps to `OOM_KILLED`, `Evicted` to `EVICTED`, a non-zero exit to `EXIT_CODE`) or the Job's condition (`DeadlineExceeded` to `DEADLINE_EXCEEDED`, `BackoffLimitExceeded` to `BACKOFF_LIMIT`). A Job that's deleted while it runs, by a cancel command, by hand or together with its CronJob, ends as `INTERRUPTED` (`CANCELLED`) |
+| Run mapping | `runId` = Job UID. `startedAt` = `status.startTime`. Finished on the `Complete` or `Failed` condition. `scheduledFor` comes from the `batch.kubernetes.io/cronjob-scheduled-timestamp` annotation, or from the Job name suffix (scheduled time in minutes since epoch). `MANUAL` when annotated `cronjob.kubernetes.io/instantiate: manual`. `executor` is the pod and node that ran it (`k8s.pod.name`, `k8s.node.name`), so the run page names the real machine, not the agent's. Exit code and end reason from the last pod's termination (`OOMKilled` maps to `OOM_KILLED`, `Evicted` to `EVICTED`, a non-zero exit to `EXIT_CODE`) or the Job's condition (`DeadlineExceeded` to `DEADLINE_EXCEEDED`, `BackoffLimitExceeded` to `BACKOFF_LIMIT`). A Job that's deleted while it runs, by a cancel command, by hand or together with its CronJob, ends as `INTERRUPTED` (`CANCELLED`) |
 | Logs | On failure, the last 400 lines (64 KB cap) of the failed pod's main container, with secrets removed. The agent reads them at once, because the pod may soon be gone, and uploads them only if the server wants them. With `jobplane.logs.capture=NONE`, the agent reads no logs, and the chart leaves out the right to |
 | Pause, resume | JSON merge patch `{"spec":{"suspend":true}}` and `false` |
 | Reschedule | JSON merge patch of `spec.schedule`. The agent doesn't check the schedule itself: the server has already done that (`422 INVALID_SCHEDULE`), and the Kubernetes API refuses one it can't read |
@@ -2445,10 +2506,10 @@ The chart sets these from its values, and gives the agent only the rights that t
 | Level | What | How |
 |---|---|---|
 | Unit | Rules (including double-run risk and lock settings at their boundaries, and missed runs after a pause, a new schedule and a late first run), calculators, sampling, redactor, token codec, cipher (also with several keys, and with one missing), URL validator, protocol validation, and the rules for migration files ([§16.3](#163-updating-the-database)) | JUnit, Mockito, AssertJ. No Spring context |
-| Property-based | Calculator invariants (nothing is due between `lastExpectedBetween(a, b)` and `b`, and `nextExpectedAfter(t) > t`), histogram merge associativity, sampling always picks the first failures of a window and never more than its limits | JUnit's `@ParameterizedTest` with a few thousand random inputs. The seed is fixed, so every run gets the same inputs, and a failure can be repeated |
+| Property-based | Calculator invariants (nothing is due between `lastExpectedBetween(a, b)` and `b`, and `nextExpectedAfter(t) > t`), histogram merge associativity, sampling always picks the first failures of a window and never more than its limits. Copies that take turns with a lock never raise `DUPLICATE_RUN`, and copies without one always do, whatever their offsets, delays, deploys, clocks, runs by hand and late reports ([§10.3](#103-double-runs)) | JUnit's `@ParameterizedTest` with a few thousand random inputs. The seed is fixed, so every run gets the same inputs, and a failure can be repeated |
 | Characterization | Two years of due times in four time zones: `America/New_York`, `Europe/London`, `Australia/Lord_Howe` (its clocks change by 30 minutes) and `Asia/Kathmandu` (+05:45). The search for the last due time has to agree with going from one time to the next. `UnixCronTimes` has to agree with a check of every single minute, and with Kubernetes' own library, except on Lord Howe Island ([ADR-015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md)). A simulated job that runs on time never raises a `MISSED_RUN`, and one that leaves out a run raises exactly one. The same goes for a script that runs twice, only the first time or only the second time in the hour that comes twice | The real classes of Spring and Quartz. The times of Kubernetes are generated once with robfig/cron, the library in its CronJob controller, and committed |
 | Integration | Repositories (upserts, `SKIP LOCKED` claims and desired-state changes with two concurrent transactions, two event batches that name the same jobs in opposite order, an event batch and a registration for the same jobs at the same moment, a provoked deadlock that the retry gets past, a webhook whose name leads to an internal address only on the second lookup, partition routing, retention deletes including an alert with delivery records), controllers with security, an audit entry from every endpoint that changes something ([§10.13](#1013-audit-trail)), every endpoint of `/api/v1` called by five callers with different roles, a server that doesn't start because one has no permission check ([§12.3](#123-authorization)), a `PATCH` that leaves a field out and one that sends `null` ([§7](#7-management-api-contract)), long-poll wake-up across two server contexts sharing one database, 50 polls that wait at the same time without holding a database connection, `SHOW` for the three PostgreSQL timeouts in [§10.15](#1015-database-time-limits), and a new server whose `/actuator/prometheus` lists every counter at 0 ([§14](#14-observability)) | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
-| Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, a run's end that the server turns down (counted, and the connector registers again), an app without Micrometer, the trace ID from the MDC and from OpenTelemetry, ShedLock guard and lock settings reported, a copy that loses the ShedLock lock reports nothing (both ShedLock modes), run now on an `@Async` job, an `http://` address that's refused, and a server whose certificate is trusted only with `ca-file`. Each kind of job in [§11.2](#112-spring-boot-starter) also runs in an app without the starter, and both apps have to behave the same: they start, the job does its work, and nothing runs after the shutdown | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
+| Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, a run's end that the server turns down (counted, and the connector registers again), an app without Micrometer, the trace ID from the MDC and from OpenTelemetry, ShedLock guard and lock settings reported, clustered Quartz reported as a guard, but not `@DisallowConcurrentExecution` with Quartz's in-memory store, a run that Quartz repeats after a crash is sent without its due time, a copy that loses the ShedLock lock reports nothing (both ShedLock modes), run now on an `@Async` job, an `http://` address that's refused, and a server whose certificate is trusted only with `ca-file`. Each kind of job in [§11.2](#112-spring-boot-starter) also runs in an app without the starter, and both apps have to behave the same: they start, the job does its work, and nothing runs after the shutdown | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
 | Kubernetes agent | Informers, mapping, suspend, trigger, `AlreadyExists`, read-only mode, no `TRIGGER` outside the run-now namespaces, a CronJob deleted while the agent runs, a schedule that someone else changes while an override is active | fabric8 `KubernetesMockServer` (CRUD mode). Nightly CI end-to-end on kind, which also tests the admission policy, because the mock server ignores it |
 | End-to-end flows | Each flow below, happy path and primary failure path | Server + local PostgreSQL + demo Spring app + fake webhook receiver |
 | UI | Login, job list, pause, run now. Nothing on any screen is blocked by the content security policy ([§12.1](#121-filter-chains)), so a new version of a library can't break a chart unnoticed | Playwright against the Compose stack in CI, in Chromium, Firefox and WebKit (Safari's engine). It always brings their newest versions, so the oldest ones that the UI supports aren't tested |
@@ -2478,8 +2539,8 @@ End-to-end business flows:
 | Graceful shutdown mid-run | The run becomes `INTERRUPTED` (`SHUTDOWN`), the instance goes straight to `GONE`, and there's no alert | Late report on a `LOST` run: status replaced, summary counts moved, not doubled |
 | A service's only instance restarts | Back after 60 s: no alert, not even for a job that runs every 5 s, and a waiting "run now" goes to the new instance | Not back after 2 minutes: one `SERVICE_SILENT` and no `MISSED_RUN`. A cron run that was due in the gap: `MISSED_RUN`, because nothing ran it |
 | Instances view | Three instances listed with what each is running, its last outcome and its counts | Gone instance older than 7 days no longer listed; its runs still name it |
-| Duplicate run | Two instances without a guard raise `DUPLICATE_RUN` | `concurrency = ALLOWED`: no alert |
-| Double-run risk | Two instances of a run-once job without a lock raise `DUPLICATE_RISK` at registration, before the first fire | ShedLock detected: no warning |
+| Duplicate run | Two instances without a guard raise one `DUPLICATE_RUN`: for a cron job at once, for a job that runs every 10 s after about 5 minutes | `concurrency = ALLOWED`: no alert. Neither for two instances that take turns with a lock, even if the job runs every minute |
+| Double-run risk | Two instances of a nightly job without a lock raise `DUPLICATE_RISK` about 5 minutes after they start. So do two with Quartz's `@DisallowConcurrentExecution` and its in-memory store | ShedLock or clustered Quartz detected: no warning. A rolling deploy of an app with one copy: none either |
 | Lock settings | `lockAtLeastFor` shorter than the measured clock gap raises `GUARD_MISCONFIGURED` | Settings that cover the gap and the job's runtime: no finding |
 | Work group | Two services sharing a work key: `DUPLICATE_RISK` while both are active, one `DUPLICATE_RUN` on the representative job when both run | Both use the same ShedLock lock name: no risk warning |
 | Run now while running | `409 RUN_IN_PROGRESS` while another instance runs a run-once job | `concurrency = ALLOWED`: command accepted |
@@ -2494,7 +2555,7 @@ End-to-end business flows:
 | Kubernetes control | Suspend, reschedule and cancel, and run now in a namespace that allows it; undoing a pause or a reschedule still works after the agent restarted. A schedule that Git changed in the meantime stays | Run now in any other namespace: `409 CAPABILITY_NOT_SUPPORTED`. With the agent's own identity, Kubernetes refuses to change a CronJob's container or owner, and to delete a Job that no CronJob owns. `AlreadyExists` treated as success; read-only mode offers no controls |
 | First install with CronJobs | The runs of the last week fill the history and raise no alert. The next run that fails does | A run that ended three weeks ago, sent anyway: `TIMESTAMP_OUT_OF_RANGE`, and the rest of its batch is stored |
 | Server off for ten days | The missing daily partitions exist before the server is ready, and what connectors kept from the last week is stored | The Kubernetes agent restarts and reports the same Jobs again: nothing is counted twice, and no alert opens or closes |
-| Kubernetes failures | An out-of-memory pod ends the run as `FAILED` (`OOM_KILLED`) with the pod and node recorded | Watcher silent, or handing over to its standby: its runs stay in flight, report their real outcome later, and can still be cancelled |
+| Kubernetes failures | An out-of-memory pod ends the run as `FAILED` (`OOM_KILLED`) with the pod and node recorded | The Kubernetes agent is silent, or hands over to its standby: its runs stay in flight, report their real outcome later, and can still be cancelled |
 | Identity provider down | A replica starts. Connectors, people who are signed in and a valid JWT keep working, the JWT also after a key refresh has failed | A replica that started during the outage answers a JWT with `503`. A new sign-in shows an error, and works once the provider is back, without a restart |
 | Access control | Operator triggers a run. An admin of staging gives someone a role there. An auditor of production reads the audit trail, and also sees the roles given for all environments | Viewer gets 403; production logs need `OPERATOR` or `ADMIN`. A job in an environment where the caller has no role: `404`, as if it didn't exist. The admin of staging can't give anyone a role in production or in all environments, and can't add a channel. The auditor can't change anything |
 | A script with a JWT | `GET /me` shows its `sub`. Once that has a role, the script pauses a job, and the audit trail names it | A JWT that was made for another app, or an ID token: `401`. No role yet: `403`. No audience configured: `401` for every JWT |
@@ -2676,4 +2737,4 @@ There are no sticky sessions. During an upgrade, one request of a page can reach
 10. Quartz with a database job store keeps pauses and schedule changes in its own tables. After a restart, the connector needs a way to recognise the ones it made, as the Kubernetes agent does.
 11. Which value wins when a job setting is given in the code (`@JobplaneJob`) and also changed in the UI. If the code wins, the next deploy silently undoes the change.
 12. Whether a skipped run gets a row of its own. `run.status` allows `SKIPPED`, but a `RUN_SKIPPED` event has no run ID, so skips are only counted in the summaries.
-13. Jobs whose schedule doesn't fit into one expression: a method with several `@Scheduled` annotations, or a Quartz job with several triggers, a calendar that leaves out holidays, or a start or end date. Until that's decided, they're registered without a schedule: their runs are recorded, but a missing one isn't noticed.
+13. Jobs whose schedule doesn't fit into one expression: a method with several `@Scheduled` annotations, or a Quartz job with several triggers, a calendar that leaves out holidays, or a start or end date. Until that's decided, they're registered without a schedule: their runs are recorded, but neither a missing nor a double one is noticed.
