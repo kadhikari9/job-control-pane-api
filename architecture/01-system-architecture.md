@@ -2418,19 +2418,94 @@ Read it left to right. The boxes with a thick border run the new version. At eve
 
 ## 13. Security & Compliance Summary
 
-| Area | Control |
+> **In short:** Jobplane can pause and start production jobs, so every request passes several checks, and every change is recorded. You run it yourself, so your data stays with you. That also means part of the protection is yours: the firewall, encrypted disks, backups and the rules for signing in. This section shows who takes care of what, and what you can show an auditor.
+
+**Key points**
+
+- **Nobody acts without a role.** People sign in through your identity provider, and a role decides what they may do in each environment.
+- **Nobody can send it code to run.** Through Jobplane, people can only act on jobs that already exist.
+- **Your data stays with you.** It's in your own database. Alerts go to the channels you've chosen, and nothing goes to the people who make Jobplane.
+- **Every change leaves an entry.** The audit trail shows who changed what and when, for 365 days.
+- **Six points are still open.** The most serious one is what someone could do if they took over the Kubernetes agent. All six are at the end of this section.
+
+**What happens when someone pauses a job**
+
+```mermaid
+flowchart TB
+    START["Someone clicks<br/><b>Pause</b>"]
+    subgraph S1["Four checks"]
+        direction LR
+        A1["<b>1 · Harmless?</b><br/>HTTPS only,<br/>no attacks,<br/>not too big"] --> A2["<b>2 · Who is it?</b><br/>signed in, and<br/>clicked on<br/>Jobplane's page"] --> A3["<b>3 · Allowed?</b><br/>OPERATOR or<br/>ADMIN in this<br/>environment"] --> A4["<b>4 · Possible?</b><br/>only if the job's<br/>connector has<br/>said so"]
+    end
+    subgraph S2["Taking effect"]
+        direction LR
+        C1["<b>5 · Save it</b><br/>together with<br/>who did it"] --> C2["<b>6 · Apply it</b><br/>the connector<br/>fetches it with<br/>its own token"]
+    end
+    START --> S1 --> S2
+```
+
+Read it from the top, and each row left to right. The first check is your firewall's, the others are Jobplane's. If one of them says no, the request stops there and nothing changes.
+
+**Who takes care of what**
+
+| Area | What Jobplane does | Your part |
+|---|---|---|
+| **Signing in** | Lets people in only through your identity provider, and keeps their tokens out of the browser. Scripts use a short-lived token from the same provider, and connectors use tokens that Jobplane issues | Rules such as a second factor, and closing the accounts of people who leave |
+| **Permissions** | Allows nothing without a role. There are three, given per environment | Deciding who gets which role |
+| **Separation** | Serves one organization per installation. A connector reaches only its own environment | A token for each service, so you can revoke one without stopping the others |
+| **Power over jobs** | Acts only on jobs that exist, and only in the ways their connector allows | In Kubernetes, the list of namespaces the agent may change, or read-only mode |
+| **Stored data** | Keeps agent tokens only as hashes, and encrypts the settings of alert channels | Encrypted disks for the database and its backups |
+| **Data on its way** | Encrypts its connection to the database, and everything it sends out of your network | HTTPS for everything that comes in. Inside the cluster, a service mesh or TLS on the server's port. Without one, agent tokens travel there unencrypted |
+| **Secrets** | Never puts them into images, config files, logs or the audit trail | A secret store, and a copy of the encryption key that's kept apart from the backups |
+| **Privacy** | Stores little personal data, and removes secrets from job logs twice. History is deleted after a set time, job logs after 14 days | Keeping personal data out of job logs and error messages. An app can also turn log capture off |
+| **Requests from outside** | Limits how big a request can be, and how many a connector can send | A web firewall. If you like, open the UI and the management API only to the company network |
+| **Calls to the outside** | By default, webhooks reach only public HTTPS addresses, never internal ones | If you like, a list of allowed addresses in your network |
+| **The software itself** | Scans every change, and every night the newest release, for known vulnerabilities. Signs each release. The library inside your apps brings no others along | Installing new releases, because only the newest one gets fixes |
+| **The record of changes** | Keeps every change people make for 365 days. Nobody can edit or delete an entry through Jobplane | Limiting who can open the database directly, because they could change entries there |
+
+**What an auditor may ask**
+
+| Question | What you can show |
 |---|---|
-| **Authentication** | OIDC backend-for-frontend for people; JWT for automation; opaque, hashed, environment-scoped agent tokens for connectors |
-| **Authorization** | `VIEWER`, `OPERATOR`, `ADMIN` per environment; deny by default; capabilities declared by connectors |
-| **Isolation** | One organization per installation; environment scoping enforced on every connector query |
-| **Control safety** | Existing jobs only; namespace-scoped Kubernetes permissions; read-only mode; admission policy option |
-| **Data protection** | TLS in transit; encryption at rest including backups; hashed tokens; AES-256-GCM channel settings |
-| **Secrets** | Secret store only; key-ID byte for key rotation; credential rotation through the store |
-| **Privacy** | Minimal personal data; log redaction in two places; 14-day log retention; retention per table |
-| **Edge** | WAF, rate limits, optional IP allow-list for UI and API |
-| **Egress** | SSRF guard plus network allow-list |
-| **Supply chain** | No third-party runtime dependencies in connectors; dependency and image scanning in CI, and every night for the newest release; signed releases that only an approved workflow can publish |
-| **Auditability** | Append-only audit trail for every change, kept 365 days |
+| **Who can change production jobs?** | The roles that apply in production, which an `ADMIN` sees in Jobplane. If a role belongs to a group, its members are in your identity provider |
+| **Who changed what, and when?** | The audit trail, with the values before and after. For a secret, it shows only that it changed |
+| **How do you take access away?** | Removing a role in Jobplane works within a minute, and revoking an agent token at once. Both are in the audit trail. For roles that come from a group, see the open points below |
+| **Where is the data, and who else gets it?** | It's in your own database and its backups. Alerts go to your channels, and traces to your trace viewer if you've set one up |
+| **Which personal data do you keep?** | User identifiers, such as email addresses. Job logs can hold more. What's stored where, and for how long, is in [§7.6](#76-backup-retention-and-privacy) and [§7.7](#77-data-classification) |
+| **How do you deal with vulnerabilities?** | The nightly scan, the security notices on GitHub, and the list of libraries (SBOM) that comes with each release ([§12](#12-cicd--provisioning)) |
+| **Who controls changes to the software?** | Every change is tested before it's merged, and a maintainer approves each release ([§12](#12-cicd--provisioning)) |
+| **Can you recover from a disaster?** | Your backups, and the result of your last test restore ([§10.2](#102-backup-and-disaster-recovery)) |
+
+- **The audit trail covers changes made in Jobplane, and nothing else.** You won't find who read a job log there, or who changed a job some other way, such as with `kubectl`. Sign-ins are in your identity provider's log.
+- **Jobplane has no certificate of its own,** such as SOC 2 or ISO 27001. You run it yourself, so it becomes part of your own audit.
+
+<details>
+<summary>Developer detail: the exact controls, and where they're specified</summary>
+
+| Area | Controls | Spec |
+|---|---|---|
+| Authentication | OIDC through a backend-for-frontend for people; JWT for automation; opaque agent tokens for connectors, stored as SHA-256 hashes and limited to one environment | [LLD §12.1](03-low-level-design.md#121-filter-chains), [§12.2](03-low-level-design.md#122-agent-tokens), [ADR-008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md) |
+| Authorization | `VIEWER`, `OPERATOR` and `ADMIN` per environment; deny by default; capabilities declared by connectors | [LLD §12.3](03-low-level-design.md#123-authorization), [HLD §10](02-high-level-design.md#10-access-model) |
+| Isolation | One organization per installation; every connector query filters by the token's environment, and anything else answers `404` | [§7.5](#75-isolation-model), [ADR-009](../decisions/ADR-009-single-tenant-per-install.md) |
+| Control safety | Existing jobs only; Kubernetes permissions bound per namespace; read-only mode; optional `ValidatingAdmissionPolicy` | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent), [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
+| Data protection | TLS `verify-full` to PostgreSQL; HTTPS, STARTTLS or TLS for calls to the outside; AES-256-GCM for channel settings; encryption at rest by the database platform, backups included | [§6.2](#62-network-flows-and-ports), [LLD §12.5](03-low-level-design.md#125-secrets-at-rest) |
+| Secrets | Secret store only; database credentials are changed there; a key-ID byte prepares for changing the encryption key | [§6.4](#64-controls-by-layer), [LLD §12.5](03-low-level-design.md#125-secrets-at-rest) |
+| Privacy | `LogRedactor` in the connector and `RedactionService` on the server; log excerpts kept for 14 days; retention settings for each kind of history | [§7.6](#76-backup-retention-and-privacy), [LLD §13](03-low-level-design.md#13-configuration-properties) |
+| Edge | Web firewall (WAF) with rate-based rules; optional IP allow-list for the UI and `/api/v1`; in the server, body limits, and a Resilience4j `RateLimiter` per token and per instance | [§6.4](#64-controls-by-layer), [LLD §12.4](03-low-level-design.md#124-input-limits) |
+| Egress | `OutboundUrlValidator`, and an address filter in the HTTP client (SSRF guard); optional network allow-list | [LLD §12.6](03-low-level-design.md#126-outbound-calls) |
+| Supply chain | No third-party runtime dependencies in the in-app connector; OWASP Dependency-Check and image scans on every pull request and every night; artifact attestations, GPG signatures and an SBOM | [LLD §16.4](03-low-level-design.md#164-publishing-a-release) |
+| Auditability | Rows in `audit_event`, written from events that are stored together with the change; an integration test finds any endpoint that changes something without leaving an entry; `retention.audit` is 365 days | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
+
+</details>
+
+**Not settled yet**
+
+- **If someone took over the Kubernetes agent,** they could run any container in the namespaces it may change, and so read the secrets there. The optional admission policy ([§6.3](#63-kubernetes-network-policies-and-permissions)) doesn't stop them. It only asks whether a CronJob owns a new Job, and whoever creates the Job fills that in. It doesn't look at changes to CronJobs at all. Read-only mode rules all of this out.
+- **The `ADMIN` role.** It can be given for a single environment, but channels, new environments and the audit trail belong to all of them. The design doesn't say who may manage those, or who may give out roles where. So an admin of staging might be able to make themselves an admin of production. Reading the audit trail takes this role too, so an auditor could also change everything.
+- **Tokens of scripts (JWTs).** The server checks who issued one, but not whether it was made for Jobplane. So another app in your company could take a token that someone gave it, and act as that person here. It's also open how a script gets its role, because roles belong to email addresses and groups.
+- **Taking access away.** Nothing limits how long a sign-in can last: every request extends it, and groups are read only when someone signs in. So a person who has left the company could stay signed in. It's also open whether the first admins, who come from the settings, get their role back at every restart.
+- **A new encryption key.** The server knows only one key at a time. With a new one, it couldn't read the stored channel settings any more, so you'd have to enter them again.
+- **Secrets in error messages.** They're removed from job logs, but not from the error messages of failed runs. Every `VIEWER` can read those, in production too ([LLD §17](03-low-level-design.md#17-open-items-for-the-specs)).
 
 ---
 
