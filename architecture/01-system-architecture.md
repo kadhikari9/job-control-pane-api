@@ -2532,17 +2532,90 @@ Read it from the top, and each row left to right. The first check is your firewa
 
 ## 14. Capacity & Sizing Assumptions
 
-Sized for the first-release targets in §9: 5,000 jobs and 1,000 connected instances.
+> **In short:** Two small server copies and one small database with a 30 GB disk should be enough for 5,000 jobs on 1,000 app instances. The connector inside your apps takes almost nothing. The disk is calculated from a few assumptions about your jobs. CPU and memory are estimates, which load tests have to confirm ([§12](#12-cicd--provisioning)).
 
-| Part | Size |
+**Key points**
+
+- **Frequent jobs decide the CPU.** Jobs that run every few seconds cause almost all of the events.
+- **The number of jobs, and how long you keep their history, decide the disk.** More than half of it holds the hour totals, which stay for 400 days.
+- **The disk fills slowly.** After a month it holds about 10 GB, and every month after that adds a little less than 1 GB. After 400 days it stays at about 20 GB, because old data leaves as fast as new data arrives.
+- **In production, run two server copies,** even if you have few jobs. The second one is there for when the first one fails ([§10.1](#101-high-availability)), not for speed.
+- **Compare these sizes with your real usage after a few weeks.** They're a starting point. If you outgrow them, add server copies first, then a bigger database ([§9](#9-scalability--performance)).
+
+**What you need**
+
+| Part | Size | Good to know |
+|---|---|---|
+| **Server** (`jobplane-server`) | 2 copies, each with 1 vCPU and 1 GiB of memory | Both work at the same time. If one stops, the other has to manage alone |
+| **PostgreSQL** | 2 vCPU, 4 GiB of memory, 30 GB disk | The standby is just as big, and backups need space of their own. On AWS, `db.t4g.medium` has this size, but it's made for short peaks. For a steady full load, `db.m7g.large` with 8 GiB is the safer choice |
+| **Kubernetes agent** | One small pod per cluster, or two with a standby | The Helm chart sets its size |
+| **In-app connector** | Under 10 MB of memory, and under 1% of a CPU at 10 events a second | It runs inside your app, so there's nothing to plan |
+| **Load balancer** | Nothing to size | Set its idle timeout to 60 s, because connectors hold a request open for up to 30 s |
+
+**What decides the sizes**
+
+```mermaid
+flowchart LR
+    FREQ["<b>Frequent jobs</b><br/>500 jobs,<br/>every 5 seconds,<br/>on 2 instances"]
+    REST["<b>All other jobs</b><br/>4,500 jobs,<br/>every hour"]
+    FAIL["<b>Failed runs</b><br/>5,000 a day"]
+    CPU["<b>CPU, memory</b><br/>2 server copies,<br/>1 database"]
+    DISK[("<b>Disk</b><br/>20 GB used,<br/>30 GB planned")]
+    FREQ -->|"400 events<br/>a second"| CPU
+    FREQ -->|"totals, and a<br/>few single runs"| DISK
+    REST -->|"totals, and<br/>every run"| DISK
+    FAIL -->|"job logs"| DISK
+```
+
+Read it left to right. On the left is what the estimate assumes about your jobs, and on the right what that takes.
+
+| The estimate assumes | If it's different for you |
 |---|---|
-| `jobplane-server` | 2 replicas, 1 vCPU and 1 GiB each |
-| PostgreSQL | 2 vCPU, 4 GiB RAM, about 30 GB disk |
-| Kubernetes agent | One small pod per cluster; requests set in the chart |
-| In-app connector | Under 10 MB heap, under 1% CPU at 10 events/s |
-| Load balancer | Idle timeout 60 s (above the 30 s long-poll) |
+| **Frequent jobs:** one job in ten runs every 5 seconds, on two instances | 100 more of them add 80 events a second and 1.4 GB. The sizes are meant for up to 1,000 events a second |
+| **All other jobs:** they run about once an hour, on one instance at a time | Use the next table. 500 jobs that run every minute instead of every hour need 13 GB more |
+| **Failed runs:** one per job and day, with a log of 16 KB | By default, only the logs of failed runs are kept. If your apps keep the logs of all runs, plan about 24 GB more |
+| **History:** kept for the default times ([§7.3](#73-data-lifecycle)) | Shorter times save space. If you keep the hour totals for 90 days instead of 400, you save almost 9 GB |
 
-Steady-state storage is about 20 GB (summaries about 16 GB at the upper bound, runs about 2.4 GB, logs about 1.1 GB), so a 30 GB disk leaves room to grow. Beyond this size, add server copies first, then a bigger database ([§9](#9-scalability--performance)); sizing is revisited against real usage, not fixed in advance.
+**What one job takes on the disk**
+
+| A job that runs | Takes about |
+|---|---|
+| Once a day | 0.1 MB |
+| Every hour | 2.7 MB |
+| Every 5 minutes | 8 MB |
+| Every minute | 29 MB |
+| Every few seconds | 14 MB, no matter how often or on how many instances |
+
+A job that runs every few seconds takes less than one that runs every minute, because most of its runs are only counted ([§9](#9-scalability--performance)).
+
+**To estimate your own disk,** add this up for all your jobs, add 2 GB for job logs and everything else, and then 50% as a reserve.
+
+<details>
+<summary>Developer detail: how the disk is calculated</summary>
+
+| What | Rows a day | Size of a row | Kept for | Space |
+|---|---|---|---|---|
+| Hour totals (`run_rollup_hour`) | At most 120,000: 5,000 jobs × 24 | 230 bytes | 400 days | About 11 GB |
+| Minute totals (`run_rollup_minute`) | About 830,000: 500 × 1,440 + 4,500 × 24 | 230 bytes | 30 days | Almost 6 GB |
+| Runs (`run`) | About 200,000: 500 × 144 + 4,500 × 24, plus failed runs | 400 bytes | 30 days | About 2.4 GB |
+| Job logs (`run_log`) | 5,000 | 16 KB | 14 days | About 1.1 GB |
+| Everything else, such as the audit trail and alerts | | | | Under 1 GB |
+
+- **Row sizes** include the indexes. They're calculated from the column types, not measured.
+- **The reserve** of 10 GB is for dead rows, the write-ahead log and growth.
+- **Events:** 500 jobs × 2 instances × 2 events per run ÷ 5 seconds = 400 a second.
+- **Several instances at once:** jobs that run once a minute or less often keep a row for every run, on every instance. An every-minute job on two instances takes about 47 MB.
+
+The whole estimate is in [HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity).
+
+</details>
+
+**Not settled yet**
+
+- **A job that keeps failing could fill the disk.** Jobplane keeps the log of every failed run, and nothing limits that. One job that runs every 5 seconds on two instances and always fails would store about 8 GB of logs in two weeks. A few of them could fill the disk, and then Jobplane stops.
+- **The Kubernetes agent has no size yet,** and a pod that's too small won't even start. By default, the images set aside about 600 MB for threads, classes and compiled code before the app gets any memory. That's also why only about 400 MB of the server's 1 GiB is left for its data (the heap).
+- **The load tests aren't tied to these sizes yet.** The design doesn't say which sizes they run on, and no test checks that one server copy can manage alone.
+- **The number of database connections isn't set.** Spring Boot's default is 10 per server copy. That fits into the 100 that PostgreSQL allows by default, but it hasn't been checked whether 10 are enough at full load.
 
 ---
 
