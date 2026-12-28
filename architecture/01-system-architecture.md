@@ -2750,43 +2750,111 @@ The full list is in [LLD §17](03-low-level-design.md#17-open-items-for-the-spec
 
 ## 16. Developer Quick Reference
 
+> **In short:** This section is for people who work on Jobplane's code. It shows where something new belongs, which patterns to follow, and where to read more about each topic. Most new things fit into a place that's already there, so look here before you add a module or a pattern of your own. Nothing is built yet, so the names of classes may still change.
+
+**Key points**
+
+- **First ask whose data it is.** Every table belongs to one module of the server. Whatever changes that data goes into the same module, such as an endpoint or a background task. Only three busy tables are shared, column by column ([§7.4](#74-ownership-and-shared-hot-tables)).
+- **Most new things are one small class.** Rules, alert channels and the ways to find jobs each have a common interface. You add a class and leave the others alone (*Strategy* pattern).
+- **Connectors stay simple.** They report what happened and do what they're told. The server decides everything else, so a new rule normally works for every app, without an update there.
+- **A new kind of value takes two releases,** for example a new type of alert. The first release only learns to read it, and the next one starts to use it. Otherwise, server copies that still run the old version would fail during an upgrade.
+- **The build checks the most important rules.** It fails if modules depend on each other in a circle, if an endpoint changes something without an entry in the audit trail, or if the server no longer understands an older connector ([§12](#12-cicd--provisioning)).
+
+| Part | The question it answers |
+|---|---|
+| [16.1 Where does X belong?](#161-where-does-x-belong) | I want to add something. Where does it go? |
+| [16.2 Patterns you must not reinvent](#162-patterns-you-must-not-reinvent) | This problem isn't new. What's the agreed solution? |
+| [16.3 Traceability index](#163-traceability-index) | Where are the details of a topic, and the reasons behind it? |
+
 ### 16.1 Where does X belong?
 
-| You're building | It goes in | Pattern to copy |
+> **In short:** Start with what your change is about. That tells you which of the four parts it goes into. On the server, it's the module that owns the data. Some changes touch several parts: a new control needs the protocol, a connector, the server and a button in the UI.
+
+```mermaid
+flowchart LR
+    Q["<b>What is<br/>your change<br/>about?</b>"]
+    Q --> A["How jobs are<br/>found, watched<br/>or controlled"] --> A2["<b>A connector</b><br/>in the app, or<br/>the Kubernetes<br/>agent"]
+    Q --> B["What the server<br/>and connectors<br/>tell each other"] --> B2["<b>The protocol</b><br/>the library that<br/>both sides use"]
+    Q --> C["What's stored,<br/>checked or sent<br/>to people"] --> C2["<b>The server</b><br/>the module that<br/>owns the data"]
+    Q --> D["What people<br/>see and click"] --> D2["<b>The UI</b><br/>the page in<br/>the browser"]
+```
+
+Read it from left to right. What each module of the server owns is in [§4.1](#41-jobplane-server).
+
+| You want to add | Where it goes | What to keep in mind |
 |---|---|---|
-| A connector for another language or platform | A new connector speaking protocol v1 | `jobplane-connector-core`: bounded buffer, numbered batches, long-poll loop, fail-open |
-| A new detection rule | `detection.rule` (`TimeDrivenRule` or `RunSignalRule`) | Publish only through `FindingTransitionService`; new alert type needs a migration and an HLD §7 row |
-| A new notification channel | `notification.client`, a `NotificationSender` | Timeout, retry, circuit breaker, SSRF guard, encrypted settings |
-| A new control action | A connector capability plus `control` | Check [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) first |
-| A new field from connectors | `jobplane-protocol`, its JSON Schema, `ingest` mapping | Additive and optional only |
-| A new screen | `jobplane-ui` plus `history` read endpoints | Paginated, permission-checked, capability-aware |
-| A new table | The owning module's Flyway migration | Partition time series; retention in `maintenance` |
-| A new background task | `maintenance` or `detection` | `SKIP LOCKED` or advisory lock; idempotent; `last_success` metric |
+| **A connector** for another language or platform | A program or library of its own that speaks protocol v1 | Look at check-ins first. If you only want to see the runs, two HTTPS requests for each run are enough, and you need no connector. Otherwise, do what `jobplane-connector-core` does: never hold up a job, keep reports in limited memory, and send them again after an outage |
+| **A control,** such as skipping the next run | The protocol, the connectors that can do it, `control`, and a button in the UI | It may only act on jobs that already exist ([ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md)). Each connector says whether it can do it (a *capability*), and only those get it |
+| **A field** in the connectors' messages | `jobplane-protocol`, and `ingest`, which stores it | Make it optional, because older connectors don't send it. The JSON Schemas are generated from the classes, so don't edit them by hand |
+| **A rule** that finds a new kind of problem | `detection` | A rule only says what it sees. One service decides whether that's news, so no rule sends an alert itself. A new type of alert takes two releases |
+| **A channel for alerts,** such as Microsoft Teams | `notification` | You only write how one message is sent. Retries, the circuit breaker and the encrypted settings are already there. A new type of channel takes two releases |
+| **An endpoint** | The module that owns the data. `history` has those that only show jobs and their runs | Check the caller's role in the environment concerned. A list comes in pages, and leaves out what the caller may not see. Every change leaves an entry in the audit trail |
+| **A table** | The module that owns it. Its migration goes into the server's one numbered list | Only this module writes to it. If it grows every day, split it by day, so that `maintenance` can drop old days as a whole. More rules are in [§7.8](#78-rules-every-migration-is-reviewed-against) |
+| **A background task** | The module whose data it changes. `maintenance` only cleans up across modules | It runs on every server copy, so the copies have to share the work (pattern 2 below). Running it twice must do no harm, and it has to report when it last succeeded |
+| **A setting** | The settings class of its module | Its default goes into the class, never into `application.yml`. If every installation needs its own value, there's no default, and the server doesn't start without one |
+| **A screen** | `jobplane-ui`, plus an endpoint if one is missing | Show only the buttons that the job's connector supports. The server checks every click again, so the page can't allow anything by itself |
+
+<details>
+<summary>Developer detail: where to start in the code, and what else belongs to the change</summary>
+
+| To add | Start from | What else belongs to it | Spec |
+|---|---|---|---|
+| A connector | In Java, a `JobSource` on top of `jobplane-connector-core`. In another language, the JSON Schemas, and the table of what a connector does with each answer | A bounded buffer, numbered batches, the long-poll loop, fail-open. It refuses `http://` addresses, and removes secrets from logs and error messages before it sends them | [LLD §6](03-low-level-design.md#6-connector-protocol-contract), [§11.1](03-low-level-design.md#111-connector-core), [§12.2](03-low-level-design.md#122-agent-tokens), [§12.9](03-low-level-design.md#129-secrets-in-what-jobs-write) |
+| A control | A new `Capability`, then `DesiredStateService` or `CommandService` (pattern 4) | A new command type also has to be allowed in `command.type`, which takes two releases | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify), [§10.9](03-low-level-design.md#109-command-claim-and-expiry), [§16.1](03-low-level-design.md#161-versions) |
+| A field | The message's class in `jobplane-protocol`, then `EventBatchService` or `DiscoveryReconciler` | Additive only. The next release adds its messages to the test data | [LLD §6](03-low-level-design.md#6-connector-protocol-contract), [§15](03-low-level-design.md#15-testing-strategy) |
+| A rule | `TimeDrivenRule` (checked by timers) or `RunSignalRule` (checked with every run report) in `detection.rule`. It publishes only through `FindingTransitionService` | A migration that allows the new `alert.type`, and a row in the list of rules in HLD §7 | [HLD §7](02-high-level-design.md#7-detection-rules), [LLD §4](03-low-level-design.md#4-key-types), [§10.4](03-low-level-design.md#104-evaluator-loop) |
+| A channel | `NotificationSender` in `notification.client` | A migration that allows the new `notification_channel.type`. The time limit `notifications.timeout`. For web addresses, `OutboundUrlValidator` and the HTTP client with the address filter (SSRF guard) | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§12.6](03-low-level-design.md#126-outbound-calls) |
+| An endpoint | `@PreAuthorize("@access.can(…)")` for a single thing, `CallerAccess.scopeOf(…)` for a list | `ConfigurationChanged` or an event of its own, in the same transaction as the change. DTOs, never entities. The OpenAPI file is generated | [LLD §7](03-low-level-design.md#7-management-api-contract), [§8](03-low-level-design.md#8-error-handling), [§10.13](03-low-level-design.md#1013-audit-trail), [§12.3](03-low-level-design.md#123-authorization) |
+| A table | The next Flyway file, such as `V4__….sql` | JPA for what people manage, `JdbcClient` for what changes with every run. For a table split by day, `PartitionMaintenance` and a `retention` setting | [LLD §5](03-low-level-design.md#5-database-schema), [§10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§16.3](03-low-level-design.md#163-updating-the-database), [ADR-010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md) |
+| A background task | `FOR UPDATE SKIP LOCKED` to share rows, `pg_try_advisory_xact_lock` for a task that only one copy may run | A `last_success` metric, with the task's name as a tag. A task that decides whether something is missing waits for 90 s after a start or a database outage | [LLD §10.4](03-low-level-design.md#104-evaluator-loop), [§10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§14](03-low-level-design.md#14-observability) |
+| A setting | A `@ConfigurationProperties` record with `@DefaultValue`, checked when the server starts | A row in the list of settings. The Spring Boot starter uses a JavaBean instead of a record, because it also supports Spring Boot 2.7 | [LLD §1](03-low-level-design.md#1-scope-and-conventions), [§13](03-low-level-design.md#13-configuration-properties) |
+| A screen | `jobplane-ui` | The whole UI is built into one file, and the browser blocks scripts from anywhere else | [HLD §12](02-high-level-design.md#12-user-interface), [LLD §16.5](03-low-level-design.md#165-the-ui-during-an-upgrade) |
+
+</details>
 
 ### 16.2 Patterns you must not reinvent
 
-1. **Claim with a unique constraint**; never check, then insert.
-2. **Share work with `SKIP LOCKED`; advisory locks for singletons**; no leader election on the server.
-3. **`pg_notify` in the same transaction as the change, plus a re-check**; `NOTIFY` isn't durable.
-4. **Desired state** for anything that must hold on every instance; **one-shot commands** for anything that must happen once.
-5. **Connectors fail open** and never block a job thread.
-6. **Hot state in narrow tables; time series in partitions** that are dropped, not deleted.
-7. **Permissions per environment**; agents asking about another environment get `404`.
-8. **Lock services, then instances, then jobs,** each kind in a fixed order, before writing anything that belongs to a job ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)).
-9. **Store a message before you send it,** and send it outside the transaction ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)).
-10. **Add first, remove one release later,** for everything that two versions share: tables, status values, stored events and API answers ([LLD §16.2](03-low-level-design.md#162-what-two-versions-share)).
+> **In short:** Ten problems come up again and again in Jobplane, for example two server copies that want to do the same work. Each has one agreed solution. Use it, even if you know another one that would work, so that everyone recognises it.
+
+| | When | Do this | Why |
+|---|---|---|---|
+| **1** | **Something must be stored only once,** such as a command that arrives twice | Insert it, and let a unique constraint refuse the second one. Never check first and insert afterwards | Between the check and the insert, another server copy could insert the same thing |
+| **2** | **Every server copy has the same work to do** | Let each copy take different rows, and skip those that another one has locked (`SKIP LOCKED`). If only one copy may do it, take an advisory lock | No copy is the leader, so nothing has to be handed over when one fails |
+| **3** | **One server copy has to wake the others** | Send `pg_notify` in the same transaction as the change. Whoever waits also looks into the database: once more after it has started to wait, and again after a lost connection | The change is stored, but the wake-up isn't, so it can get lost |
+| **4** | **Someone wants something from a job** | If it must hold on every instance, such as a pause, store it as a setting (*desired state*). If it must happen once, such as run now, send a *command* | An instance that starts later also gets the setting, but it must not repeat the command ([§8.8](#88-desired-state-versus-one-shot-commands)) |
+| **5** | **You change a connector** | Never make a job wait for Jobplane. If something goes wrong in the connector, the job runs as if it weren't there (*fail open*) | Watching a job must never stop it |
+| **6** | **You store something that keeps changing or growing** | What changes with every run goes into a small table of its own. What grows every day is split by day, and dropped a day at a time | Small rows are cheap to change. Dropping a whole day is quick, while deleting its rows one by one would keep the database busy |
+| **7** | **Something belongs to an environment** | Check the role in that environment. A connector that asks for something from another one gets `404`, as if it didn't exist | Nobody can find out what other environments contain |
+| **8** | **You save something that belongs to a job** | First lock the services, then the instances, then the jobs, each kind in a fixed order ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)) | Otherwise two saves can wait for each other, until PostgreSQL cancels one |
+| **9** | **You send something to the outside,** such as a Slack message | Store it first, and send it after the transaction ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)) | A crash can't lose it, and a slow receiver doesn't hold up the database |
+| **10** | **You change what two versions share:** tables, status values or stored events | Add first, and remove one release later ([LLD §16.2](03-low-level-design.md#162-what-two-versions-share)). The APIs, the protocol and the settings lose nothing before the next major version ([LLD §16.1](03-low-level-design.md#161-versions)) | During an upgrade, old and new server copies run side by side, and you may want to go back |
 
 ### 16.3 Traceability index
 
-| This document | High-level design | Low-level design | Decisions |
-|---|---|---|---|
-| §2, §3 context and containers | §1, §3 | §2 | ADR-001, ADR-002, ADR-003 |
-| §4 components | §3, §4 | §3, §4, §11 | ADR-004, ADR-010, ADR-013 |
-| §5 deployment | §11, §13 | §13 | ADR-002 |
-| §6 network and security | §10 | §12 | ADR-008, ADR-011 |
-| §7 data | §2.3, §8 | §5, §10.11 | ADR-002, ADR-009, ADR-010 |
-| §8 runtime integration | §4, §6, §9 | §6, §9, §10 | ADR-005, ADR-006, ADR-012 |
-| §9 to §14 operations | §11 | §10.11 to §10.17, §12.7, §14, §15, §16 | ADR-014 |
+> **In short:** This document explains how the system is built and run. What it does is in the high-level design (HLD), the exact details are in the low-level design (LLD), and the reasons are in the decision records (ADR). The table shows where each topic continues.
+
+| Topic | This document | HLD | LLD | ADR |
+|---|---|---|---|---|
+| **The big picture:** what Jobplane is, and what it consists of | [§1](#1-introduction), [§2](#2-system-context-c4-level-1), [§3](#3-container-architecture-c4-level-2) | [§1](02-high-level-design.md#1-scope), [§2](02-high-level-design.md#2-domain-model) | [§1](03-low-level-design.md#1-scope-and-conventions), [§2](03-low-level-design.md#2-maven-modules-and-dependencies) | [001](../decisions/ADR-001-control-plane-not-scheduler.md), [002](../decisions/ADR-002-postgresql-only-infrastructure.md), [003](../decisions/ADR-003-modular-monolith-server.md), [009](../decisions/ADR-009-single-tenant-per-install.md) |
+| **Inside the server and the connectors** | [§4](#4-component-architecture-c4-level-3) | [§3](02-high-level-design.md#3-server-modules), [§12](02-high-level-design.md#12-user-interface) | [§3](03-low-level-design.md#3-server-package-structure), [§4](03-low-level-design.md#4-key-types), [§11](03-low-level-design.md#11-connector-internals) | [003](../decisions/ADR-003-modular-monolith-server.md), [004](../decisions/ADR-004-thin-connectors-server-side-sampling.md), [010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md), [013](../decisions/ADR-013-connector-compatibility-java11.md) |
+| **How problems are found** | [§4.1](#41-jobplane-server), [§8.9](#89-detection-timing-when-is-a-run-missed) | [§7](02-high-level-design.md#7-detection-rules) | [§10.3](03-low-level-design.md#103-double-runs) to [§10.7](03-low-level-design.md#107-agent-liveness-and-silent-services) | [012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md) |
+| **How the parts talk:** reports, pause, run now | [§8](#8-runtime-integration-architecture) | [§4](02-high-level-design.md#4-connector-protocol), [§5](02-high-level-design.md#5-management-api), [§6](02-high-level-design.md#6-key-flows), [§9](02-high-level-design.md#9-control-semantics-and-delivery-guarantees) | [§6](03-low-level-design.md#6-connector-protocol-contract) to [§10](03-low-level-design.md#10-algorithms) | [005](../decisions/ADR-005-desired-state-and-one-shot-commands.md), [006](../decisions/ADR-006-long-poll-with-postgres-notify.md) |
+| **Installing and running it** | [§5](#5-deployment-architecture) | [§11](02-high-level-design.md#11-non-functional-requirements-and-capacity), [§13](02-high-level-design.md#13-gitops-interplay) | [§13](03-low-level-design.md#13-configuration-properties) | [002](../decisions/ADR-002-postgresql-only-infrastructure.md) |
+| **Security:** network, sign-in, roles, secrets | [§6](#6-network--security-architecture), [§13](#13-security--compliance-summary) | [§10](02-high-level-design.md#10-access-model) | [§10.13](03-low-level-design.md#1013-audit-trail), [§12](03-low-level-design.md#12-security-implementation) | [008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md), [009](../decisions/ADR-009-single-tenant-per-install.md), [011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
+| **Data:** what's stored, and for how long | [§7](#7-data-architecture) | [§2.3](02-high-level-design.md#23-entities), [§8](02-high-level-design.md#8-run-storage-and-sampling) | [§5](03-low-level-design.md#5-database-schema), [§10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§16.3](03-low-level-design.md#163-updating-the-database) | [002](../decisions/ADR-002-postgresql-only-infrastructure.md), [004](../decisions/ADR-004-thin-connectors-server-side-sampling.md), [009](../decisions/ADR-009-single-tenant-per-install.md), [010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md) |
+| **Speed and size** | [§9](#9-scalability--performance), [§14](#14-capacity--sizing-assumptions) | [§8](02-high-level-design.md#8-run-storage-and-sampling), [§11](02-high-level-design.md#11-non-functional-requirements-and-capacity) | [§10.1](03-low-level-design.md#101-event-batch-ingest), [§10.2](03-low-level-design.md#102-sampling-decision), [§10.14](03-low-level-design.md#1014-lock-order-and-deadlocks), [§10.15](03-low-level-design.md#1015-database-time-limits), [§15](03-low-level-design.md#15-testing-strategy) | [002](../decisions/ADR-002-postgresql-only-infrastructure.md), [003](../decisions/ADR-003-modular-monolith-server.md), [004](../decisions/ADR-004-thin-connectors-server-side-sampling.md), [006](../decisions/ADR-006-long-poll-with-postgres-notify.md) |
+| **When something fails** | [§10](#10-availability--resilience) | [§6.7](02-high-level-design.md#67-an-instance-crashes-mid-run), [§9](02-high-level-design.md#9-control-semantics-and-delivery-guarantees) | [§10.12](03-low-level-design.md#1012-registering-again-outages-and-restores), [§10.15](03-low-level-design.md#1015-database-time-limits) to [§10.17](03-low-level-design.md#1017-internal-events-that-arent-handled), [§12.7](03-low-level-design.md#127-when-the-identity-provider-is-down) | [005](../decisions/ADR-005-desired-state-and-one-shot-commands.md) |
+| **Watching Jobplane itself** | [§11](#11-observability) | — | [§14](03-low-level-design.md#14-observability) | — |
+| **Building, releasing and upgrading it** | [§12](#12-cicd--provisioning), [§17](#17-appendix-technology-inventory) | — | [§2](03-low-level-design.md#2-maven-modules-and-dependencies), [§15](03-low-level-design.md#15-testing-strategy), [§16](03-low-level-design.md#16-releases-and-upgrades) | [013](../decisions/ADR-013-connector-compatibility-java11.md), [014](../decisions/ADR-014-one-version-number-and-compatibility.md) |
+| **Risks, and what's still open** | [§15](#15-risks--assumptions) | [§14](02-high-level-design.md#14-deferred-to-later-releases) | [§17](03-low-level-design.md#17-open-items-for-the-specs) | [001](../decisions/ADR-001-control-plane-not-scheduler.md), [013](../decisions/ADR-013-connector-compatibility-java11.md) |
+
+ADR-007 isn't in the table, because ADR-013 has replaced it. Words you don't know are in the [glossary](#18-appendix-glossary).
+
+**Not settled yet**
+
+- **Nothing notices a forgotten permission check.** Every endpoint has to ask for a role. If someone forgets that on a new one, everybody who's signed in could use it, whatever their role. The tests check this for lists only. It's also not clear whether someone gets `403` or `404` for a job in an environment where they have no role.
+- **A connector for another platform has to wait for the server.** The server knows five kinds of jobs, such as `QUARTZ` and `K8S_CRONJOB`, and leaves out a job of any other kind. A new kind takes two releases. But the [one-pager](../job-control-plane.md) says that a new language plugs in without changes to the server.
+- **The list of endpoints isn't complete.** [HLD §5](02-high-level-design.md#5-management-api) says that the full contract is in [LLD §7](03-low-level-design.md#7-management-api-contract). But the endpoints for environments, services, instances, alert channels, routes and the audit trail are missing there. So are the list of tokens and the details of a single alert.
 
 ---
 
