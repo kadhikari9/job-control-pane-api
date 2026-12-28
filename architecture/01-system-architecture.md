@@ -2856,26 +2856,98 @@ ADR-007 isn't in the table, because ADR-013 has replaced it. Words you don't kno
 
 ## 17. Appendix: Technology Inventory
 
-| Concern | Technology | Role |
+> **In short:** This section lists what Jobplane is built with, and which versions you need. The server and the Kubernetes agent are Java 25 programs on Spring Boot 4.2, and all data is in PostgreSQL. The connector inside your apps needs only Java 11, and brings no libraries that could clash with yours. If you only want to run Jobplane, two tables are enough: *The versions that matter* and *What you bring yourself*.
+
+**Key points**
+
+- **There's little to bring.** You mainly need PostgreSQL, an identity provider and a load balancer. Java and all the libraries are inside the images.
+- **New Java for Jobplane, old Java for your apps.** The server uses Java 25. The starter also works in apps that still run on Java 11 ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)).
+- **One database instead of several systems.** There's no message broker, cache or lock service, because PostgreSQL does their work too ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)).
+- **Plan one upgrade a year.** Spring Boot sets the pace, because each version gets free updates for only about 13 months.
+- **Everything in the images is open source,** so you need no paid license for Jobplane.
+
+**The versions that matter**
+
+| What | Version | Where it counts | Free updates |
+|---|---|---|---|
+| **Java** | 25 | Inside both images, so there's nothing to install | Until at least 2031 |
+| **Spring Boot** | 4.2 | Inside both images | Until the end of 2027 |
+| **PostgreSQL** | 16 or newer | Your database | Version 16 until November 2028 |
+| **Kubernetes** | 1.30 or newer | Only clusters with the Kubernetes agent | 1.30 gets none any more, so a newer one is better |
+| **Java in your apps** | 11 or newer | Only apps with the starter | Depends on the vendor of your Java |
+| **Spring Boot in your apps** | 2.7 to 4 | Only apps with the starter | From 2027 on, only 4.1 and 4.2 get them. The starter works with older ones all the same |
+
+The dates are as of December 2026. The other tables name a version only where it matters. The exact ones will be in the build files, and Spring Boot chooses most of them, so that they fit together.
+
+**What the server is built with**
+
+| For | Technology | What it does in Jobplane |
 |---|---|---|
-| Server runtime | Java 25 (LTS), Spring Boot 4.2.x (free updates until the end of 2027) | Modular-monolith compute |
-| Module boundaries | Spring Modulith 2.2.x | Enforced modules, persisted event log |
-| Persistence | PostgreSQL 16+, Flyway, Spring Data JPA, `JdbcClient` | System of record, coordination |
-| Sessions | Spring Session JDBC | Sessions shared by every replica |
-| Schedules | cron-utils | Cron parsing and next-time calculation |
-| Security | Spring Security 7.2 | OIDC login, JWT resource server, agent tokens |
-| Resilience | Resilience4j | Retries, circuit breakers, rate limits |
-| Observability | Micrometer, OpenTelemetry, Actuator, structured logs | Metrics, traces, probes |
-| API docs | springdoc-openapi | OpenAPI for both APIs |
-| Boilerplate | Lombok, MapStruct; records (server), `@Value` classes (connectors) | Immutable types, mapping |
-| UI | React, TypeScript, Vite, TanStack Query, a chart library | All screens |
-| Kubernetes agent | Java 25, Spring Boot 4.2.x, fabric8 kubernetes-client | Informers, leader election, commands |
-| Connector libraries | Java 11, JDK `HttpClient`, vendored Gson streaming JSON | In-app integration with no runtime dependencies |
-| Build and quality | GitHub Actions, Maven, JaCoCo, Spotless, OWASP Dependency-Check, CycloneDX | Build, coverage, formatting, vulnerability gates, list of libraries |
-| Tests | JUnit 6 (JUnit 5 in the connector libraries), Mockito, AssertJ, Awaitility, fabric8 mock server, Gatling, Playwright | Unit to end-to-end |
-| Packaging | OCI images (Spring Boot buildpacks) and Helm charts on GitHub's container registry, libraries on Maven Central | Distribution |
-| Edge (reference) | ALB + AWS WAF, or Traefik / NGINX ingress | TLS, routing, edge protection |
-| Secrets (reference) | Secrets Manager + KMS, or Vault | Credentials, encryption keys |
+| **The program itself** | Java 25, Spring Boot 4.2 | One application with the UI, both APIs and all the logic |
+| **Separate modules** | Spring Modulith 2.2 | Makes the build fail if a module uses the insides of another one. It also stores internal events, so a crash can't lose them |
+| **Storing data** | PostgreSQL 16 or newer, with Spring Data JPA and `JdbcClient` | Keeps everything, and lets the server copies share work and wake each other |
+| **Changing the tables** | Flyway | Updates the database when a new version starts |
+| **Signing in** | Spring Security 7.2, Spring Session JDBC | Checks people (OIDC), scripts (JWT) and connectors (agent tokens). The sessions are in the database, so every server copy knows them |
+| **Due times** | cron-utils | Works out when a job should run, unless its connector has said so. Also checks a new schedule that someone enters |
+| **Failed calls, and too many calls** | Resilience4j | Tries again (retry), leaves a dead alert channel alone for a while (circuit breaker), and limits how much a connector can send (rate limit) |
+| **Sending alerts** | Apache HttpClient, Spring Mail | Calls webhooks, such as Slack's, and refuses internal addresses unless you've allowed them. Sends email |
+| **Watching Jobplane itself** | Micrometer, OpenTelemetry, Spring Boot Actuator, structured logs | Metrics, traces, health checks and logs ([§11](#11-observability)) |
+| **Describing the APIs** | springdoc-openapi | Writes the OpenAPI files for both APIs |
+| **Less code to write** | Lombok, MapStruct, Java records | Objects that nobody can change by accident, and the code that copies data between them |
+
+**What the UI is built with**
+
+| For | Technology | What it does in Jobplane |
+|---|---|---|
+| **The screens** | React, TypeScript, and a chart library that isn't chosen yet | Everything people see |
+| **Loading data** | TanStack Query | Gets the data from the management API, and keeps it up to date |
+| **Building it** | Vite, with `vite-plugin-singlefile` | Puts the whole UI into one file, which becomes part of the server's image ([§12](#12-cicd--provisioning)) |
+
+**What the connectors are built with**
+
+| Connector | Technology | Why |
+|---|---|---|
+| **Spring Boot starter** | Java 11, Java's own HTTP client, and a renamed copy of Gson's JSON reader and writer | Nothing in it can clash with your app's libraries. If the app has Quartz, ShedLock, Logback, Micrometer or OpenTelemetry, the starter works with them |
+| **Kubernetes agent** | Java 25, Spring Boot 4.2, and fabric8's Kubernetes client | fabric8 tells the agent at once when a CronJob changes, makes sure that only one copy is active, and carries out a pause or a run now |
+| **Check-ins** | Nothing of ours | Any script that can send an HTTPS request will do, for example with `curl` |
+
+**What you bring yourself**
+
+| You need | For example |
+|---|---|
+| **A way in,** with HTTPS and a web firewall | On AWS, an ALB with AWS WAF. In your own cluster, Traefik or F5's NGINX Ingress Controller. Don't use the community's `ingress-nginx`, because it has had no security fixes since March 2026 |
+| **A safe place for passwords and keys** | AWS Secrets Manager with KMS, or Vault |
+| **An identity provider** | Okta, Entra ID, Keycloak, or any other one that speaks OIDC |
+| **Monitoring,** if you want alerts about Jobplane itself | Prometheus for the metrics, and a viewer for traces, such as Tempo |
+
+The matching products for Google Cloud and Azure are in [§5.4](#54-provider-mapping).
+
+<details>
+<summary>Developer detail: the tools for building, testing and publishing</summary>
+
+| For | Technology |
+|---|---|
+| Building | Maven, with `frontend-maven-plugin` for the UI. GitHub Actions runs every build |
+| Clean code | Spotless for the formatting, and JSpecify's annotations for what may be `null`. The connector libraries use Lombok's `@Value` classes, because Java 11 has no records |
+| Unit and integration tests | JUnit 6, Mockito, AssertJ, Awaitility and a real PostgreSQL. The connector libraries stay on JUnit 5, because their tests also run on Java 11. JaCoCo measures the coverage |
+| Tests of the Kubernetes agent | fabric8's mock server, and every night `kind`, a small real cluster |
+| Tests of the whole system | Docker Compose, with Keycloak for the sign-in. Playwright clicks through the UI, and Gatling makes the load |
+| Known vulnerabilities | OWASP Dependency-Check for the libraries, a scanner for the images that isn't chosen yet, and GitHub's own alerts |
+| The list of libraries in a release (SBOM) | CycloneDX |
+| Images and charts | Spring Boot's buildpacks and Helm. Both are published in GitHub's container registry |
+| Java libraries | Maven Central, signed with the project's GPG key |
+| Proof of where a release comes from | GitHub's artifact attestations and immutable releases |
+
+What each check prevents is in [§12](#12-cicd--provisioning). Which module uses which library, and why, is in [LLD §2](03-low-level-design.md#2-maven-modules-and-dependencies).
+
+</details>
+
+**Not settled yet**
+
+1. **`cron-utils` hardly gets updates any more.** Its last release is from March 2023, and fixes from 2024 are still waiting for the next one. If it gets a due time wrong, you'd see a false alert, or a missed run would go unnoticed. The tests compare it with Spring, Quartz and Kubernetes, but the design doesn't say what to do if they find a mistake.
+2. **The UI's packages, such as React, are easy to overlook.** A release's list of libraries leaves them out, because the tool that writes it sees only Java libraries. A scan of the image doesn't find them either, because the UI is one finished file. The design doesn't name another check for them. Their license texts are missing too: they have to come with every copy, but the build leaves them out by default.
+3. **The security scan can't work properly for pull requests from outside.** It loads its data from a public database (NVD), which is very slow without a key. GitHub doesn't give keys to a pull request from a fork.
+4. **Some tools aren't chosen yet:** the chart library, the scanner for images, and the generator for the JSON Schemas. The chart library has to work with the UI's strict security policy, which blocks style sheets that a library adds while the page is open. The design doesn't say which browsers the UI supports either.
 
 ---
 
