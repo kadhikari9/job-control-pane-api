@@ -28,7 +28,7 @@ Build an open-source, self-hosted **control plane** that watches and controls jo
 |---|---|---|---|
 | Check-in API (HTTP) | Any language, even `curl` | Runs, failures, duration | Nothing (watch only) |
 | Wrapper CLI: `jobctl run <job> -- <command>` | cron, systemd, scripts | Also exit code, output, host | Skips runs while paused, blocks overlapping runs |
-| Kubernetes watcher | Any CronJob, any language | Finds every CronJob, run history, logs | Pause/resume (`spec.suspend`), run now (Job from the CronJob template), change schedule, with no code changes |
+| Kubernetes watcher | Any CronJob, any language | Finds every CronJob, run history, logs | Pause/resume (`spec.suspend`), change schedule, and run now where you allow it (Job from the CronJob template), with no code changes |
 | In-app adapters | Java first (Spring `@Scheduled`, Quartz), then Python (Celery beat, APScheduler) and Node | Finds jobs at startup, every run, logs per run | Pause, run now, reschedule, where the framework allows |
 
 Apps that already emit OpenTelemetry spans can be observed without any connector.

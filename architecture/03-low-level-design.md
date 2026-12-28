@@ -15,14 +15,14 @@ Conventions that apply everywhere:
 - **Nullness:** JSpecify annotations (`@Nullable`, `@NullMarked` per package). Public methods return `Optional` instead of `null`, and never return `null` collections.
 - **Schema changes** only through Flyway migrations, by the rules in [§16.3](#163-updating-the-database).
 - **Configuration** binds to validated `@ConfigurationProperties` records in the server. Environment-specific values are required and have no fallback. Tuning knobs have documented defaults in the records (`@DefaultValue`), never `${VAR:default}` in `application.yml` ([§13](#13-configuration-properties)). The starter is the exception: Bean Validation moved from `javax` to `jakarta` between Spring Boot 2 and 3, so it binds a JavaBean and validates it in code at startup, still failing fast.
-- **Logging** through SLF4J with parameterized messages. Never log tokens, channel settings, or job log excerpts.
+- **Logging** through SLF4J with parameterized messages. Never log tokens, channel settings, or what a job has written (log lines, error messages).
 - **Design patterns are named** in Javadoc where used: Strategy (rules, schedule calculators, notification senders, job sources), Factory (schedule calculators, sender registry), Observer (domain events and their listeners).
 
 ## 2. Maven modules and dependencies
 
 | Module | Java | Depends on | Notes |
 |---|---|---|---|
-| `jobplane-protocol` | 11 | Nothing at runtime (Lombok at compile time) | Protocol value classes, enums, `Uuid7`, JSON Schemas under `src/main/resources/schemas/v1` |
+| `jobplane-protocol` | 11 | Nothing at runtime (Lombok at compile time) | Protocol value classes, enums, `Uuid7`, the patterns that find secrets in texts (`SecretPatterns`), JSON Schemas under `src/main/resources/schemas/v1` |
 | `jobplane-connector-core` | 11 | `jobplane-protocol` | JDK `HttpClient`, buffering, control loop, redaction, vendored Gson streaming JSON (relocated, Apache 2.0 notice). No third-party runtime dependency. Micrometer only at compile time, for the metrics of apps that have it |
 | `jobplane-spring-boot-starter` | 11 | `connector-core`; provided by the app: Spring Boot 2.7, 3.x or 4.x, Spring AOP; optional: Quartz, Logback, ShedLock, Micrometer, OpenTelemetry API (detected by class name) | Uses only Spring APIs that are the same in Spring Framework 5.3 to 7, and no `javax.*` or `jakarta.*` API. Picks integrations with `@ConditionalOnClass` |
 | `jobplane-server` | 25 | `jobplane-protocol`, Spring Boot 4.2, Spring Modulith, Spring Security, Spring Session JDBC, Spring Data JPA, Flyway, PostgreSQL driver, cron-utils, Resilience4j, Apache HttpClient, Micrometer, OpenTelemetry, springdoc-openapi, Spring Mail, Lombok, MapStruct | Apache HttpClient is only for sending to webhooks ([§12.6](#126-outbound-calls)) |
@@ -46,8 +46,10 @@ io.jobplane.server
 ├── shared         config (DatabaseLimits, SkippedVersionCheck), exception (ProblemDetail advice),
 │                  web (pagination, ETag, UiController, UiPage, VersionHeaderInterceptor),
 │                  time (Clock), id (Uuid7), observability, event (ConfigurationChanged), repository (JobLocks)
-├── access         config (SecurityConfig), controller, service, client (IdentityProviderClient), repository, entity, dto, mapper,
-│                  security (AgentTokenAuthenticationFilter, AgentPrincipal, AgentTokenCodec, JobplanePermissionEvaluator)
+├── access         api (CallerAccess, Permission), config (SecurityConfig), controller, service (RoleBindingService, SignOutService),
+│                  client (IdentityProviderClient), repository, entity, dto, mapper, event,
+│                  security (AgentTokenAuthenticationFilter, AgentPrincipal, AgentTokenCodec, SessionMaxAgeFilter, CallerSubjects,
+│                  JobplanePermissionEvaluator)
 ├── catalog        controller, service (CatalogService, DiscoveryReconciler), repository, entity, dto, mapper, event
 ├── ingest         controller (Registration, EventBatch, CheckIn, RunLog), service (EventBatchService, CheckInService,
 │                  RunEndService, SamplingPolicy, RedactionService), repository (JdbcClient: RunWriteRepository, InFlightRepository,
@@ -59,7 +61,7 @@ io.jobplane.server
 │                  schedule (ScheduleCalculator, CronScheduleCalculator, IntervalScheduleCalculator, ScheduleCalculatorFactory, GracePolicy),
 │                  service (FindingTransitionService), repository, event (FindingRaised, FindingCleared)
 ├── alerting       controller, service (AlertService), repository, entity, dto, mapper, event
-├── notification   controller, service (NotificationDispatcher, DeliverySender, RouteResolver, ChannelService),
+├── notification   controller, service (NotificationDispatcher, DeliverySender, RouteResolver, ChannelService, ChannelKeyRotation),
 │                  client (NotificationSender + SlackSender, DiscordSender, EmailSender, WebhookSender),
 │                  security (OutboundUrlValidator, ChannelConfigCipher), repository, entity, dto, mapper
 ├── history        controller, service, repository, dto, mapper
@@ -67,7 +69,7 @@ io.jobplane.server
 └── maintenance    service (PartitionMaintenance, RetentionService, RollupDownsampler, DurationLearner, EventRepublisher), repository
 ```
 
-Each top-level package is a Spring Modulith module. Sub-packages are internal by default. `detection.api` is exposed with `@NamedInterface("api")` so `ingest` can call it, and every module's `event` package is exposed the same way for the modules that listen to it. `shared` is an open module (`Type.OPEN`), because every module uses it. A `ModularityTests` class runs `ApplicationModules.of(JobplaneServerApplication.class).verify()` in the build, and a circular dependency fails it.
+Each top-level package is a Spring Modulith module. Sub-packages are internal by default. `detection.api` is exposed with `@NamedInterface("api")` so `ingest` can call it, `access.api` so every module can ask what the caller may see, and every module's `event` package for the modules that listen to it. `shared` is an open module (`Type.OPEN`), because every module uses it. A `ModularityTests` class runs `ApplicationModules.of(JobplaneServerApplication.class).verify()` in the build, and a circular dependency fails it.
 
 **Which way calls go.** `ingest` calls `detection`, and `alerting` listens to its events, so `detection` must not depend on either of them. Where it needs something from another module, it declares an interface that the other module implements (Dependency Inversion), or leaves the work to the module that owns the data:
 
@@ -77,6 +79,8 @@ Each top-level package is a Spring Modulith module. Sub-packages are internal by
 | To count a finding that's still there, on an alert that `alerting` owns | `detection.api` declares `FindingRepeatListener`; `AlertService` implements it ([§10.4](#104-evaluator-loop)) |
 | To mark an instance silent, in a table that `catalog` owns | `detection` calls `catalog`, which never calls back ([§10.7](#107-agent-liveness-and-silent-services)) |
 | To expire commands pinned to a silent instance, which `control` owns | `control` does this in its own sweep ([§10.9](#109-command-claim-and-expiry)) |
+
+Every module with a controller uses `access`, so `access` must not depend on any of them. To find out which environment a job, a run or an alert belongs to, it has a small query of its own ([§12.3](#123-authorization)).
 
 ## 4. Key types
 
@@ -183,13 +187,17 @@ public interface NotificationSender {
     DeliveryResult send(NotificationMessage message, ChannelConfig config);
 }
 
+/** Who did something. The name of a person is their email address, that of a script the sub of its JWT (see 12.3). */
+public record Actor(ActorType type, String name) { }    // USER, SCRIPT, AGENT, SYSTEM
+
 /** Someone changed a setting. Published by the module that owns the setting; audit records it (see 10.13). */
 public record ConfigurationChanged(
         UUID eventId,
         Instant occurredAt,
-        String changedBy,
-        ConfigurationType type,      // ENVIRONMENT, JOB, CHANNEL, ROUTE, ROLE_BINDING
-        ChangeKind kind,             // CREATED, UPDATED, DELETED
+        Actor changedBy,
+        @Nullable UUID environmentId,  // null: it concerns every environment
+        ConfigurationType type,        // ENVIRONMENT, JOB, CHANNEL, ROUTE, ROLE_BINDING
+        ChangeKind kind,               // CREATED, UPDATED, DELETED
         UUID targetId,
         List<FieldChange> fields,
         @Nullable String traceId) {
@@ -217,7 +225,7 @@ Connector-side code is Java 11: no records, sealed types, switch expressions or 
 
 ## 5. Database schema
 
-Flyway `V1__baseline.sql`. PostgreSQL 16+. Time-based partitions are created at runtime by `PartitionMaintenance` before the server reports ready. `V2__modulith_event_publication.sql` and `V3__spring_session.sql` copy the schemas of the Spring Modulith and Spring Session versions in use, so no library creates tables on its own. What every later migration has to respect is in [§16.3](#163-updating-the-database).
+Flyway `V1__baseline.sql`. PostgreSQL 16+. Time-based partitions are created at runtime by `PartitionMaintenance` before the server reports ready. `V2__modulith_event_publication.sql` and `V3__spring_session.sql` copy the schemas of the Spring Modulith and Spring Session versions in use, so no library creates tables on its own. One thing differs: `principal_name` in the session table has room for 256 characters instead of 100, because it holds an email address. What every later migration has to respect is in [§16.3](#163-updating-the-database).
 
 ```sql
 CREATE TABLE environment (
@@ -385,7 +393,7 @@ CREATE TABLE run (
     command_id     uuid,
     exit_code      integer,
     error_type     varchar(256),
-    error_message  varchar(2048),
+    error_message  varchar(2048),              -- secrets removed, see §12.9
     host           varchar(255),
     executor       jsonb,                      -- where the run executed when that isn't the agent itself, e.g. the CronJob's pod and node
     trace_id       varchar(32),
@@ -518,7 +526,7 @@ CREATE TABLE notification_delivery (
     status           varchar(16)   NOT NULL CHECK (status IN ('PENDING', 'SENT', 'FAILED')),
     attempts         integer       NOT NULL,
     next_attempt_at  timestamptz   NOT NULL,  -- when it's sent, or tried again, see §10.16
-    last_error       varchar(1024),
+    last_error       varchar(1024),           -- the kind of problem, never the address, see §10.16
     created_at       timestamptz   NOT NULL,
     updated_at       timestamptz   NOT NULL,
     UNIQUE (alert_id, channel_id, event)
@@ -542,9 +550,10 @@ CREATE TABLE agent_token (
 
 CREATE TABLE role_binding (
     id              uuid          PRIMARY KEY,
-    subject_type    varchar(8)    NOT NULL CHECK (subject_type IN ('USER', 'GROUP')),
-    subject         varchar(256)  NOT NULL,
-    role            varchar(16)   NOT NULL CHECK (role IN ('VIEWER', 'OPERATOR', 'ADMIN')),
+    subject_type    varchar(8)    NOT NULL CHECK (subject_type IN ('USER', 'GROUP', 'SCRIPT')),
+    subject         varchar(256)  NOT NULL,                     -- email address in lower case, group, or a script's sub, see §12.3
+    description     varchar(256),                               -- e.g. what the script is for
+    role            varchar(16)   NOT NULL CHECK (role IN ('VIEWER', 'OPERATOR', 'AUDITOR', 'ADMIN')),
     environment_id  uuid          REFERENCES environment (id),  -- null = every environment
     created_by      varchar(256)  NOT NULL,
     created_at      timestamptz   NOT NULL,
@@ -552,18 +561,20 @@ CREATE TABLE role_binding (
 );
 
 CREATE TABLE audit_event (
-    id           uuid          NOT NULL,
-    occurred_at  timestamptz   NOT NULL,
-    actor_type   varchar(8)    NOT NULL CHECK (actor_type IN ('USER', 'AGENT', 'SYSTEM')),
-    actor        varchar(256)  NOT NULL,
-    action       varchar(64)   NOT NULL,
-    target_type  varchar(32)   NOT NULL,
-    target_id    varchar(128)  NOT NULL,
-    details      jsonb         NOT NULL,
-    trace_id     varchar(32),
+    id              uuid          NOT NULL,
+    occurred_at     timestamptz   NOT NULL,
+    environment_id  uuid          REFERENCES environment (id),  -- null = it concerns every environment
+    actor_type      varchar(8)    NOT NULL CHECK (actor_type IN ('USER', 'SCRIPT', 'AGENT', 'SYSTEM')),
+    actor           varchar(256)  NOT NULL,
+    action          varchar(64)   NOT NULL,
+    target_type     varchar(32)   NOT NULL,
+    target_id       varchar(128)  NOT NULL,
+    details         jsonb         NOT NULL,
+    trace_id        varchar(32),
     PRIMARY KEY (id, occurred_at)
 ) PARTITION BY RANGE (occurred_at);            -- monthly partitions
-CREATE INDEX audit_target_idx ON audit_event (target_type, target_id, occurred_at DESC);
+CREATE INDEX audit_target_idx      ON audit_event (target_type, target_id, occurred_at DESC);
+CREATE INDEX audit_environment_idx ON audit_event (environment_id, occurred_at DESC);
 
 -- Element-wise sum of two equal-length histograms.
 CREATE FUNCTION add_int_arrays(a integer[], b integer[]) RETURNS integer[]
@@ -800,8 +811,11 @@ Base path `/api/v1`. JSON, camelCase, UPPER_SNAKE enums. OpenAPI is generated by
 
 **Versions:** within v1, the API only grows ([§16.1](#161-versions)), so clients have to ignore fields they don't know. Every answer carries `Jobplane-Version`, the version of the replica that gave it. That's how an open page notices an upgrade ([§16.5](#165-the-ui-during-an-upgrade)). Only signed-in callers see it.
 
+**Who sees what:** a list holds only what belongs to environments where the caller has a role, and `totalElements` counts only that. The two exceptions are in [§12.3](#123-authorization).
+
 | Method and path | Request | Response | Errors |
 |---|---|---|---|
+| `GET /me` | None. Needs no role | `CallerResponse`: the caller's email address or `sub`, groups and roles | |
 | `GET /jobs` | filters: `environment`, `service`, `health`, `status`, `q`. Removed jobs are listed only with `status=REMOVED` | `Page<JobSummaryResponse>` | |
 | `GET /jobs/{id}` | | `JobDetailResponse` | `404` |
 | `PATCH /jobs/{id}` | `JobSettingsRequest` | `JobDetailResponse` | `400`, `404` |
@@ -813,12 +827,16 @@ Base path `/api/v1`. JSON, camelCase, UPPER_SNAKE enums. OpenAPI is generated by
 | `GET /jobs/{id}/instances` | `includeGone` (default `true`: gone instances from the last 7 days) | `List<JobInstanceResponse>` | `404` |
 | `GET /jobs/{id}/runs` | `from`, `to`, `status`, `agentId` (one instance) | `Page<RunSummaryResponse>` | |
 | `GET /runs/{id}` | | `RunDetailResponse` | `404` |
-| `GET /runs/{id}/log` | | `RunLogResponse` | `403` (production, below `OPERATOR`), `404` |
+| `GET /runs/{id}/log` | | `RunLogResponse` | `403` (production, without `OPERATOR` or `ADMIN`), `404` |
 | `GET /jobs/{id}/stats` | `from`, `to`, `step` (`MINUTE`, `HOUR`) | `List<StatsPointResponse>` | `400` if the range is too wide for the step |
 | `GET /alerts` | `status`, `environment`, `service`, `type` | `Page<AlertResponse>` | |
 | `PATCH /alerts/{id}` | `AlertUpdateRequest` (`status`: `ACKNOWLEDGED` or `RESOLVED`), `If-Match` | `AlertResponse` | `409` invalid transition, `412`, `428` |
 | `POST /agent-tokens` | `AgentTokenRequest` | `201 AgentTokenCreatedResponse` (full token, shown once) | `400` |
 | `DELETE /agent-tokens/{id}` | | `204` (also when already revoked) | `404` |
+| `GET /role-bindings` | filters: `environment`, `subject` | `Page<RoleBindingResponse>`. The admins from the settings are in it too, marked as such | |
+| `POST /role-bindings` | `RoleBindingRequest` | `201 RoleBindingResponse` | `400`, `403` (not an `ADMIN` where the new role would count) |
+| `DELETE /role-bindings/{id}` | | `204` | `403`, `404` |
+| `POST /sign-outs` | `SignOutRequest`: an email address. Ends all sign-ins of that person ([§12.8](#128-how-long-a-sign-in-lasts)) | `204` (also when they aren't signed in) | `400`, `403` |
 
 Representative records:
 
@@ -1515,6 +1533,8 @@ The server decides from `agent.last_seen_at` and `agent.deregistered_at`, not fr
 - **Runs reported since then:** they're missing from the history, so a job can show one false alert: `MISSED_RUN` when its latest run is missing, or `FAILED_RUN` when a run was in progress at the backup point and its outcome is gone. Either one clears after the job's next normal run.
 - **A waiting run-now command:** it could run a second time, but only if the restore finishes within the command's 10-minute lifetime.
 
+**An older backup may need an older key.** Its channel settings were encrypted with the key of that time. Give the server this key again, next to the new one ([§12.5](#125-secrets-at-rest)).
+
 ### 10.13 Audit trail
 
 Everything people change leaves an entry in `audit_event`. The module that makes the change publishes an event in the same transaction, and `AuditEventListener` turns it into a row:
@@ -1528,6 +1548,7 @@ Everything people change leaves an entry in `audit_event`. The module that makes
 | `ConfigurationChanged` | `catalog`, `notification`, `access` | The person | What was created, changed or deleted (an environment, job settings, a channel, a route or a role), with every changed field before and after |
 | `JobRemoved` | `catalog` | The person | The job's key |
 | `AgentTokenCreated`, `AgentTokenRevoked` | `access` | The person | The token's name, environment and scopes, never the token |
+| `SignInsEnded` | `access` | The person | Whose sign-ins were ended |
 | `AgentRegistered`, `JobDiscovered` | `catalog` | The instance, or the token when a check-in created the job | The instance's attributes and connector version, or the job's key. A live instance that only sends a changed job list isn't recorded again |
 | `JobStale` | `catalog` | The system | The job's key |
 
@@ -1535,6 +1556,8 @@ Everything people change leaves an entry in `audit_event`. The module that makes
 - **No entry is doubled.** Every audited event carries its own ID, time and trace ID. The ID and time become the row's primary key, so a second delivery changes nothing (`ON CONFLICT DO NOTHING`).
 - **No secret is recorded.** A channel's settings hold webhook addresses and passwords, so the event carries only the names of the fields that changed. The values stay out of the event log too, where they would be stored unencrypted.
 - **No endpoint is forgotten.** An integration test calls every `/api/v1` endpoint that changes something, and fails if one leaves no entry. Only test deliveries are exempt, because they change nothing.
+- **Every entry knows its environment.** `environment_id` is empty if the change concerns all of them, such as a new channel. It decides who may read the entry ([§12.3](#123-authorization)).
+- **Scripts are named too.** What a script changed carries `SCRIPT` and the `sub` of its JWT. If the JWT holds an email address, the script acts for that person, so the entry names the person.
 
 ### 10.14 Lock order and deadlocks
 
@@ -1637,12 +1660,15 @@ send, in parallel and without an open transaction:
 | Answer | Kind of problem | What happens |
 |---|---|---|
 | None, `408`, `429`, `5xx`, or a mail server's temporary error (SMTP `4xx`) | Temporary | Tried again after 1, 5 and 15 minutes, then every hour, for 24 hours. After that it's `FAILED` |
+| None, because this replica doesn't have the key for the channel's settings ([§12.5](#125-secrets-at-rest)) | Temporary | The same. So no message is lost while a new key reaches one replica after the other |
 | Any other `4xx`, a redirect, an address that the server refuses to call ([§12.6](#126-outbound-calls)), a mail server's permanent error (SMTP `5xx`), or a channel that has been switched off | Permanent | `FAILED` at once, because trying again wouldn't help |
 
 - **The alert is never lost.** It stays in the UI the whole time, and its page shows each message with its status and last error.
 - **A crash needs no clean-up.** Claiming a row already sets its next try. If the replica stops while it's sending, another one tries again after the pause, so a message can arrive twice.
 - **"Resolved" never overtakes "opened".** After an outage of the channel, people get both, in the right order.
 - **One dead channel doesn't slow down the others.** Each has its own circuit breaker (Resilience4j). While that's open, its messages are put off by a minute, which doesn't count as a try.
+- **What a message says:** which job or service it's about, in which environment, what's wrong and since when, and a link to Jobplane. For a failed run, also the type of the error, such as `QueryTimeoutException`. It never quotes the error message or the log, because everyone in the channel could read them.
+- **`last_error` never holds the address.** The address of a webhook is a secret, and Spring writes it into the text of its exceptions. So this column and the server's log get only the kind of problem, such as `TIMEOUT` or `HTTP 404`.
 - **Test messages** from the UI are sent at once, without a row and without retries, because the person is waiting for the result.
 
 ### 10.17 Internal events that aren't handled
@@ -1692,7 +1718,7 @@ Two settings matter here:
 | `ConnectorStats` | Plain counters in memory: events waiting, events dropped and failed sends, each with its reason. They need no library, so every connector has them |
 | `ConnectorMetrics` | Shows `ConnectorStats` as the `jobplane.connector.*` metrics ([§14](#14-observability)). It's a Micrometer `MeterBinder`, and is only loaded if the app has Micrometer |
 | `RunLogBuffers` | One bounded buffer per running run: first 100 lines plus last 400 lines, 64 KB cap, at most 50 concurrent buffers |
-| `LogRedactor` | Replaces secrets with `[REDACTED]` before upload: bearer tokens, `password=`/`secret=`/`token=`/`api_key=` pairs, AWS access keys, JWTs, GitHub tokens (`ghp_`, `github_pat_`), `jp_agt_` tokens, PEM private keys |
+| `SecretRedactor` | Replaces secrets with `[REDACTED]` in everything a job has written, before it leaves the app: log lines, error messages and the results of commands ([§12.9](#129-secrets-in-what-jobs-write)). It finds bearer tokens, `password=`/`secret=`/`token=`/`api_key=` pairs, passwords in URLs (`//user:password@`), the addresses of Slack and Discord webhooks, AWS access keys, JWTs, GitHub tokens (`ghp_`, `github_pat_`), `jp_agt_` tokens and PEM private keys |
 | `ProtocolJson` | Reads and writes protocol messages with the vendored Gson streaming `JsonReader` and `JsonWriter` (relocated to `io.jobplane.connector.internal.json`): ISO-8601 dates, camelCase fields, unknown fields ignored. No JSON library on the app's classpath is touched, so apps pinned to old Jackson versions can't conflict |
 
 **What the connector does with each answer:**
@@ -1750,17 +1776,17 @@ Known limits, to confirm in an early spike: the aspect needs the bean to be prox
 | Registering again | Sends no `openRuns`, then reports the Jobs it can see, oldest first, as it does after a restart. It leaves out starts and ends that are more than 7 days old, because the server would turn them down ([§6](#6-connector-protocol-contract)). Reports the server already has change nothing ([§10.1](#101-event-batch-ingest)). It also registers again when a CronJob was added, changed or deleted. It reads the list only once its informers have synced, so a restart never reports half a list |
 | Job mapping | `jobKey = <namespace>/<name>`. Schedule uses the `UNIX` dialect with `spec.timeZone`, or the configured cluster default (usually UTC). `concurrencyPolicy: Allow` maps to `ALLOWED`; `Forbid` and `Replace` map to `SINGLE_EXPECTED`. Guard is `K8S_CONTROLLER`. Owner comes from `jobplane.io/owner`, work key from `jobplane.io/work-key` |
 | Run mapping | `runId` = Job UID. `startedAt` = `status.startTime`. Finished on the `Complete` or `Failed` condition. `scheduledFor` comes from the `batch.kubernetes.io/cronjob-scheduled-timestamp` annotation, or from the Job name suffix (scheduled time in minutes since epoch). `MANUAL` when annotated `cronjob.kubernetes.io/instantiate: manual`. `executor` is the pod and node that ran it (`k8s.pod.name`, `k8s.node.name`), so the run page names the real machine, not the watcher. Exit code and end reason from the last pod's termination (`OOMKilled` maps to `OOM_KILLED`, `Evicted` to `EVICTED`, a non-zero exit to `EXIT_CODE`) or the Job's condition (`DeadlineExceeded` to `DEADLINE_EXCEEDED`, `BackoffLimitExceeded` to `BACKOFF_LIMIT`). A Job that's deleted while it runs, by a cancel command, by hand or together with its CronJob, ends as `INTERRUPTED` (`CANCELLED`) |
-| Logs | On failure, the last 400 lines (64 KB cap) of the failed pod's main container, redacted |
+| Logs | On failure, the last 400 lines (64 KB cap) of the failed pod's main container, with secrets removed. With `jobplane.logs.capture=NONE`, the agent reads no logs, and the chart leaves out the right to |
 | Pause, resume | JSON merge patch `{"spec":{"suspend":true}}` and `false` |
 | Reschedule | Validated with cron-utils (`UNIX`), then patched into `spec.schedule` |
 | Marking its changes | The same patch sets an annotation: `jobplane.io/paused: "true"` for a pause, or `jobplane.io/original-schedule` with the schedule it replaced. Undoing the change removes the annotation and puts the original schedule back. So after a restart the agent still knows which changes are its own, registers the CronJob with its original schedule, and leaves alone one that a team suspended itself |
-| Run now | Creates a Job from `spec.jobTemplate`, named `<cronjob, truncated>-jp-<first 8 hex of commandId>`, annotated with `jobplane.io/command-id` and `cronjob.kubernetes.io/instantiate: manual`, owned by the CronJob. `AlreadyExists` counts as success. `TARGETED_TRIGGER` is never offered, because Kubernetes picks the pod |
+| Run now | Offered (`TRIGGER`) only for CronJobs in `jobplane.agent.run-now-namespaces`, which is empty by default (see below). Creates a Job from `spec.jobTemplate`, named `<cronjob, truncated>-jp-<first 8 hex of commandId>`, annotated with `jobplane.io/command-id` and `cronjob.kubernetes.io/instantiate: manual`, owned by the CronJob. `AlreadyExists` counts as success. `TARGETED_TRIGGER` is never offered, because Kubernetes picks the pod |
 | Cancel | Deletes the Job with background propagation |
 | Replica hints | Finds the Deployment for each service by the same label rules as job mapping and reports `max(spec.replicas, hpa.maxReplicas)` as `SERVICE_TOPOLOGY` |
 | Health and metrics | Spring Boot Actuator on port 8081, and nothing else listens: `/actuator/health/liveness` and `/readiness` for Kubernetes, and `/actuator/prometheus` with the `jobplane.connector.*` metrics. The chart opens this port only to the monitoring namespace, and can add a `PodMonitor` for Prometheus Operator |
-| Read-only mode | `jobplane.agent.read-only=true` declares no capabilities. The chart then binds a role without `patch`, `create` or `delete` |
+| Read-only mode | `jobplane.agent.read-only=true` declares no capabilities. The chart then binds a role without `patch` and `delete`, and never the one for run now |
 
-RBAC. Bind the ClusterRole with a RoleBinding in each watched namespace, not a ClusterRoleBinding:
+**Permissions.** The chart binds `jobplane-agent` with a RoleBinding in each watched namespace, and `jobplane-agent-run-now` only in those where run now is allowed. Neither gets a ClusterRoleBinding:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -1773,7 +1799,7 @@ rules:
     verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["get", "list", "watch", "create", "delete"]
+    verbs: ["get", "list", "watch", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
@@ -1788,6 +1814,15 @@ rules:
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jobplane-agent-run-now
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: jobplane-agent-leader-election
@@ -1798,7 +1833,60 @@ rules:
     verbs: ["get", "create", "update"]
 ```
 
-`create` on Jobs would let a compromised agent start arbitrary pods in the watched namespaces. For hardening, the chart can install a `ValidatingAdmissionPolicy` that only allows Jobs created by the agent's service account when they are owned by a CronJob.
+**Why run now has a role of its own.** Whoever may create Jobs in a namespace can run any container there, and so read its secrets. Kubernetes can't limit that right to what's already in a CronJob. A policy sees only the request, and whoever creates a Job also fills in which CronJob owns it. So the agent gets the right only where someone has switched run now on. For all other CronJobs it doesn't declare `TRIGGER`, so the UI offers no button, and a request gets `409 CAPABILITY_NOT_SUPPORTED`. If `run-now-namespaces` names a namespace that the agent doesn't watch, the agent doesn't start.
+
+**The policy.** RBAC can't say which part of a CronJob may change, so `patch` alone would let the agent swap its container. It could even get a CronJob deleted, by giving it a made-up owner: Kubernetes removes objects whose owner doesn't exist. The chart therefore installs a `ValidatingAdmissionPolicy`. It applies to the agent's identity and to nobody else:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: jobplane-agent
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: ["cronjobs"]
+        operations: ["UPDATE"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: ["jobs"]
+        operations: ["DELETE"]
+  matchConditions:
+    - name: only-the-agent
+      expression: request.userInfo.username == 'system:serviceaccount:jobplane:jobplane-agent'
+  validations:
+    - expression: request.operation != 'UPDATE' || object.spec.jobTemplate == oldObject.spec.jobTemplate
+      message: The Jobplane agent may change when a CronJob runs, never what it runs.
+    - expression: >-
+        request.operation != 'UPDATE' || object.metadata.?ownerReferences.orValue([])
+        == oldObject.metadata.?ownerReferences.orValue([])
+      message: The Jobplane agent may not change which object a CronJob belongs to.
+    - expression: >-
+        request.operation != 'DELETE' || (has(oldObject.metadata.ownerReferences)
+        && oldObject.metadata.ownerReferences.exists(o, o.kind == 'CronJob'))
+      message: The Jobplane agent may delete only Jobs that belong to a CronJob.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: jobplane-agent
+spec:
+  policyName: jobplane-agent
+  validationActions: ["Deny"]
+```
+
+This kind of policy is stable since Kubernetes 1.30, so the agent needs that version. The chart says so (`kubeVersion: ">=1.30.0-0"`), and `helm install` refuses an older cluster.
+
+**What someone could do who took over the agent:**
+
+| Where | The worst they could do |
+|---|---|
+| In read-only mode | Send false reports, and read the logs of every pod in the watched namespaces. Kubernetes can't limit that right to the pods of CronJobs, but `jobplane.logs.capture=NONE` takes it away |
+| By default | Also pause, reschedule and cancel CronJobs |
+| In a namespace with run now | Also run any container, and so read the secrets there. Keep this list short, and enforce the Pod Security Standard `restricted` in these namespaces, which makes it much harder to get from a container onto the node |
 
 ## 12. Security implementation
 
@@ -1807,8 +1895,13 @@ rules:
 | Order | Matcher | Configuration |
 |---|---|---|
 | 1 | `/connect/**` | Stateless. CSRF off (no cookies). `AgentTokenAuthenticationFilter`. Registrations, event batches, check-ins and run logs need `SCOPE_INGEST`; polls and command results need `SCOPE_CONTROL` |
-| 2 | `/api/**`, `/oauth2/**`, `/login/**`, `/logout`, the UI | OIDC login (backend-for-frontend) with Spring Session JDBC, so any replica serves any session. Session cookie `__Host-JOBPLANE_SESSION` (Secure, HttpOnly, SameSite=Lax). CSRF on, using Spring Security's SPA cookie-to-header pattern. Requests with a bearer JWT use the resource-server path and skip CSRF. RP-initiated logout at the IdP. What still works while the IdP is down is in [§12.7](#127-when-the-identity-provider-is-down) |
+| 2 | `/api/**`, `/oauth2/**`, `/login/**`, `/logout`, the UI | OIDC login (backend-for-frontend) with Spring Session JDBC, so any replica serves any session. Session cookie `__Host-JOBPLANE_SESSION` (Secure, HttpOnly, SameSite=Lax). `SessionMaxAgeFilter` ends a sign-in that's too old ([§12.8](#128-how-long-a-sign-in-lasts)). CSRF on, using Spring Security's SPA cookie-to-header pattern. Requests with a bearer JWT use the resource-server path and skip CSRF. RP-initiated logout at the IdP. What still works while the IdP is down is in [§12.7](#127-when-the-identity-provider-is-down) |
 | 3 | Actuator, on the management port (not exposed by the Ingress) | Health probes and Prometheus scrape permitted. Everything else denied |
+
+**Tokens of scripts.** A script calls `/api/v1` with a JWT from the same identity provider. The server accepts it only if it comes from the configured issuer, hasn't run out, and was made for Jobplane: its `aud` has to name one of the configured audiences. By default, Spring Security checks only the first two. Another app in the company could then take a token that someone gave it, and act as that person here. So the `JwtDecoder` also gets a `JwtClaimValidator` for `aud`.
+
+- **Without a configured audience, the server refuses every JWT.** This door stays shut until someone needs it.
+- **The audience is a name of its own,** such as `jobplane-api`. If it's the client ID that the UI signs people in with, the server doesn't start. Otherwise, the ID token of a person would also work as an API token.
 
 **Content security policy.** The UI is one file with its script and styles inside ([§16.5](#165-the-ui-during-an-upgrade)), and a browser runs inline code only if the policy names its hash. So the page is sent with:
 
@@ -1828,7 +1921,33 @@ Any other script is blocked, also one that someone managed to put into a job's n
 
 ### 12.3 Authorization
 
-`JobplanePermissionEvaluator` resolves a target (job, alert, run, environment) to its environment, then to the caller's effective role. It takes the highest of the bindings for the user's email and IdP groups (claim set by `security.groups-claim`), for that environment or for all environments. Controllers use `@PreAuthorize("@access.can(#jobId, 'OPERATE')")`. Role lookups are cached per session for 60 s. With no binding, access is denied. Bootstrap admins come from required configuration.
+A role binding gives one role to one person, group or script, in one environment or in all of them. With no binding, nothing is allowed. Each role stands for a few permissions:
+
+| Permission | What it covers | Roles that have it |
+|---|---|---|
+| `VIEW` | Seeing jobs, runs, statistics, instances and alerts, and job logs outside production | `VIEWER`, `OPERATOR`, `AUDITOR`, `ADMIN` |
+| `OPERATE` | Controlling jobs, changing their settings, removing them, acknowledging and resolving alerts. Seeing job logs in production | `OPERATOR`, `ADMIN` |
+| `AUDIT` | Reading the audit trail, the roles, and the lists of tokens, channels and routes. No list shows a token or a channel's settings | `AUDITOR`, `ADMIN` |
+| `MANAGE` | Changing tokens, roles, routes, channels and environments, and ending sign-ins | `ADMIN` |
+
+- **Roles add up.** Someone with several bindings, for example through two groups, has the permissions of all of them.
+- **A role counts only where it was given.** A binding for staging covers what belongs to staging: its jobs, tokens, routes, role bindings and audit entries. Everything else needs a binding for all environments: channels, environments themselves, routes and role bindings for all environments, the audit entries about these, and ending sign-ins. A new role binding is checked against the environment that it names. So an admin of staging can't make anyone an admin of production, themselves included.
+- **Lists are filtered in the query.** It gets the caller's environments from `CallerAccess.scopeOf(permission)`, so pages and counts are right. An integration test calls every list as someone who has a role in one environment only.
+- **Two lists show a little more** to every `ADMIN` and `AUDITOR`. One is the roles that were given for all environments, because they count in each of them. The other is the names and types of all channels, because a route has to name one.
+- **Single things** are checked before the controller runs, with `@PreAuthorize("@access.can(#jobId, 'OPERATE')")`. `JobplanePermissionEvaluator` finds the environment of the job, run or alert, and then the caller's roles there.
+- **A removed role stops working within a minute.** Bindings are cached for 60 s per caller.
+
+**Who the caller is.** `CallerSubjects` says which bindings match a caller:
+
+| Binding for a | Names | Good to know |
+|---|---|---|
+| `USER` | An email address | It doesn't count if the provider says that nobody has checked it (`email_verified: false`). With some providers, people can enter any address they like |
+| `GROUP` | A group from the claim `security.groups-claim` | The members are managed in the identity provider |
+| `SCRIPT` | The `sub` of a JWT | The provider gives every client a `sub` of its own. The client ID wouldn't do, because it's also in the tokens of people who sign in through the same client |
+
+- **Giving a script its role:** a `sub` is often a long ID that nobody knows by heart. So the script calls `GET /me` once, which needs no role and shows it. An admin then adds the role, and says in `description` what the script is for.
+- **The first admins** are the email addresses in `security.admins`. They're `ADMIN` in every environment for as long as they're listed there. The server never stores this, so whoever is taken off the list has lost the role after the restart. The role list shows them as "from the settings", and nobody can remove them in the UI. So nobody can lock everyone out either.
+- **An email address can go to someone else later.** So remove the roles of people who leave, or give roles to groups in the first place.
 
 ### 12.4 Input limits
 
@@ -1838,7 +1957,19 @@ Any other script is blocked, also one that someone managed to put into a job's n
 
 ### 12.5 Secrets at rest
 
-`ChannelConfigCipher` uses AES-256-GCM with a 12-byte random nonce, a 128-bit tag, and the channel ID as associated data. Stored layout: `version (1 byte) | key id (1 byte) | nonce | ciphertext and tag`. The key comes from `jobplane.server.security.encryption-key` (required, base64 of 32 bytes). The key-id byte leaves room for rotation later.
+`ChannelConfigCipher` uses AES-256-GCM with a 12-byte random nonce, a 128-bit tag, and the channel ID as associated data. Stored layout: `version (1 byte) | key number (1 byte) | nonce | ciphertext and tag`.
+
+**Every key has a number.** The settings `security.encryption-keys.1`, `.2` and so on each hold 32 random bytes in base64, and the server needs at least one of them. It encrypts with the highest number. When it decrypts, the stored number says which key to take. Numbers go up to 255.
+
+**To change the key:**
+
+1. Add a new one with the next number, next to the old one, and restart the replicas one after the other.
+2. Wait a day. Once a night, `ChannelKeyRotation` encrypts the settings of every channel again that still uses an older key. Then it logs which keys the server no longer needs. It locks one channel at a time (`SKIP LOCKED`), so it doesn't disturb anyone who's editing one, and two replicas don't do the same work.
+3. Take the old key out of the server's settings. Keep a copy for as long as you keep backups from that time.
+
+- **During the restart,** a replica that doesn't have the new key yet can't send to a channel that was saved with it. The message waits and is tried again ([§10.16](#1016-sending-notifications)).
+- **A key that's still needed is missing,** because someone removed it too early, or after restoring an old backup. The server logs an error, the channel's page says which number is missing, and the messages wait for up to 24 hours. Add the key again, or enter the settings of the channel again.
+- **If a key has leaked,** changing it isn't enough. Whoever has it and an old backup can read the settings, so change the secrets in the channels too, such as the address of a webhook.
 
 ### 12.6 Outbound calls
 
@@ -1858,7 +1989,7 @@ Only new sign-ins need the provider. Everything else goes on without it:
 
 | Who or what | Why it goes on |
 |---|---|
-| People who are signed in | Their sessions are in PostgreSQL |
+| People who are signed in | Their sessions are in PostgreSQL. A sign-in still ends when its time is up ([§12.8](#128-how-long-a-sign-in-lasts)), and the next one needs the provider |
 | Automation with a JWT | The server verifies JWTs with the provider's public keys, which it keeps in memory and loads again after 5 minutes. While it can't reach the provider, it uses the last ones it got, for up to 24 hours. A JWT still ends at its own expiry time |
 | Connectors | Jobplane issues and checks their tokens itself ([§12.2](#122-agent-tokens)) |
 | A replica that starts | It asks for the provider's settings when it first needs them, not at startup |
@@ -1871,6 +2002,34 @@ How that's built:
 - **A wrong address still shows up:** right after the start, each replica loads the settings and the keys once in the background, and logs an error if it can't. That also means it has the keys before the first outage.
 - **Time limits:** `IdentityProviderClient` makes every call to the provider, with 2 s to connect and 5 s for the answer. That includes fetching the settings, because `ClientRegistrations.fromIssuerLocation` has fixed limits of 30 s. The client checks that the settings name the configured issuer, then hands them to `ClientRegistrations.fromOidcConfiguration`, which doesn't check that itself.
 
+### 12.8 How long a sign-in lasts
+
+When someone signs in, the identity provider says who they are, which groups they're in, and that their account still works. Jobplane doesn't ask again, so the older a sign-in is, the less it's worth. It ends in one of four ways:
+
+| When | How |
+|---|---|
+| The person signs out | The session is deleted, and the provider is told |
+| 30 minutes pass without a request | Spring Session's default. It isn't enough on its own, because a page that refreshes itself keeps the session alive |
+| 8 hours after signing in, whatever happens | `SessionMaxAgeFilter` looks at the time at which the provider issued the ID token (`iat`), and ends the session if that's longer ago than `security.session-max-age`. OWASP recommends 4 to 8 hours for an app that people use all day |
+| An admin ends it | `POST /sign-outs` deletes all sessions of a person at once (`findByPrincipalName` in Spring Session), and leaves an audit entry |
+
+- **Signing in again is usually only a redirect.** The next request gets `401`, and the page sends the person to the provider. If the provider still knows them, they're back without typing anything, and with their current groups.
+- **When someone leaves the company,** it's enough to close their account at the provider: they can't sign in again, and their last sign-in ends within 8 hours. To end it at once, an admin signs them out as well. Taking away only a role in Jobplane isn't enough if they have another one through a group.
+- **People are known by their email address everywhere,** in lower case: in role bindings, in the audit trail and in the session table. So `SecurityConfig` makes it the name of the signed-in person (`Authentication.getName()`), which is also what Spring Session stores. If the provider doesn't send an email address, the sign-in fails, and the log says which claim is missing.
+- **A JWT can't be ended early.** It stops working at its own expiry time. Taking away the role of its `sub` works within a minute.
+- **The provider can't end a sign-in here by itself.** That's called back-channel logout, and not every provider offers it. It's planned for later ([HLD §14](02-high-level-design.md#14-deferred-to-later-releases)).
+
+### 12.9 Secrets in what jobs write
+
+Log lines, error messages and the results of commands come from the job, so they can hold anything. An error message may quote a connection string, for example, with the password in it. All three are cleaned twice, with the same patterns (`SecretPatterns`):
+
+1. In the connector, before they leave the app (`SecretRedactor`, [§11.1](#111-connector-core)).
+2. On the server, before they're stored (`RedactionService`). That covers older connectors, which know fewer patterns, and scripts that send a log themselves.
+
+- **An error message is cleaned first and shortened afterwards.** Half a secret might not be recognised.
+- **Patterns find only what has a known shape.** A password that stands alone in a sentence stays. That's why job logs in production need the role `OPERATOR` or `ADMIN`, and why alert messages quote neither logs nor errors.
+- **Everyone who can see a run can see its error message,** in production too. Without it, a failed run would say very little.
+
 ## 13. Configuration properties
 
 Environment-specific values are required and have no fallback anywhere. Tuning defaults live in the properties records (`@DefaultValue`), not in `application.yml`.
@@ -1881,10 +2040,11 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 |---|---|---|---|
 | `spring.datasource.url`, `.username`, `.password` | Yes | | Database |
 | `spring.security.oauth2.client.registration.jobplane.*`, `…provider.jobplane.issuer-uri` | Yes | | OIDC login |
-| `spring.security.oauth2.resourceserver.jwt.issuer-uri` | Yes | | API automation |
+| `spring.security.oauth2.resourceserver.jwt.issuer-uri`, `.audiences` | For scripts | (none: every JWT is refused) | Who issues their JWTs, and the name these have to be made for ([§12.1](#121-filter-chains)) |
 | `jobplane.server.public-url` | Yes | | Links in notifications, redirects |
-| `jobplane.server.security.encryption-key` | Yes | | AES-256 key, base64 |
-| `jobplane.server.security.bootstrap-admins` | Yes | | Subjects that start as `ADMIN` |
+| `jobplane.server.security.encryption-keys.<number>` | At least one | | AES-256 keys, base64. The highest number encrypts ([§12.5](#125-secrets-at-rest)) |
+| `jobplane.server.security.admins` | Yes | | Email addresses of people who are `ADMIN` in every environment, for as long as they're listed ([§12.3](#123-authorization)) |
+| `jobplane.server.security.session-max-age` | No | `8h` | How long a sign-in lasts at most ([§12.8](#128-how-long-a-sign-in-lasts)) |
 | `jobplane.server.security.groups-claim` | No | `groups` | IdP claim holding group names |
 | `jobplane.server.ingest.max-batch-events` | No | `500` | |
 | `jobplane.server.ingest.max-batch-size` | No | `1MB` | |
@@ -1924,6 +2084,19 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | `jobplane.logs.max-size` | No | `64KB` | |
 | `jobplane.instance.attributes` | No | (empty) | Extra instance attributes, merged last |
 
+**Kubernetes agent (`jobplane.*`)**
+
+| Property | Required | Default | Purpose |
+|---|---|---|---|
+| `jobplane.server-url`, `jobplane.token` | Yes | | As in the starter |
+| `jobplane.agent.namespaces` | Yes | | The namespaces whose CronJobs it watches |
+| `jobplane.agent.run-now-namespaces` | No | (none) | Those of them in which run now is allowed ([§11.3](#113-kubernetes-agent)) |
+| `jobplane.agent.read-only` | No | `false` | The agent only watches, and changes nothing |
+| `jobplane.agent.default-time-zone` | No | `UTC` | The time zone of the cluster, for CronJobs without a `timeZone` |
+| `jobplane.logs.capture` | No | `ON_FAILURE` | `ON_FAILURE` or `NONE` |
+
+The chart sets these from its values, and gives the agent only the rights that they need.
+
 ## 14. Observability
 
 **Health checks** (Spring Boot Actuator, on the management port)
@@ -1959,7 +2132,7 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | `jobplane.control.notify.reconnects` | Counter | |
 | `jobplane.db.deadlocks` | Counter | `operation`. Should stay at 0 ([§10.14](#1014-lock-order-and-deadlocks)) |
 | `jobplane.agents.connected` | Gauge | `connectorType` |
-| `jobplane.maintenance.last_success` | Gauge (timestamp) | `task` (partitions, retention, downsampling, learning, republish) |
+| `jobplane.maintenance.last_success` | Gauge (timestamp) | `task` (partitions, retention, downsampling, learning, keys, republish) |
 | `jobplane.connector.buffer.size` | Gauge | (connector side) |
 | `jobplane.connector.events.dropped` | Counter | `reason` (`buffer_full`, `batch_dropped`, `turned_down`; connector side) |
 | `jobplane.connector.ship.failures` | Counter | `reason` (`no_answer`, `busy`, `server_error`, `refused`, `token`; connector side) |
@@ -1980,12 +2153,12 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 
 | Level | What | How |
 |---|---|---|
-| Unit | Rules (including double-run risk and lock settings at their boundaries), calculators, sampling, redactor, token codec, cipher, URL validator, protocol validation, and the rules for migration files ([§16.3](#163-updating-the-database)) | JUnit, Mockito, AssertJ. No Spring context |
+| Unit | Rules (including double-run risk and lock settings at their boundaries), calculators, sampling, redactor, token codec, cipher (also with several keys, and with one missing), URL validator, protocol validation, and the rules for migration files ([§16.3](#163-updating-the-database)) | JUnit, Mockito, AssertJ. No Spring context |
 | Property-based | Calculator invariants (`nextExpectedAfter(lastExpectedAtOrBefore(t)) > t`, monotonic results), histogram merge associativity, sampling never drops failures | JUnit's `@ParameterizedTest` with a few thousand random inputs. The seed is fixed, so every run gets the same inputs, and a failure can be repeated |
 | Characterization | Calculator against the real scheduler for two years of times, including daylight-saving days in `America/New_York`, `Europe/London`, `Australia/Lord_Howe` (30-minute shift) and `Asia/Kathmandu` (+05:45) | Spring `CronExpression` and Quartz `CronExpression` directly. Kubernetes fixtures generated once from robfig/cron, the library the CronJob controller uses, and committed |
-| Integration | Repositories (upserts, `SKIP LOCKED` claims and desired-state changes with two concurrent transactions, two event batches that name the same jobs in opposite order, an event batch and a registration for the same jobs at the same moment, a provoked deadlock that the retry gets past, a webhook whose name leads to an internal address only on the second lookup, partition routing, retention deletes including an alert with delivery records), controllers with security, an audit entry from every endpoint that changes something ([§10.13](#1013-audit-trail)), long-poll wake-up across two server contexts sharing one database, `SHOW` for the three PostgreSQL timeouts in [§10.15](#1015-database-time-limits), and a new server whose `/actuator/prometheus` lists every counter at 0 ([§14](#14-observability)) | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
+| Integration | Repositories (upserts, `SKIP LOCKED` claims and desired-state changes with two concurrent transactions, two event batches that name the same jobs in opposite order, an event batch and a registration for the same jobs at the same moment, a provoked deadlock that the retry gets past, a webhook whose name leads to an internal address only on the second lookup, partition routing, retention deletes including an alert with delivery records), controllers with security, an audit entry from every endpoint that changes something ([§10.13](#1013-audit-trail)), every list called by someone with a role in one environment only ([§12.3](#123-authorization)), long-poll wake-up across two server contexts sharing one database, `SHOW` for the three PostgreSQL timeouts in [§10.15](#1015-database-time-limits), and a new server whose `/actuator/prometheus` lists every counter at 0 ([§14](#14-observability)) | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
 | Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, a run's end that the server turns down (counted, and the connector registers again), an app without Micrometer, the trace ID from the MDC and from OpenTelemetry, ShedLock guard and lock settings reported, and a copy that loses the ShedLock lock reports nothing (both ShedLock modes) | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
-| Kubernetes agent | Informers, mapping, suspend, trigger, `AlreadyExists`, read-only mode, a CronJob deleted while the agent runs | fabric8 `KubernetesMockServer` (CRUD mode). Nightly CI end-to-end on kind |
+| Kubernetes agent | Informers, mapping, suspend, trigger, `AlreadyExists`, read-only mode, no `TRIGGER` outside the run-now namespaces, a CronJob deleted while the agent runs | fabric8 `KubernetesMockServer` (CRUD mode). Nightly CI end-to-end on kind, which also tests the admission policy, because the mock server ignores it |
 | End-to-end flows | Each flow below, happy path and primary failure path | Server + local PostgreSQL + demo Spring app + fake webhook receiver |
 | UI | Login, job list, pause, run now | Playwright against the Compose stack in CI |
 | Older connectors | Every release adds the messages that its connectors send to the test data: registrations, event batches, polls, results and check-ins. The server, with its clock set to the day of the recording, has to accept all of them, and they have to match today's JSON Schemas | JSON files in `jobplane-protocol/src/test/resources/messages/<version>/`. Checked in every build, however many versions there are |
@@ -2021,13 +2194,17 @@ End-to-end business flows:
 | Server outage | Down for 5 minutes with a job in progress: no alerts, and the run finishes normally. Down for a day: no job becomes `STALE` | An instance that crashed during the outage: its run becomes `LOST` once the 90 s wait is over |
 | Database stops answering | A small TCP proxy between server and database stops forwarding during a save: `503` after about 9 s, and once it forwards again, the same batch is stored once. In between, readiness answers `503` and liveness `200` | The wake-up connection dies the same way: noticed within 20 s, and a pause made in between still arrives. A lock that stays busy: `503` after three tries, and nothing is dropped |
 | Database restore | A pause made after the backup ends, and a new pause reaches running instances without a restart | An instance the restored database doesn't know gets `404`, registers again, and its buffered events are stored once |
-| Kubernetes control | Suspend, run now, reschedule; undoing a pause or a reschedule still works after the agent restarted | `AlreadyExists` treated as success; read-only mode offers no controls |
+| Kubernetes control | Suspend, reschedule and cancel, and run now in a namespace that allows it; undoing a pause or a reschedule still works after the agent restarted | Run now in any other namespace: `409 CAPABILITY_NOT_SUPPORTED`. With the agent's own identity, Kubernetes refuses to change a CronJob's container or owner, and to delete a Job that no CronJob owns. `AlreadyExists` treated as success; read-only mode offers no controls |
 | First install with CronJobs | The runs of the last week fill the history and raise no alert. The next run that fails does | A run that ended three weeks ago, sent anyway: `TIMESTAMP_OUT_OF_RANGE`, and the rest of its batch is stored |
 | Server off for ten days | The missing daily partitions exist before the server is ready, and what connectors kept from the last week is stored | The Kubernetes agent restarts and reports the same Jobs again: nothing is counted twice, and no alert opens or closes |
 | Kubernetes failures | An out-of-memory pod ends the run as `FAILED` (`OOM_KILLED`) with the pod and node recorded | Watcher silent, or handing over to its standby: its runs stay in flight, report their real outcome later, and can still be cancelled |
 | Identity provider down | A replica starts. Connectors, people who are signed in and a valid JWT keep working, the JWT also after a key refresh has failed | A replica that started during the outage answers a JWT with `503`. A new sign-in shows an error, and works once the provider is back, without a restart |
-| Access control | Operator triggers a run | Viewer gets 403; production logs need `OPERATOR` |
+| Access control | Operator triggers a run. An admin of staging gives someone a role there. An auditor of production reads the audit trail, and also sees the roles given for all environments | Viewer gets 403; production logs need `OPERATOR` or `ADMIN`. The admin of staging can't give anyone a role in production or in all environments, and can't add a channel. The auditor can't change anything |
+| A script with a JWT | `GET /me` shows its `sub`. Once that has a role, the script pauses a job, and the audit trail names it | A JWT that was made for another app, or an ID token: `401`. No role yet: `403`. No audience configured: `401` for every JWT |
+| Ending a sign-in | An admin signs someone out: their next click asks them to sign in | A sign-in that's more than 8 hours old ends, even if a page has sent requests all the time. Someone taken off `security.admins` is no longer an admin after the restart |
 | Token revocation | Revoked token stops working | Next call returns 401 |
+| A new encryption key | With a second key added, messages still get through. The nightly task encrypts every channel again, and then the server works without the first key | The first key is removed too early: messages wait, and are sent once it's back |
+| A secret in an error message | A job fails, and its error quotes a password: the run's page shows `[REDACTED]`, and the alert message names only the type of the error | A connector that doesn't clean it: the server does, before it stores anything. Slack can't be reached: the alert's page says `TIMEOUT`, never the address |
 | Audit trail | A pause, a run now, a job setting, a channel, a role and an alert resolved by hand each leave one entry with the person's name | A changed Slack address leaves the field's name, never the address. An event delivered twice leaves one entry |
 | Server upgrade | Old and new replicas share the work: every report is stored once, there's no false alert, and connectors and open pages keep working. After going back, the old version reads everything the new one has stored | A migration fails: nothing of it stays, the new replica never gets ready, and the old ones keep working. A minor version was skipped: the new replica changes nothing and names the version to install first |
 | A long database update | On `kind`, one that takes 3 minutes finishes without a restart, and a second new replica waits for it | The replica is killed in the middle: the next one starts the update from the beginning |
@@ -2167,12 +2344,11 @@ There are no sticky sessions. During an upgrade, one request of a page can reach
 3. Characterization results for daylight-saving behaviour per framework.
 4. Job identity across renames, and whether a work key should also carry identity across a rename.
 5. UI wireframes.
-6. Helm values and RBAC variants (full and read-only).
+6. Helm values, including the RBAC variants (read-only, the default, run now).
 7. Product name and license.
 8. Designs for `jobctl` and the Python adapter. A `jobctl` instance lives only as long as one run, so its sign-off must not make the service look silent.
 9. Runs the Kubernetes agent watches need an end when their Job was deleted while nobody was watching, or when the report of their end was dropped.
 10. What deleting a notification channel does to its routes and delivery records.
-11. Whether to remove secrets from error messages, as already happens for logs.
-12. Quartz with a database job store keeps pauses and schedule changes in its own tables. After a restart, the connector needs a way to recognise the ones it made, as the Kubernetes agent does.
-13. Which value wins when a job setting is given in the code (`@JobplaneJob`) and also changed in the UI. If the code wins, the next deploy silently undoes the change.
-14. Whether a skipped run gets a row of its own. `run.status` allows `SKIPPED`, but a `RUN_SKIPPED` event has no run ID, so skips are only counted in the summaries.
+11. Quartz with a database job store keeps pauses and schedule changes in its own tables. After a restart, the connector needs a way to recognise the ones it made, as the Kubernetes agent does.
+12. Which value wins when a job setting is given in the code (`@JobplaneJob`) and also changed in the UI. If the code wins, the next deploy silently undoes the change.
+13. Whether a skipped run gets a row of its own. `run.status` allows `SKIPPED`, but a `RUN_SKIPPED` event has no run ID, so skips are only counted in the summaries.

@@ -9,7 +9,7 @@
 | Status | Draft for review. Working name "Jobplane", CLI "jobctl"; rename before publishing |
 | Date | 2026-12-18 |
 | Audience | Architects, platform and DevOps engineers, engineering leads, security reviewers, contributors |
-| Stack | Server: Java 25, Spring Boot 4.2, Spring Modulith, React + TypeScript. Connectors: Java 11+, Spring Boot 2.7 to 4. Data: PostgreSQL 16+. Runtime: Kubernetes 1.27+ (or Docker Compose for trials) |
+| Stack | Server: Java 25, Spring Boot 4.2, Spring Modulith, React + TypeScript. Connectors: Java 11+, Spring Boot 2.7 to 4. Data: PostgreSQL 16+. Runtime: Kubernetes 1.30+ (or Docker Compose for trials) |
 | Derived from | [Idea one-pager](../job-control-plane.md), [high-level design](02-high-level-design.md), [low-level design](03-low-level-design.md) |
 | Companion docs | [Decision records ADR-001 to ADR-014](../decisions/) |
 
@@ -48,7 +48,7 @@ In scope: everything from the container boundary down to the infrastructure, plu
 
 ### 1.2 Platform assumption
 
-Jobplane is self-hosted and **provider-neutral**. It needs any conformant Kubernetes 1.27 or later (for the agent's use of CronJob `timeZone`) and PostgreSQL 16 or later. A Docker Compose setup covers trials. Section 5 shows a concrete **AWS reference implementation** (EKS, RDS for PostgreSQL, ALB with WAF, Secrets Manager with KMS), and §5.4 maps it to GCP, Azure and self-hosted Kubernetes. The provider is an installation choice, not an architectural constraint.
+Jobplane is self-hosted and **provider-neutral**. It needs any conformant Kubernetes 1.30 or later (for the policy that limits what the agent may change) and PostgreSQL 16 or later. A Docker Compose setup covers trials. Section 5 shows a concrete **AWS reference implementation** (EKS, RDS for PostgreSQL, ALB with WAF, Secrets Manager with KMS), and §5.4 maps it to GCP, Azure and self-hosted Kubernetes. The provider is an installation choice, not an architectural constraint.
 
 ### 1.3 Architecturally significant requirements
 
@@ -163,7 +163,7 @@ Read it left to right: everything on the left connects in to Jobplane, and Jobpl
 | System | Jobplane uses it to | If it's unavailable |
 |---|---|---|
 | Its own PostgreSQL (part of every install) | Store everything; it's the only infrastructure Jobplane needs | Jobplane stops; jobs keep running and connectors buffer their reports |
-| Company identity provider (any OIDC provider, such as Okta, Entra ID or Keycloak) | Sign people in and check automation tokens | New sign-ins fail; current sessions, unexpired automation tokens and all connectors keep working |
+| Company identity provider (any OIDC provider, such as Okta, Entra ID or Keycloak) | Sign people in and check automation tokens | New sign-ins fail; current sessions (up to 8 hours), unexpired automation tokens and all connectors keep working |
 | Slack, email, webhooks | Send alerts | Alerts still appear in the UI, and delivery is retried |
 | Kubernetes API in each cluster (called by the agent, not the server) | Watch CronJobs and their runs; apply pause, schedule changes and run now | The agent can't see or change that cluster's CronJobs until it's back |
 
@@ -223,7 +223,7 @@ Read it left to right, like §2: callers on the left, the two containers you run
 | **Web UI** | React app that runs in the user's browser; the server serves its files | Shows jobs, runs, instances and alerts; offers pause, resume and run now, but only the actions the job's connector supports | Hold tokens or decide who may do what; the server checks every request |
 | **`jobplane-server`** | One Spring Boot application (Java 25), run as two or more identical copies | Keeps the job catalogue, takes in run reports, spots problems such as missed, failed or double runs, sends alerts, records pause and run-now requests, keeps history and the audit trail, and deletes old data on schedule. It's the only writer to the database | Run or schedule jobs; call into a team's app; accept a script, command or image to run; store secrets unencrypted |
 | **PostgreSQL 16+** | The only database | Stores all data, including sign-in sessions; lets server copies share work and wake each other | Hold business logic (apart from one small helper function, `add_int_arrays`); accept connections from anything but the server |
-| **In-app connector** (Spring Boot starter) | Library added to each Spring app; works on Java 11+ and Spring Boot 2.7 to 4 | Finds `@Scheduled` and Quartz jobs, reports every run and each app instance, applies pause and run now inside the app, removes secrets from log excerpts | Slow down, block or fail a job; open a port; fail the app's health check; pull in other libraries |
+| **In-app connector** (Spring Boot starter) | Library added to each Spring app; works on Java 11+ and Spring Boot 2.7 to 4 | Finds `@Scheduled` and Quartz jobs, reports every run and each app instance, applies pause and run now inside the app, removes secrets from logs and error messages | Slow down, block or fail a job; open a port; fail the app's health check; pull in other libraries |
 | **Kubernetes agent** | Small service, one per cluster (a second copy can wait as a standby); Java 25 | Watches CronJobs and the Jobs and pods they start, reports each run with its pod and node, pauses, reschedules, runs now and cancels, and counts app copies to flag double-run risk | Create a Job from anything but an existing CronJob; watch namespaces it wasn't given; run as two active copies |
 | **Check-in API** | A URL on the server (`/connect/v1/check-ins`), not a separate program | Lets any script, in any language, report a run with one HTTP call | Pause or trigger anything; it only reports |
 | **`jobctl`** (next release) | Command-line tool that wraps one command | Reports the run, skips it while the job is paused, refuses to start an overlapping run | Schedule jobs |
@@ -334,13 +334,13 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 
 | Component | Responsibilities | Key classes | Primary tables | Spec |
 |---|---|---|---|---|
-| `access` | Three filter chains (connector, UI and API, actuator); OIDC login as backend-for-frontend with sessions in PostgreSQL; JWT resource server; agent tokens (issue, hash, verify, revoke); role bindings; per-environment permission checks | `SecurityConfig`, `IdentityProviderClient`, `AgentTokenAuthenticationFilter`, `AgentTokenCodec`, `AgentPrincipal`, `JobplanePermissionEvaluator` | `agent_token`, `role_binding`, Spring Session tables | [LLD §12](03-low-level-design.md#12-security-implementation) |
+| `access` | Three filter chains (connector, UI and API, actuator); OIDC login as backend-for-frontend with sessions in PostgreSQL; a limit on how long a sign-in lasts, and ending sign-ins; JWT resource server with an audience check; agent tokens (issue, hash, verify, revoke); role bindings; per-environment permission checks | `SecurityConfig`, `SessionMaxAgeFilter`, `SignOutService`, `IdentityProviderClient`, `AgentTokenAuthenticationFilter`, `AgentTokenCodec`, `AgentPrincipal`, `CallerSubjects`, `RoleBindingService`, `JobplanePermissionEvaluator` | `agent_token`, `role_binding`, Spring Session tables | [LLD §12](03-low-level-design.md#12-security-implementation) |
 | `catalog` | Environments, services, instances, jobs; reconciles each registration; job settings; marks jobs `STALE`, and `REMOVED` on request | `CatalogService`, `DiscoveryReconciler` | `environment`, `service`, `agent`, `agent_service`, `job` | [HLD §6.1](02-high-level-design.md#61-registration-and-discovery), [LLD §9.6](03-low-level-design.md#96-job) |
 | `ingest` | Registrations, event batches, check-ins, run logs; claims each batch once; sampling; writes in-flight runs, runs, summaries, hot state, per-instance counters; second redaction pass | `EventBatchService`, `CheckInService`, `SamplingPolicy`, `RedactionService`, `InstanceAccumulator` | `ingest_batch`, `run_in_flight`, `run`, `run_log`, `run_rollup_minute` | [LLD §10.1](03-low-level-design.md#101-event-batch-ingest) |
 | `control` | Desired state with one global sequence; commands with idempotency keys, `RUN_IN_PROGRESS` check and pinned instances; long-poll; cross-replica wake-ups; lease and expiry sweep | `DesiredStateService`, `CommandService`, `InstructionService`, `LongPollRegistry`, `ControlNotifier`, `ControlNotificationListener` | `command`, `job` desired-state columns | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify) |
 | `detection` | Evaluator; time-driven rules (missed run, double-run risk, lock settings); event-driven rules (failure, double run, recovery); overrun and liveness scanners; schedule calculators; change-only finding events | `JobEvaluator`, `MissedRunRule`, `DuplicateRiskRule`, `GuardSettingsRule`, `FailureRule`, `DuplicateRunRule`, `RecoveryRule`, `OverrunScanner`, `AgentLivenessScanner`, `FindingTransitionService` | `service_activity` | [HLD §7](02-high-level-design.md#7-detection-rules) |
 | `alerting` | Alert lifecycle; one active alert per job and type; acknowledge and resolve with `If-Match` | `AlertService` | `alert` | [LLD §9.3](03-low-level-design.md#93-alert) |
-| `notification` | Channels and routes; stores each message, then sends it (*Transactional Outbox*), with timeouts, retries for 24 hours and a circuit breaker per channel; SSRF guard; encrypted settings; signed webhooks | `NotificationDispatcher`, `DeliverySender`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§12.6](03-low-level-design.md#126-outbound-calls) |
+| `notification` | Channels and routes; stores each message, then sends it (*Transactional Outbox*), with timeouts, retries for 24 hours and a circuit breaker per channel; SSRF guard; encrypted settings, with keys that can be changed; signed webhooks | `NotificationDispatcher`, `DeliverySender`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher`, `ChannelKeyRotation` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§12.6](03-low-level-design.md#126-outbound-calls) |
 | `history` | Read side: job lists with health, run history by instance, logs, time series, Instances tab | Query services | Reads only | [HLD §12](02-high-level-design.md#12-user-interface) |
 | `audit` | Append-only audit trail from the domain events of every module in which people can change something | `AuditEventListener` | `audit_event` | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
 | `maintenance` | Creates missing partitions and drops expired ones; retention; hourly check for stale jobs; minute-to-hour downsampling; learned p95; purges; tries internal events again that weren't handled | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner`, `EventRepublisher` | `run_rollup_hour` | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§10.17](03-low-level-design.md#1017-internal-events-that-arent-handled) |
@@ -361,6 +361,7 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 | Delivery sender: sends the messages | At once, and every 15 s for retries | Each copy claims different messages (`SKIP LOCKED`) |
 | Partitions, retention, downsampling, stale jobs | Hourly and at startup | Whichever copy gets the advisory lock runs it (`pg_try_advisory_xact_lock`) |
 | Duration learner, lock-settings check | Nightly | Advisory lock |
+| Encrypting channel settings with the newest key | Nightly | It locks one channel at a time, and skips those another copy has locked (`SKIP LOCKED`) |
 | Submitting unfinished events again | Every minute | Advisory lock |
 
 #### Detection pipeline
@@ -466,7 +467,7 @@ flowchart TB
         RR["RunReporter<br/>run ID, timing"]
         CONN["JobplaneConnector<br/>starts and stops<br/>both threads"]
         BUF["EventBuffer<br/>10,000 events"]
-        LOGB["RunLogBuffers<br/>LogRedactor"]
+        LOGB["RunLogBuffers<br/>SecretRedactor"]
         CTRL["ControlLoop<br/>own thread"]
         SHIP["EventShipper<br/>own thread"]
         HTTP["JobplaneHttpClient<br/>ProtocolJson"]
@@ -510,7 +511,7 @@ Every part of the connector, the module it lives in, and the thread it runs on.
 | `EventShipper` | core | Batches of up to 200 events or every second; numbers each batch and retries the same one with backoff from 1 s to 60 s; drops it only if the server refuses it or fails on it 10 times | Daemon thread `jobplane-shipper` |
 | `ControlLoop` | core | Long-polls, applies desired state, runs commands, reports results, re-registers on request | Daemon thread `jobplane-control` |
 | `DesiredStateStore` | core | Desired state per job key and the applied sequence; lock-free `isPaused` | — |
-| `RunLogBuffers`, `LogRedactor` | core | First 100 and last 400 lines per run (64 KB), at most 50 buffers; secrets redacted | Job threads, shipper |
+| `RunLogBuffers`, `SecretRedactor` | core | First 100 and last 400 lines per run (64 KB), at most 50 buffers; secrets removed from logs, error messages and the results of commands | Job threads, shipper |
 | `ConnectorStats`, `ConnectorMetrics` | core | Count events waiting, events dropped and failed sends; show them as metrics if the app has Micrometer | — |
 | `InstanceAttributes` | core | Instance ID, host, process ID, version, pod, node, namespace (Downward API), merged with `OTEL_RESOURCE_ATTRIBUTES` | Startup |
 | `JobplaneHttpClient`, `ProtocolJson` | core | JDK `HttpClient` (2 s connect, 10 s request); vendored Gson streaming JSON | Shipper, control loop |
@@ -670,6 +671,7 @@ The rules that make the connector safe to put in any app, and how each one is en
 **Key points**
 
 - **It never runs job code.** The CronJob controller runs the jobs. Run now creates a Job from the CronJob's own template, as `kubectl create job --from=cronjob/<name>` does.
+- **Run now is off by default.** It needs the right to start any container in a namespace, so you switch it on only where you want it ([§6.3](#63-kubernetes-network-policies-and-permissions)).
 - **One active copy per cluster.** A second copy can wait as a standby; a Kubernetes Lease decides which copy leads.
 - **Only the namespaces it's given.** It watches and changes nothing outside them; its permissions are in [§6.3](#63-kubernetes-network-policies-and-permissions).
 - **Restarts and handovers are safe.** Each run's ID is its Job's UID, so a restarted agent or a standby never creates duplicate runs. Runs in progress stay open until their real outcome is known.
@@ -717,7 +719,7 @@ How Kubernetes objects map to Jobplane's terms:
 | Pod termination reason, Job condition reason | End reason (`OOM_KILLED`, `EVICTED`, `EXIT_CODE`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT`) |
 | Deployment `spec.replicas`, HPA `maxReplicas` | Replica hint for double-run risk |
 
-What the agent can do to a CronJob: pause, run now, reschedule and cancel (`PAUSE`, `TRIGGER`, `RESCHEDULE`, `CANCEL`). It never offers run now on a chosen pod (`TARGETED_TRIGGER`), because Kubernetes picks the pod. In read-only mode it offers none of these. Its Kubernetes permissions are in §6.3.
+What the agent can do to a CronJob: pause, reschedule and cancel (`PAUSE`, `RESCHEDULE`, `CANCEL`), and run now (`TRIGGER`) in the namespaces where you've switched it on. It never offers run now on a chosen pod (`TARGETED_TRIGGER`), because Kubernetes picks the pod. In read-only mode it offers none of these. Its Kubernetes permissions are in §6.3.
 
 The agent itself answers only two kinds of calls, both on port 8081: health checks from Kubernetes, and your monitoring when it collects the agent's metrics.
 
@@ -847,7 +849,7 @@ Read it top to bottom: who calls, the load balancer, the two zones, then the out
 | Compute | EKS managed node groups in both zones. `jobplane-server` runs 2+ copies, kept in different zones by topology spread, and a PodDisruptionBudget (`minAvailable: 1`) keeps at least one up while nodes are drained |
 | Kubernetes agent | One Deployment per cluster, with one copy, or two for a warm standby. A Kubernetes Lease decides which copy is active |
 | Database | RDS for PostgreSQL 16+, Multi-AZ, encrypted with KMS, TLS required (`rds.force_ssl=1`), automated backups with point-in-time recovery |
-| Secrets | Kept in Secrets Manager (database credentials, OIDC client secret, encryption key, initial admins) and copied into Kubernetes Secrets by External Secrets Operator |
+| Secrets | Kept in Secrets Manager (database credentials, OIDC client secret, encryption keys, first admins) and copied into Kubernetes Secrets by External Secrets Operator |
 | Way out (egress) | One NAT gateway per zone. Optionally, an egress proxy that allows only the identity provider, Slack, Discord and SMTP hosts |
 | Images | ECR, scanned on push |
 
@@ -859,7 +861,7 @@ Read it top to bottom: who calls, the load balancer, the two zones, then the out
 
 - **Two ports, one of them private.** The application answers on 8080. Health checks and metrics answer on 8081, which the Ingress never exposes.
 - **Node maintenance never stops every copy.** The PodDisruptionBudget keeps at least one server running.
-- **The agent can only touch the namespaces you list.** Its permissions are granted namespace by namespace, and there's a read-only version.
+- **The agent can only touch the namespaces you list.** Its permissions are granted namespace by namespace, run now is off until you switch it on, and there's a read-only version.
 
 ```mermaid
 flowchart TB
@@ -887,16 +889,16 @@ Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
 | Server | Deployment | Runs two or more server copies, and gives a new one 10 minutes to update the database (startup probe) |
 | Server | Service, Ingress | The Service exposes 8080 (application) and 8081 (management); the Ingress routes only 8080 |
 | Server | PodDisruptionBudget | `minAvailable: 1`, so draining nodes never takes every copy |
-| Server | Secret or ExternalSecret | Database credentials, OIDC client secret, encryption key, initial admins |
+| Server | Secret or ExternalSecret | Database credentials, OIDC client secret, encryption keys, first admins |
 | Server | NetworkPolicies | Block everything by default, then allow only what [§6.3](#63-kubernetes-network-policies-and-permissions) lists |
 | Server | ServiceMonitor (optional) | Lets Prometheus collect metrics from 8081 |
 | Agent | Deployment, ServiceAccount | Runs one copy, or two for a warm standby, under its own identity |
 | Agent | Secret | The agent token it uses to call the server |
 | Agent | NetworkPolicies | Let the agent reach only DNS, the Kubernetes API and the server, and let only your monitoring reach the agent (`agent-egress` and `agent-ingress` in [§6.3](#63-kubernetes-network-policies-and-permissions)) |
 | Agent | PodMonitor (optional) | Lets Prometheus collect the agent's metrics from 8081 |
-| Agent | ClusterRole + RoleBindings | What the agent may do, granted only in the watched namespaces ([§6.3](#63-kubernetes-network-policies-and-permissions)); a read-only version is available |
+| Agent | ClusterRoles + RoleBindings | What the agent may do, granted only in the watched namespaces, and the right to start Jobs only where run now is switched on ([§6.3](#63-kubernetes-network-policies-and-permissions)); a read-only version is available |
 | Agent | Role + RoleBinding for leases | Lets two copies agree on which one is active, in the agent's own namespace |
-| Agent | ValidatingAdmissionPolicy (optional) | Rejects any Job the agent creates unless a CronJob owns it |
+| Agent | ValidatingAdmissionPolicy + binding | Lets the agent change when a CronJob runs, but never what it runs ([§6.3](#63-kubernetes-network-policies-and-permissions)) |
 
 ### 5.3 Environments
 
@@ -940,7 +942,7 @@ Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
 
 **Set these up**
 
-- **Required settings.** The server refuses to start without its database, OIDC client, public URL, encryption key and initial admins.
+- **Required settings.** The server refuses to start without its database, OIDC client, public URL, an encryption key and the first admins.
 - **Database connections.** Each server copy uses its connection pool plus one extra connection that listens for wake-ups (`LISTEN`). Set PostgreSQL's `max_connections` high enough for all copies.
 - **Argo CD and Flux.** Both put a CronJob back to what Git says (Argo CD does when self-heal is on), which undoes a pause. In Argo CD, use `ignoreDifferences` to leave `/spec/suspend` alone, and `/spec/schedule` too if you use reschedule. The design has no Flux equivalent yet, but Jobplane does show when a change was put back ([HLD §13](02-high-level-design.md#13-gitops-interplay)).
 - **Pod and node names.** Give your app Deployments `POD_NAME`, `NODE_NAME` and `POD_NAMESPACE` through the Kubernetes Downward API, so Jobplane can show which pod and node ran a job.
@@ -963,7 +965,7 @@ Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
 - **Connectors always call in.** Jobplane never opens a connection into a team's app, so your apps don't have to open a port for it.
 - **No role, no access.** People and automation can do only what their role allows, and roles are granted per environment.
 - **An agent token opens very little.** It works only on the connector API, in one environment, and can be revoked on its own.
-- **The worst case is limited.** Jobplane can only act on jobs that already exist. It can't run new code, and every action is recorded.
+- **The worst case is limited.** Through Jobplane, people can only act on jobs that already exist, and every action is recorded. Only where you switch on run now for CronJobs could someone who took over the Kubernetes agent do more ([§6.3](#63-kubernetes-network-policies-and-permissions)).
 
 | Part | The question it answers |
 |---|---|
@@ -1047,7 +1049,7 @@ Read it top to bottom. Each numbered box is a zone, and each arrow is allowed tr
 
 ### 6.3 Kubernetes network policies and permissions
 
-> **In short:** Kubernetes enforces two sets of rules. Network policies decide which pods may connect to which, and they block everything that isn't listed. Permissions decide what the agent may do in your cluster, and they're granted one namespace at a time.
+> **In short:** Kubernetes enforces two sets of rules. Network policies decide which pods may connect to which, and they block everything that isn't listed. Permissions decide what the agent may do in your cluster, and they're granted one namespace at a time. A policy makes sure that it never changes what a CronJob runs.
 
 **Network policies**
 
@@ -1066,15 +1068,27 @@ Read it top to bottom. Each numbered box is a zone, and each arrow is allowed tr
 | Kubernetes resource | Allowed verbs | What the agent uses it for |
 |---|---|---|
 | `cronjobs` | get, list, watch, patch | Find CronJobs; pause, resume and reschedule them |
-| `jobs` | get, list, watch, create, delete | Follow runs; run now; cancel |
+| `jobs` | get, list, watch, delete | Follow runs; cancel |
+| `jobs`, only in namespaces with run now | create | Run now |
 | `pods` | get, list, watch | See where a run executed and how it ended |
 | `pods/log` | get | Fetch the log of a failed run |
 | `deployments`, `horizontalpodautoscalers` | get, list, watch | See how many copies an app may have, to warn about double runs |
 | `leases`, in the agent's own namespace only | get, create, update | Decide which agent copy is active |
 
-- **One namespace at a time.** The agent's ClusterRole is bound with a RoleBinding in each watched namespace, never cluster-wide.
+- **One namespace at a time.** The agent's ClusterRoles are bound with a RoleBinding in each namespace, never cluster-wide.
+- **A policy limits what it may change.** The chart installs a `ValidatingAdmissionPolicy`, and Kubernetes checks every change the agent makes against it. The agent may change when a CronJob runs, but never what it runs. It may delete only Jobs that belong to a CronJob.
+- **Run now is off by default.** It needs the right to create Jobs, and a Job can run any container. Kubernetes can't limit that right to the containers of your CronJobs. So you name the namespaces where run now is allowed, and the agent gets the right only there.
 - **Read-only mode** takes away every permission to change your jobs: `patch` on CronJobs, and `create` and `delete` on Jobs.
-- **Creating Jobs is the most powerful of these,** because a Job can run any container. An optional `ValidatingAdmissionPolicy` closes that gap: it rejects any Job the agent creates unless a CronJob owns it.
+
+**If someone took over the agent**
+
+| Where | The worst they could do |
+|---|---|
+| In read-only mode | Send false reports, and read the logs of every pod in the watched namespaces. If you turn off log capture, the agent doesn't get that right |
+| By default | Also pause, reschedule and cancel CronJobs |
+| In a namespace with run now | Also run any container, and with it read the secrets there. That's why this list should be short |
+
+The exact rules are in [LLD §11.3](03-low-level-design.md#113-kubernetes-agent).
 
 ### 6.4 Controls by layer
 
@@ -1083,9 +1097,9 @@ Read it top to bottom. Each numbered box is a zone, and each arrow is allowed tr
 | Layer | What it does |
 |---|---|
 | **Edge** | Encrypts traffic, blocks known attack patterns, slows down floods and refuses oversized requests. You can limit the web UI and management API to the company network while connectors still get through |
-| **Application** | Refuses anything not explicitly allowed and checks the caller's role in each environment. Protects browser sessions from theft and forged requests, limits request sizes and rates, keeps internals out of error messages, and records every change |
+| **Application** | Refuses anything not explicitly allowed and checks the caller's role in each environment. Protects browser sessions from theft and forged requests, and ends them after 8 hours at the latest. Limits request sizes and rates, keeps internals out of error messages, and records every change |
 | **Data** | Accepts connections only from the server, over TLS. Everything is encrypted at rest, backups included. The server's database user owns only the Jobplane schema |
-| **Secrets** | Kept in a secret store, never in images or config files. Agent tokens are stored only as hashes, and alert-channel settings are encrypted |
+| **Secrets** | Kept in a secret store, never in images or config files. Agent tokens are stored only as hashes, and alert-channel settings are encrypted, with a key you can change. Secrets are removed from job logs and error messages |
 | **Egress** | By default, webhooks can call only public HTTPS addresses, never internal ones (the SSRF guard). A network allow-list can back this up |
 
 <details>
@@ -1094,9 +1108,9 @@ Read it top to bottom. Each numbered box is a zone, and each arrow is allowed tr
 | Layer | Controls |
 |---|---|
 | **Edge** | TLS 1.2+ with HSTS; WAF managed rules; rate-based rules on `/login` and `/connect/v1`; request size cap; optional IP allow-list for the UI and `/api/v1` while `/connect/v1` stays reachable for connectors |
-| **Application** | Three filter chains, deny by default; roles per environment; CSRF on browser changes; `__Host-` session cookie (HttpOnly, Secure, SameSite=Lax); body limits before parsing (1 MB connector, 256 KB management); JSON depth and string limits; rate limits per token and per instance; security headers (CSP `default-src 'self'` plus the hashes of the UI's own script and styles, `frame-ancestors 'none'`); RFC 9457 errors without internals; audit of every change |
+| **Application** | Three filter chains, deny by default; roles per environment; CSRF on browser changes; `__Host-` session cookie (HttpOnly, Secure, SameSite=Lax); a sign-in ends after 30 minutes without a request, and after 8 hours at the latest; a JWT has to name Jobplane as its audience; body limits before parsing (1 MB connector, 256 KB management); JSON depth and string limits; rate limits per token and per instance; security headers (CSP `default-src 'self'` plus the hashes of the UI's own script and styles, `frame-ancestors 'none'`); RFC 9457 errors without internals; audit of every change |
 | **Data** | Private subnet, reachable only from the server (security group or NetworkPolicy); TLS `verify-full`; encryption at rest including backups and snapshots; least-privilege database role that owns only the Jobplane schema |
-| **Secrets** | Secret store, never images or config files; agent tokens stored as SHA-256 hashes; channel settings in AES-256-GCM with a key-ID byte for rotation; database credential rotation through the secret store |
+| **Secrets** | Secret store, never images or config files; agent tokens stored as SHA-256 hashes; channel settings in AES-256-GCM, with numbered keys so that they can be changed; database credential rotation through the secret store; logs, error messages and command results cleaned in the connector and again on the server |
 | **Egress** | SSRF guard (HTTPS only; no private, loopback, link-local or metadata addresses, which the HTTP client checks again while it connects; no redirects); optional network allow-list as a second line |
 
 Implementation details are in [LLD §12](03-low-level-design.md#12-security-implementation).
@@ -1127,24 +1141,34 @@ Read it left to right: who calls, with which credential, and which door it opens
 
 | Caller | Credential | What it opens | When it stops working |
 |---|---|---|---|
-| **People** | Session cookie plus a CSRF header, after signing in with OIDC | The web UI and `/api/v1`, as far as their role allows | At logout or when the session expires |
-| **Automation** (scripts, CI, infrastructure as code) | JWT from the same identity provider | `/api/v1`, as far as its role allows | When it expires, after a short time |
+| **People** | Session cookie plus a CSRF header, after signing in with OIDC | The web UI and `/api/v1`, as far as their role allows | At logout, after 30 minutes without a request, or after 8 hours at the latest. An admin can end it at once |
+| **Automation** (scripts, CI, infrastructure as code) | JWT from the same identity provider, made for Jobplane | `/api/v1`, as far as its role allows | When it expires, after a short time |
 | **Connectors** (starter, agent, check-in scripts, and `jobctl` in the next release) | Agent token (`jp_agt_…`) for one environment, allowed to report (`INGEST`), take instructions (`CONTROL`) or both | `/connect/v1`, in that environment only | As soon as it's revoked, or when it expires |
 
 **Why three kinds.** People need single sign-on without tokens in the browser, where a malicious script could steal them. So the server completes the sign-in and keeps the tokens (a "backend-for-frontend"). Automation needs a credential that works with nobody present. Connectors are machines spread over many hosts, so each token must reach one environment only and be revocable on its own ([ADR-008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md)).
 
+**When someone leaves,** close their account at the identity provider. They can't sign in again, and their last sign-in ends within 8 hours. An admin can also end it at once. Groups are read at every sign-in, so a change there counts after 8 hours at the latest ([LLD §12.8](03-low-level-design.md#128-how-long-a-sign-in-lasts)).
+
+**A script needs a token that was made for Jobplane.** One for another app doesn't work here, so that app can't use it to act as you. A script gets a role of its own, and the audit trail names it ([LLD §12.1](03-low-level-design.md#121-filter-chains)).
+
 ### 6.6 Authorization
 
-> **In short:** There are three roles, granted per environment. A `VIEWER` can look, an `OPERATOR` can also control jobs, and an `ADMIN` also manages access and settings.
+> **In short:** There are four roles, granted per environment. A `VIEWER` can look, an `OPERATOR` can also control jobs, an `AUDITOR` can look and also read the audit trail, and an `ADMIN` can do everything.
 
-| Action | `VIEWER` | `OPERATOR` | `ADMIN` |
-|---|---|---|---|
-| View jobs, runs, statistics, instances and alerts | Yes | Yes | Yes |
-| View job logs | Outside production only | Yes | Yes |
-| Pause, resume, reschedule, run now and cancel; acknowledge or resolve alerts; change job settings; remove jobs that are gone for good | No | Yes | Yes |
-| Manage tokens, channels, routes, role bindings and environments; read the audit log | No | No | Yes |
+| Action | `VIEWER` | `OPERATOR` | `AUDITOR` | `ADMIN` |
+|---|---|---|---|---|
+| View jobs, runs, statistics, instances and alerts | Yes | Yes | Yes | Yes |
+| View job logs | Outside production only | Yes | Outside production only | Yes |
+| Pause, resume, reschedule, run now and cancel; acknowledge or resolve alerts; change job settings; remove jobs that are gone for good | No | Yes | No | Yes |
+| Read the audit trail, the roles, and the lists of tokens, channels and routes | No | No | Yes | Yes |
+| Change tokens, channels, routes, roles and environments; end someone's sign-ins | No | No | No | Yes |
 
-A role is given to a user or to an identity-provider group, for one environment or for all of them. If several apply, the highest one counts. With no role, there's no access ([HLD §10](02-high-level-design.md#10-access-model)).
+- **Who can have a role:** a person, a group from the identity provider, or a script. If several roles apply, they add up. With no role, there's no access.
+- **A role counts only where it was given,** in one environment or in all of them. An admin of staging can't give anyone access to production, not even themselves. Channels, environments, and anything else that belongs to all environments, need an admin for all of them.
+- **You see only what's yours.** Lists leave out the environments where you have no role.
+- **The first admins come from the server's settings.** They're admins everywhere, for as long as they're listed there.
+
+Detail: [HLD §10](02-high-level-design.md#10-access-model), [LLD §12.3](03-low-level-design.md#123-authorization).
 
 ### 6.7 Most exposed surfaces
 
@@ -1153,7 +1177,7 @@ A role is given to a user or to an identity-provider group, for one environment 
 | What's exposed | What could go wrong | What stops it |
 |---|---|---|
 | **The connector API and check-ins** (`/connect/v1`), reachable from many networks | Someone guesses tokens, floods the API, or sends huge or malformed requests | Tokens hold 256 random bits, plus a checksum that rejects garbage before any database lookup. Rate limits apply at the firewall, per token and per instance. Request sizes are capped, and events dated more than 7 days back or 5 minutes ahead are refused. SQL is parameterized, and a token sees only its own environment |
-| **Job log excerpts** | Secrets or personal data get stored, or a log line carries a script into the UI | Secrets are removed twice, in the connector and on the server. Excerpts are capped at 64 KB, shown as plain text and deleted after 14 days. In production, only an `OPERATOR` or `ADMIN` can read them |
+| **Job logs and error messages** | Secrets or personal data get stored, or a line carries a script into the UI | Secrets are removed twice, in the connector and on the server. Both are shown as plain text, and alert messages quote neither. Logs are capped at 64 KB and deleted after 14 days. In production, only an `OPERATOR` or `ADMIN` can read them |
 | **Webhook addresses** | Someone points a webhook at an internal service or cloud metadata (SSRF) | The SSRF guard, with an optional network allow-list behind it |
 | **Cron expressions**, when rescheduling | A malformed schedule | Checked against the rules of the job's own scheduler |
 | **Job keys, labels and instance attributes** | Oversized values, or scripts carried into the UI | Length and count limits; escaped in the UI |
@@ -1166,8 +1190,8 @@ A role is given to a user or to an identity-provider group, for one environment 
 
 - **No new code.** Jobplane can only pause, resume, run now, reschedule or cancel jobs that already exist. Nobody can send it a command, script or container image to run ([ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md)).
 - **Connectors set the limits.** Each connector declares which actions its jobs allow, and the server can't grant itself more.
-- **Environments are separate.** An agent token works in one environment. For anything in another, the server answers `404`, as if it didn't exist.
-- **Kubernetes permissions are narrow.** They cover only the namespaces you list, and read-only mode and the optional admission policy narrow them further ([§6.3](#63-kubernetes-network-policies-and-permissions)).
+- **Environments are separate.** An agent token works in one environment. For anything in another, the server answers `404`, as if it didn't exist. An admin of one environment can't give anyone access to another.
+- **Kubernetes permissions are narrow.** They cover only the namespaces you list. A policy keeps the agent from changing what a CronJob runs, and run now is off until you switch it on. What someone could still do who took over the agent is in [§6.3](#63-kubernetes-network-policies-and-permissions).
 - **Everything is recorded.** The audit trail keeps every control action, configuration change, token change and registration, with who made it. Secrets such as webhook addresses and tokens never appear in it ([LLD §10.13](03-low-level-design.md#1013-audit-trail)).
 
 ---
@@ -1409,6 +1433,7 @@ erDiagram
 erDiagram
     ENVIRONMENT ||--o{ AGENT_TOKEN : issues
     ENVIRONMENT |o--o{ ROLE_BINDING : scopes
+    ENVIRONMENT |o--o{ AUDIT_EVENT : scopes
 
     AGENT_TOKEN {
         uuid id PK
@@ -1420,12 +1445,14 @@ erDiagram
     ROLE_BINDING {
         uuid id PK
         uuid environment_id FK
+        string subject_type
         string subject
         string role
     }
     AUDIT_EVENT {
         uuid id PK
         timestamptz occurred_at PK
+        uuid environment_id FK
         string actor
         string action
         string target_id
@@ -1435,8 +1462,8 @@ erDiagram
 | Table | One row is |
 |---|---|
 | `agent_token` | One token for connectors, stored only as a hash |
-| `role_binding` | One role for one person or group, in one environment or in all of them |
-| `audit_event` | One entry in the record of who did what |
+| `role_binding` | One role for one person, group or script, in one environment or in all of them |
+| `audit_event` | One entry in the record of who did what. It names the environment, unless it's about all of them |
 
 Two more sets of tables come from libraries: sign-in sessions (Spring Session), and events waiting to be handled (Spring Modulith).
 
@@ -1503,20 +1530,20 @@ The one general exception is clean-up: `maintenance` removes expired rows from o
 > **In short:** One installation serves one organization ([ADR-009](../decisions/ADR-009-single-tenant-per-install.md)). Inside it, the **environment** is the boundary: a connector can touch only its own environment, and people get their roles per environment.
 
 - **Connectors:** every agent token belongs to one environment, and every connector query filters by it. Anything in another environment answers `404`, as if it didn't exist.
-- **People:** a role is given for one environment, or for all of them. The same person can be an `OPERATOR` in staging and a `VIEWER` in production.
+- **People:** a role is given for one environment, or for all of them. The same person can be an `OPERATOR` in staging and a `VIEWER` in production. Lists show only environments where they have a role, and an admin of staging can't give anyone access to production.
 - **Alerts:** a notification route can be limited to one environment and one service.
 
 **Row-level security isn't used.** With one organization per installation, checks in the application, covered by tests, are the agreed control. PostgreSQL's row-level security can be added later as a second barrier if one installation ever serves several organizations.
 
 ### 7.6 Backup, retention, and privacy
 
-> **In short:** Back up one database and, separately, one encryption key. Jobs keep running during an outage and a restore. After a restore, every connector registers again by itself and gets the restored settings, so check anything people changed after the backup.
+> **In short:** Back up one database and, separately, its encryption key. Jobs keep running during an outage and a restore. After a restore, every connector registers again by itself and gets the restored settings, so check anything people changed after the backup.
 
 **Backups**
 
 - **How:** daily automated backups with point-in-time recovery, encrypted at rest. A managed database does this for you. If you host PostgreSQL yourself, archive its change log (WAL) to object storage.
 - **What matters most:** the settings, which are small but critical: environments, tokens, role bindings, channels, routes, job settings and pauses. Run history is much larger, and Jobplane can work without it.
-- **The encryption key:** keep a copy in your secret store, apart from the database backup. A backup can't reveal channel settings without the key. That's intended, but it also means that losing the key loses those settings.
+- **The encryption key:** keep a copy in your secret store, apart from the database backup. A backup can't reveal channel settings without the key. That's intended, but it also means that losing the key loses those settings. If you change the key, keep the old one for as long as you keep backups from its time ([LLD §12.5](03-low-level-design.md#125-secrets-at-rest)).
 - **Targets:** how much could be lost and how long a restore takes are in [§10.2](#102-backup-and-disaster-recovery).
 
 **After a restore**
@@ -1529,8 +1556,8 @@ The one general exception is clean-up: `maintenance` removes expired rows from o
 **Privacy**
 
 - **Little personal data is stored:** user identifiers, such as email addresses. They appear in role bindings, sign-in sessions and the audit trail, and on rows that show who created, requested, acknowledged or resolved something.
-- **Job logs and error messages** can hold more, because they contain whatever your apps write. Logs have secrets removed twice, in the connector and on the server, and are deleted after 14 days.
-- **Removing a person** deletes their role bindings. Their identifier stays in the audit trail for 365 days as a security record, and on rows they created or acted on until those are deleted.
+- **Job logs and error messages** can hold more, because they contain whatever your apps write. Secrets are removed from both, once in the connector and once on the server. Logs are deleted after 14 days, and error messages together with their run, after 30.
+- **To remove a person,** delete their role bindings and end their sign-ins. Their identifier stays in the audit trail for 365 days as a security record, and on rows they created or acted on until those are deleted.
 
 ### 7.7 Data classification
 
@@ -1539,10 +1566,10 @@ The one general exception is clean-up: `maintenance` removes expired rows from o
 | Data | Sensitivity | Protection | Kept for |
 |---|---|---|---|
 | Agent tokens | Secret | Only a SHA-256 hash is stored; the UI shows a short prefix | No time limit, but useless once revoked or expired |
-| Channel settings (webhook URLs, SMTP passwords, signing secrets) | Secret | Encrypted with AES-256-GCM; the key comes from the secret store | Until deleted |
-| Sign-in sessions | Secret | Stay on the server; the browser gets only a cookie that scripts can't read | Until logout or expiry |
+| Channel settings (webhook URLs, SMTP passwords, signing secrets) | Secret | Encrypted with AES-256-GCM; the keys come from the secret store | Until deleted |
+| Sign-in sessions | Secret | Stay on the server; the browser gets only a cookie that scripts can't read | Until logout, and 8 hours at most |
 | Job log excerpts | May contain personal data or secrets | Secrets removed twice; at most 64 KB; `OPERATOR` or higher in production | 14 days |
-| Runs (errors, hosts, trace IDs) | Internal; error messages can quote app data | Role-based access | 30 days |
+| Runs (errors, hosts, trace IDs) | Internal; error messages can quote app data | Role-based access; secrets removed from error messages twice | 30 days |
 | Minute and hour totals | Internal | Role-based access | 30 and 400 days |
 | Instance details (host, pod, node, version) | Internal | Role-based access | As long as the instance exists, plus 7 days |
 | User identifiers | Personal data | Role-based access; never in application logs | 365 days in the audit trail |
@@ -1673,6 +1700,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | Someone removes a job that's gone for good | `JobRemoved` | `catalog` | `detection` stops checking it, so its alerts close. `audit` records who removed it |
 | Someone changes a setting: of a job, a channel, a route, a role or an environment | `ConfigurationChanged` | The module the setting belongs to: `catalog`, `notification` or `access` | `audit` records who changed what. A secret, such as a webhook address, is recorded by name only |
 | An agent token is created or revoked | `AgentTokenCreated`, `AgentTokenRevoked` | `access` | `audit` records it |
+| An admin ends someone's sign-ins | `SignInsEnded` | `access` | `audit` records who did it |
 
 **Run reports don't travel this way.** There are far too many, so `ingest` calls `detection` directly, in the same transaction that saves the runs. The stored events are Spring Modulith's persisted events, and each one is deleted once it has been handled.
 
@@ -1684,7 +1712,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 
 | System | Called by | Time limits and retries | While it's down |
 |---|---|---|---|
-| **Identity provider** | Server (`access`) | 2 seconds to connect and 5 for the answer. The server keeps the provider's signing keys, and uses them for up to 24 hours if it can't load them again ([LLD §12.7](03-low-level-design.md#127-when-the-identity-provider-is-down)) | Nobody new can sign in. People who are signed in carry on, and so does automation until its token runs out |
+| **Identity provider** | Server (`access`) | 2 seconds to connect and 5 for the answer. The server keeps the provider's signing keys, and uses them for up to 24 hours if it can't load them again ([LLD §12.7](03-low-level-design.md#127-when-the-identity-provider-is-down)) | Nobody can sign in. People who are signed in carry on until their sign-in ends, after 8 hours at the latest, and automation until its token runs out |
 | **Slack, Discord, webhooks, email** | Server (`notification`) | 5 seconds per call. After a failure, Jobplane tries again after 1, 5 and 15 minutes, then every hour, for 24 hours ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)). A channel that keeps failing is left alone for a while (a *circuit breaker*) | Messages arrive late. After 24 hours, or at once if trying again can't help, they're marked `FAILED`. The alert still shows in the UI |
 | **Kubernetes API** | Kubernetes agent | The defaults of its client library (fabric8), which reconnects and catches up by itself | CronJobs can't be watched or controlled, and their services raise `SERVICE_SILENT`. Kubernetes can't start new runs either, but pods that are already running carry on |
 | **PostgreSQL** | Server | Every step has a limit: 2 seconds to get a connection, 5 for a whole save, 7 for an answer ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)) | The UI and alerts stop. Connectors keep their reports and try again |
@@ -1695,12 +1723,12 @@ How this looks from inside the connector is in [Connection states](#connection-s
 
 | # | Flow, linked to its details | What happens | What must always hold |
 |---|---|---|---|
-| 1 | [Sign-in and UI requests](#86-sign-in-and-every-ui-request) | Someone signs in through the identity provider, then works in the UI | Without a session or the right role, nothing is shown or changed |
+| 1 | [Sign-in and UI requests](#86-sign-in-and-every-ui-request) | Someone signs in through the identity provider, then works in the UI | Without a session or the right role, nothing is shown or changed. A sign-in ends after 8 hours at the latest |
 | 2 | [Connector startup](02-high-level-design.md#61-registration-and-discovery) | The connector registers its jobs and gets its settings back | The app's startup never waits. A paused job is paused again as soon as the settings arrive, and runs normally until then |
 | 3 | [Run reporting](02-high-level-design.md#62-run-reporting-and-sampling) | Each run is noted in memory, then sent in batches | A job never waits for Jobplane, and a batch that arrives twice counts once |
 | 4 | [Missed run to notification](02-high-level-design.md#63-missed-run-alert-and-notification) | A run doesn't start, so an alert opens and people are told | The alert comes within grace + 15 seconds. A job has only one open alert per problem |
 | 5 | [Pause across instances](02-high-level-design.md#64-pause-across-several-instances-desired-state) | One click pauses the job on every instance | Instances that start later are paused too. Two people can't overwrite each other's change. If a GitOps tool undoes the pause, the UI says so |
-| 6 | [Run now](02-high-level-design.md#65-run-now-one-shot-command) | One click runs the job once, on one instance | Only one instance takes the command, and it's never repeated. Choosing the instance is offered only where it can be guaranteed |
+| 6 | [Run now](02-high-level-design.md#65-run-now-one-shot-command) | One click runs the job once, on one instance | Only one instance takes the command, and it's never repeated. Choosing the instance is offered only where it can be guaranteed. For CronJobs, run now is offered only where you've switched it on |
 | 7 | [Instance crash mid-run](02-high-level-design.md#67-an-instance-crashes-mid-run) | The instance goes quiet, so its run is marked `LOST` and an alert opens | It shows within about 90 seconds. Runs that the Kubernetes agent only watches are never marked lost because the agent went quiet |
 | 8 | [Double run](02-high-level-design.md#71-double-runs) | Two instances run a job that should run once, and an alert opens | The risk is flagged at registration, before the first double run. An instance that didn't get the lock reports nothing |
 | 9 | [Silent service](02-high-level-design.md#66-a-service-goes-silent) | Every copy of a service's app is gone, or every Kubernetes agent that watches its CronJobs | One alert, instead of one for each missed run. A deploy or a clean restart raises none if a new instance is up within 2 minutes |
@@ -1710,7 +1738,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 
 | # | Components, in order | Contract points |
 |---|---|---|
-| 1 | Browser → `access` → identity provider → module controller | No session `401`; CSRF on changes; role per environment; no role `403` |
+| 1 | Browser → `access` → identity provider → module controller | No session, or one older than 8 hours: `401`; CSRF on changes; role per environment; no role `403` |
 | 2 | Starter → `ingest` → `catalog` → `control` | Same instance ID, same agent; registration runs in the background; desired state applied when the response arrives |
 | 3 | Aspect → buffer → shipper → `ingest` → `detection` | One transaction per batch; replays are no-ops; job threads never block |
 | 4 | Evaluator → rules → `alerting` → `notification` | Alert within grace + 15 s; one active alert per job and type; silent services suppress; a message is tried for 24 h |
@@ -1724,7 +1752,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 
 ### 8.6 Sign-in and every UI request
 
-> **In short:** People sign in through your identity provider. The server handles the sign-in and keeps the tokens, so the browser only ever holds a session cookie. After that, the server checks every request: is this person signed in, and may they do this?
+> **In short:** People sign in through your identity provider. The server handles the sign-in and keeps the tokens, so the browser only ever holds a session cookie. After that, the server checks every request: is this person signed in, and may they do this? A sign-in lasts 8 hours at most.
 
 ```mermaid
 sequenceDiagram
@@ -1750,7 +1778,7 @@ sequenceDiagram
 
 | Answer | What it means |
 |---|---|
-| `401` | Not signed in, or the session has expired |
+| `401` | Not signed in, or the sign-in has ended. The page then goes back to step 2. If the identity provider still knows the person, they don't have to type anything |
 | `403` | Signed in, but the role doesn't allow it, or the request lacks the CSRF header that proves it came from Jobplane's own page |
 | `412` | Someone else changed the job in the meantime. Reload it and try again |
 
@@ -1764,7 +1792,7 @@ sequenceDiagram
 | Come back with the code | `GET /login/oauth2/code/jobplane`. The server exchanges the code for tokens and stores the session (Spring Session JDBC) |
 | Cookies set | Session cookie (HttpOnly, Secure, SameSite=Lax) and CSRF cookie |
 | Make a change | `PUT /api/v1/jobs/{id}/desired-state` with the session cookie, the CSRF header and `If-Match` |
-| Role check | The user and their groups map to a role in this job's environment, cached for 60 s |
+| Role check | The user's email address and groups give their roles in this job's environment, cached for 60 s |
 
 </details>
 
@@ -2040,12 +2068,12 @@ Read it left to right. Recovery plans call the first gap the *recovery-point obj
 **What to do**
 
 1. **Restore the database** to the latest point the backup allows (*point-in-time recovery*).
-2. **Deploy the server chart again,** with the address of the restored database and the same encryption key. Every connector then registers again by itself and gets the restored settings.
+2. **Deploy the server chart again,** with the address of the restored database and the same encryption key. If you've changed the key since the backup, add the old one too. Every connector then registers again by itself and gets the restored settings.
 3. **Check what people changed after that point.** Start with tokens, because one that was revoked since then works again. Then check pauses and roles. [§7.6](#76-backup-retention-and-privacy) explains what a restore can't bring back.
 
 **What to keep outside the database**
 
-- **The encryption key,** in your secret store. Without it, nobody can read the channel settings in the backup.
+- **The encryption key,** in your secret store, and older ones for as long as you keep backups from their time. Without the right key, nobody can read the channel settings in a backup.
 - **The Helm values and the infrastructure code.** Together they rebuild everything else in an environment.
 
 ### 10.3 Failure-mode matrix
@@ -2068,7 +2096,7 @@ Read it left to right. Recovery plans call the first gap the *recovery-point obj
 
 | What fails | What you notice | How it gets better |
 |---|---|---|
-| **Identity provider** | Nobody new can sign in. People who are signed in and all connectors carry on. So does automation until its token runs out, because only the provider can issue a new one | By itself, when the provider is back |
+| **Identity provider** | Nobody can sign in. People who are signed in carry on until their sign-in ends, after 8 hours at the latest. Automation carries on until its token runs out, because only the provider can issue a new one. Connectors aren't affected | By itself, when the provider is back |
 | **Slack, Discord, a webhook or email** | Messages arrive late. The alerts show in the UI right away | Jobplane tries again for 24 hours. After that, or if the channel's address is wrong, it marks the message `FAILED` |
 | **Kubernetes API** | CronJobs can't be watched or controlled, and their services raise a `SERVICE_SILENT` alert. Kubernetes can't start new runs either, but pods that are already running carry on | The agent catches up by itself, when the API is back |
 
@@ -2096,7 +2124,7 @@ Read it left to right. Recovery plans call the first gap the *recovery-point obj
 | One batch | The server answered `500` ten times, over about 2 minutes. The connector then registers again, and the server ends the missing runs as `LOST` (`NO_REPORT`). `jobplane.connector.events.dropped` counts the events | [LLD §11.1](03-low-level-design.md#111-connector-core) |
 | A step inside the server | Its event stays in `event_publication`. `EventRepublisher` tries it again after 1, 5 and 15 minutes, then every hour, for 24 hours, and once more after each start. `jobplane.events.oldest_unfinished` shows its age | [LLD §10.17](03-low-level-design.md#1017-internal-events-that-arent-handled) |
 | Daily history tables | `PartitionMaintenance` runs hourly and when a copy starts. It creates every missing partition, from the oldest day still kept to 7 days ahead. So runs from before the install have a place too | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
-| Identity provider | Sessions are in PostgreSQL. JWTs are checked with the provider's signing keys. The server loads them again after 5 minutes, and if it can't, it uses the old ones for up to 24 hours. It asks for the provider's settings on first use, so a copy can start during the outage. Such a copy has no keys yet and answers automation with `503`. Connectors use tokens that Jobplane issues itself | [§6.5](#65-credential-planes), [LLD §12.7](03-low-level-design.md#127-when-the-identity-provider-is-down) |
+| Identity provider | Sessions are in PostgreSQL, and still end when their time is up. JWTs are checked with the provider's signing keys. The server loads them again after 5 minutes, and if it can't, it uses the old ones for up to 24 hours. It asks for the provider's settings on first use, so a copy can start during the outage. Such a copy has no keys yet and answers automation with `503`. Connectors use tokens that Jobplane issues itself | [§6.5](#65-credential-planes), [LLD §12.7](03-low-level-design.md#127-when-the-identity-provider-is-down) |
 | Channels | Each message is a stored row. `DeliverySender` tries it again after 1, 5 and 15 minutes, then every hour. A circuit breaker for each channel keeps a dead one from slowing down the others. If the server stops before it has written that row, another copy does it within about 2 minutes | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§10.17](03-low-level-design.md#1017-internal-events-that-arent-handled) |
 | Kubernetes API | The agent can't renew its Lease, so it signs off and restarts until the API answers. Then it reads all Jobs again | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent) |
 | Crash, lost network | `AgentLivenessScanner` marks the instance `SILENT` and ends its runs as `LOST` (`INSTANCE_SILENT`) | [LLD §10.7](03-low-level-design.md#107-agent-liveness-and-silent-services) |
@@ -2210,7 +2238,7 @@ If an app team reports a problem, start with the logs: when a connector gives up
 | Undelivered messages | `jobplane.notifications.oldest_waiting`, `jobplane.notifications.deliveries` | The first one above 900 (seconds), or any `outcome="failed"` in the second ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)) |
 | Missing connectors | `jobplane.agents.connected`, `jobplane.control.longpoll.waiters` | Either drops by more than 20% within 5 minutes |
 | Unstable wake-up connection | `jobplane.control.notify.reconnects` | More than 3 in 10 minutes |
-| Late maintenance | `jobplane.maintenance.last_success`, one for each `task` | `partitions`, `retention` and `downsampling`: 2 hours. `learning`: 26 hours. `republish`, which runs every minute: 10 minutes. The newest time of all copies counts |
+| Late maintenance | `jobplane.maintenance.last_success`, one for each `task` | `partitions`, `retention` and `downsampling`: 2 hours. `learning` and `keys`: 26 hours. `republish`, which runs every minute: 10 minutes. The newest time of all copies counts |
 | A stuck step | `jobplane.events.oldest_unfinished` | Above 600 (seconds). The highest number of all copies counts ([LLD §10.17](03-low-level-design.md#1017-internal-events-that-arent-handled)) |
 | Server errors | `jobplane.api.errors` | Any increase. The tag `api` says which one was called: `connect` or `management` |
 | Deadlocks | `jobplane.db.deadlocks` | Any increase ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)) |
@@ -2426,7 +2454,7 @@ Read it left to right. The boxes with a thick border run the new version. At eve
 - **Nobody can send it code to run.** Through Jobplane, people can only act on jobs that already exist.
 - **Your data stays with you.** It's in your own database. Alerts go to the channels you've chosen, and nothing goes to the people who make Jobplane.
 - **Every change leaves an entry.** The audit trail shows who changed what and when, for 365 days.
-- **Six points are still open.** The most serious one is what someone could do if they took over the Kubernetes agent. All six are at the end of this section.
+- **Run now for CronJobs is off by default.** It needs the right to start any container in a namespace, so you switch it on only where you accept that ([§6.3](#63-kubernetes-network-policies-and-permissions)).
 
 **What happens when someone pauses a job**
 
@@ -2450,14 +2478,14 @@ Read it from the top, and each row left to right. The first check is your firewa
 
 | Area | What Jobplane does | Your part |
 |---|---|---|
-| **Signing in** | Lets people in only through your identity provider, and keeps their tokens out of the browser. Scripts use a short-lived token from the same provider, and connectors use tokens that Jobplane issues | Rules such as a second factor, and closing the accounts of people who leave |
-| **Permissions** | Allows nothing without a role. There are three, given per environment | Deciding who gets which role |
+| **Signing in** | Lets people in only through your identity provider, keeps their tokens out of the browser, and ends every sign-in after 8 hours at the latest. Scripts use a short-lived token from the same provider, which has to be made for Jobplane. Connectors use tokens that Jobplane issues | Rules such as a second factor, and closing the accounts of people who leave |
+| **Permissions** | Allows nothing without a role. There are four, given per environment, and an admin of one environment can't give anyone access to another | Deciding who gets which role |
 | **Separation** | Serves one organization per installation. A connector reaches only its own environment | A token for each service, so you can revoke one without stopping the others |
-| **Power over jobs** | Acts only on jobs that exist, and only in the ways their connector allows | In Kubernetes, the list of namespaces the agent may change, or read-only mode |
-| **Stored data** | Keeps agent tokens only as hashes, and encrypts the settings of alert channels | Encrypted disks for the database and its backups |
+| **Power over jobs** | Acts only on jobs that exist, and only in the ways their connector allows. In Kubernetes, a policy keeps the agent from changing what a CronJob runs | In Kubernetes, the list of namespaces the agent may change, and of those with run now. Or read-only mode |
+| **Stored data** | Keeps agent tokens only as hashes, and encrypts the settings of alert channels, with a key you can change | Encrypted disks for the database and its backups |
 | **Data on its way** | Encrypts its connection to the database, and everything it sends out of your network | HTTPS for everything that comes in. Inside the cluster, a service mesh or TLS on the server's port. Without one, agent tokens travel there unencrypted |
 | **Secrets** | Never puts them into images, config files, logs or the audit trail | A secret store, and a copy of the encryption key that's kept apart from the backups |
-| **Privacy** | Stores little personal data, and removes secrets from job logs twice. History is deleted after a set time, job logs after 14 days | Keeping personal data out of job logs and error messages. An app can also turn log capture off |
+| **Privacy** | Stores little personal data, and removes secrets from job logs and error messages twice. History is deleted after a set time, job logs after 14 days | Keeping personal data out of job logs and error messages. An app can also turn log capture off |
 | **Requests from outside** | Limits how big a request can be, and how many a connector can send | A web firewall. If you like, open the UI and the management API only to the company network |
 | **Calls to the outside** | By default, webhooks reach only public HTTPS addresses, never internal ones | If you like, a list of allowed addresses in your network |
 | **The software itself** | Scans every change, and every night the newest release, for known vulnerabilities. Signs each release. The library inside your apps brings no others along | Installing new releases, because only the newest one gets fixes |
@@ -2467,16 +2495,18 @@ Read it from the top, and each row left to right. The first check is your firewa
 
 | Question | What you can show |
 |---|---|
-| **Who can change production jobs?** | The roles that apply in production, which an `ADMIN` sees in Jobplane. If a role belongs to a group, its members are in your identity provider |
+| **Who can change production jobs?** | The roles that apply in production, which an `ADMIN` or an `AUDITOR` sees in Jobplane. If a role belongs to a group, its members are in your identity provider |
 | **Who changed what, and when?** | The audit trail, with the values before and after. For a secret, it shows only that it changed |
-| **How do you take access away?** | Removing a role in Jobplane works within a minute, and revoking an agent token at once. Both are in the audit trail. For roles that come from a group, see the open points below |
+| **How do you take access away?** | If you close the account at your identity provider, the person can't sign in again, and their last sign-in ends within 8 hours. An admin can also end it at once. Removing a role in Jobplane works within a minute, and revoking an agent token at once. Whatever is done in Jobplane is in the audit trail |
 | **Where is the data, and who else gets it?** | It's in your own database and its backups. Alerts go to your channels, and traces to your trace viewer if you've set one up |
 | **Which personal data do you keep?** | User identifiers, such as email addresses. Job logs can hold more. What's stored where, and for how long, is in [§7.6](#76-backup-retention-and-privacy) and [§7.7](#77-data-classification) |
 | **How do you deal with vulnerabilities?** | The nightly scan, the security notices on GitHub, and the list of libraries (SBOM) that comes with each release ([§12](#12-cicd--provisioning)) |
 | **Who controls changes to the software?** | Every change is tested before it's merged, and a maintainer approves each release ([§12](#12-cicd--provisioning)) |
 | **Can you recover from a disaster?** | Your backups, and the result of your last test restore ([§10.2](#102-backup-and-disaster-recovery)) |
 
-- **The audit trail covers changes made in Jobplane, and nothing else.** You won't find who read a job log there, or who changed a job some other way, such as with `kubectl`. Sign-ins are in your identity provider's log.
+- **An auditor can look for themselves.** The role `AUDITOR` shows the audit trail, the roles and the list of tokens, and can't change anything.
+- **The audit trail covers changes made in Jobplane, and nothing else.** You won't find who read a job log there, who changed a job some other way, such as with `kubectl`, or who changed the server's own settings, such as the first admins. Sign-ins are in your identity provider's log.
+- **Removing secrets has its limits.** Jobplane knows them by their shape, so a password that stands alone in a sentence stays. That's why only an `OPERATOR` or `ADMIN` can read job logs in production, and why alert messages quote neither logs nor error messages ([LLD §12.9](03-low-level-design.md#129-secrets-in-what-jobs-write)).
 - **Jobplane has no certificate of its own,** such as SOC 2 or ISO 27001. You run it yourself, so it becomes part of your own audit.
 
 <details>
@@ -2484,28 +2514,19 @@ Read it from the top, and each row left to right. The first check is your firewa
 
 | Area | Controls | Spec |
 |---|---|---|
-| Authentication | OIDC through a backend-for-frontend for people; JWT for automation; opaque agent tokens for connectors, stored as SHA-256 hashes and limited to one environment | [LLD §12.1](03-low-level-design.md#121-filter-chains), [§12.2](03-low-level-design.md#122-agent-tokens), [ADR-008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md) |
-| Authorization | `VIEWER`, `OPERATOR` and `ADMIN` per environment; deny by default; capabilities declared by connectors | [LLD §12.3](03-low-level-design.md#123-authorization), [HLD §10](02-high-level-design.md#10-access-model) |
+| Authentication | OIDC through a backend-for-frontend for people, with sign-ins of 8 hours at most (`SessionMaxAgeFilter`); JWT with an audience check for automation; opaque agent tokens for connectors, stored as SHA-256 hashes and limited to one environment | [LLD §12.1](03-low-level-design.md#121-filter-chains), [§12.2](03-low-level-design.md#122-agent-tokens), [§12.8](03-low-level-design.md#128-how-long-a-sign-in-lasts), [ADR-008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md) |
+| Authorization | `VIEWER`, `OPERATOR`, `AUDITOR` and `ADMIN` per environment; deny by default; whatever belongs to all environments needs a role for all of them; capabilities declared by connectors | [LLD §12.3](03-low-level-design.md#123-authorization), [HLD §10](02-high-level-design.md#10-access-model) |
 | Isolation | One organization per installation; every connector query filters by the token's environment, and anything else answers `404` | [§7.5](#75-isolation-model), [ADR-009](../decisions/ADR-009-single-tenant-per-install.md) |
-| Control safety | Existing jobs only; Kubernetes permissions bound per namespace; read-only mode; optional `ValidatingAdmissionPolicy` | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent), [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
+| Control safety | Existing jobs only; Kubernetes permissions bound per namespace; the right to create Jobs only in namespaces with run now; `ValidatingAdmissionPolicy` for the agent; read-only mode | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent), [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
 | Data protection | TLS `verify-full` to PostgreSQL; HTTPS, STARTTLS or TLS for calls to the outside; AES-256-GCM for channel settings; encryption at rest by the database platform, backups included | [§6.2](#62-network-flows-and-ports), [LLD §12.5](03-low-level-design.md#125-secrets-at-rest) |
-| Secrets | Secret store only; database credentials are changed there; a key-ID byte prepares for changing the encryption key | [§6.4](#64-controls-by-layer), [LLD §12.5](03-low-level-design.md#125-secrets-at-rest) |
-| Privacy | `LogRedactor` in the connector and `RedactionService` on the server; log excerpts kept for 14 days; retention settings for each kind of history | [§7.6](#76-backup-retention-and-privacy), [LLD §13](03-low-level-design.md#13-configuration-properties) |
+| Secrets | Secret store only; database credentials are changed there; numbered encryption keys, and `ChannelKeyRotation` encrypts everything again with the newest one | [§6.4](#64-controls-by-layer), [LLD §12.5](03-low-level-design.md#125-secrets-at-rest) |
+| Privacy | `SecretRedactor` in the connector and `RedactionService` on the server, for logs, error messages and command results; log excerpts kept for 14 days; retention settings for each kind of history | [§7.6](#76-backup-retention-and-privacy), [LLD §12.9](03-low-level-design.md#129-secrets-in-what-jobs-write), [§13](03-low-level-design.md#13-configuration-properties) |
 | Edge | Web firewall (WAF) with rate-based rules; optional IP allow-list for the UI and `/api/v1`; in the server, body limits, and a Resilience4j `RateLimiter` per token and per instance | [§6.4](#64-controls-by-layer), [LLD §12.4](03-low-level-design.md#124-input-limits) |
 | Egress | `OutboundUrlValidator`, and an address filter in the HTTP client (SSRF guard); optional network allow-list | [LLD §12.6](03-low-level-design.md#126-outbound-calls) |
 | Supply chain | No third-party runtime dependencies in the in-app connector; OWASP Dependency-Check and image scans on every pull request and every night; artifact attestations, GPG signatures and an SBOM | [LLD §16.4](03-low-level-design.md#164-publishing-a-release) |
 | Auditability | Rows in `audit_event`, written from events that are stored together with the change; an integration test finds any endpoint that changes something without leaving an entry; `retention.audit` is 365 days | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
 
 </details>
-
-**Not settled yet**
-
-- **If someone took over the Kubernetes agent,** they could run any container in the namespaces it may change, and so read the secrets there. The optional admission policy ([§6.3](#63-kubernetes-network-policies-and-permissions)) doesn't stop them. It only asks whether a CronJob owns a new Job, and whoever creates the Job fills that in. It doesn't look at changes to CronJobs at all. Read-only mode rules all of this out.
-- **The `ADMIN` role.** It can be given for a single environment, but channels, new environments and the audit trail belong to all of them. The design doesn't say who may manage those, or who may give out roles where. So an admin of staging might be able to make themselves an admin of production. Reading the audit trail takes this role too, so an auditor could also change everything.
-- **Tokens of scripts (JWTs).** The server checks who issued one, but not whether it was made for Jobplane. So another app in your company could take a token that someone gave it, and act as that person here. It's also open how a script gets its role, because roles belong to email addresses and groups.
-- **Taking access away.** Nothing limits how long a sign-in can last: every request extends it, and groups are read only when someone signs in. So a person who has left the company could stay signed in. It's also open whether the first admins, who come from the settings, get their role back at every restart.
-- **A new encryption key.** The server knows only one key at a time. With a new one, it couldn't read the stored channel settings any more, so you'd have to enter them again.
-- **Secrets in error messages.** They're removed from job logs, but not from the error messages of failed runs. Every `VIEWER` can read those, in production too ([LLD §17](03-low-level-design.md#17-open-items-for-the-specs)).
 
 ---
 
@@ -2527,13 +2548,14 @@ Steady-state storage is about 20 GB (summaries about 16 GB at the upper bound, r
 
 ## 15. Risks & Assumptions
 
-**Assumptions:** installations have Kubernetes 1.27+ (for the agent) and PostgreSQL 16+; an OIDC identity provider exists; the server can reach notification channels through controlled egress; connectors can reach the server over HTTPS; hosts keep their clocks in sync with NTP.
+**Assumptions:** installations have Kubernetes 1.30+ (for the agent) and PostgreSQL 16+; an OIDC identity provider exists; the server can reach notification channels through controlled egress; connectors can reach the server over HTTPS; hosts keep their clocks in sync with NTP.
 
 | Risk | Mitigation |
 |---|---|
 | GitOps tools undo a CronJob pause or schedule change | `ignoreDifferences` snippet; "not converged" shown in the UI |
 | Expected-time calculation differs from the real scheduler on daylight-saving days | Prefer the framework's own next fire time; characterization tests against Spring, Quartz and Kubernetes |
-| Platform teams refuse an agent that can change CronJobs | Namespace-scoped bindings; read-only mode |
+| Platform teams refuse an agent that can change CronJobs | Namespace-scoped bindings; a policy that keeps it from changing what a CronJob runs; run now off by default; read-only mode |
+| Someone who took over the agent starts their own containers | Possible only in namespaces with run now; keep that list short, and enforce the Pod Security Standard `restricted` there |
 | One starter artifact can't stay on stable APIs across Spring Boot 2.7 to 4 | Early spike; fall back to one artifact per Spring Boot generation ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)) |
 | Agent tokens sent in plaintext inside a cluster | Mesh mTLS or server-side TLS recommended; HTTPS mandatory outside the cluster |
 | Scope creep into a scheduler | [ADR-001](../decisions/ADR-001-control-plane-not-scheduler.md) and the one-pager's "not doing" list |
@@ -2605,7 +2627,7 @@ Open questions carried into the specs: product name and license; job identity ac
 | Tests | JUnit 6 (JUnit 5 in the connector libraries), Mockito, AssertJ, Awaitility, fabric8 mock server, Gatling, Playwright | Unit to end-to-end |
 | Packaging | OCI images (Spring Boot buildpacks) and Helm charts on GitHub's container registry, libraries on Maven Central | Distribution |
 | Edge (reference) | ALB + AWS WAF, or Traefik / NGINX ingress | TLS, routing, edge protection |
-| Secrets (reference) | Secrets Manager + KMS, or Vault | Credentials, encryption key |
+| Secrets (reference) | Secrets Manager + KMS, or Vault | Credentials, encryption keys |
 
 ---
 
@@ -2613,9 +2635,11 @@ Open questions carried into the specs: product name and license; job identity ac
 
 | Term | Meaning |
 |---|---|
+| Admission policy | A rule in Kubernetes that checks a change before it's saved. Jobplane's applies only to its own agent |
 | Agent (instance) | One running connector: one pod of an app with the starter, or one Kubernetes agent. Has an instance ID and OpenTelemetry-style attributes |
 | Alert | The user-facing record of a finding, with a lifecycle (`OPEN`, `ACKNOWLEDGED`, `RESOLVED`) and notifications |
 | Artifact attestation | A signed record from GitHub that says which workflow built a file, and from which commit |
+| Audience (`aud`) | The name inside a JWT that says which app it was made for |
 | Capability | What a connector can do to a job: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER`, `RESCHEDULE`, `CANCEL` |
 | Check-in | A run reported over plain HTTP by a script, without a connector library |
 | Command | A one-shot instruction (`TRIGGER`, `CANCEL_RUN`) claimed by exactly one instance |

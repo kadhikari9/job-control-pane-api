@@ -128,7 +128,7 @@ Solid arrows are synchronous calls to a module's API. Dotted arrows are domain e
 | `alerting` | Alert lifecycle: open, acknowledge, resolve, one active alert per job and type | `AlertOpened`, `AlertAcknowledged`, `AlertResolved` |
 | `notification` | Channels, routes, senders, one stored row per message (Transactional Outbox), SSRF guard | `ConfigurationChanged` |
 | `history` | Read side: runs, run logs, per-minute and per-hour statistics | None |
-| `access` | OIDC login, JWT validation, agent tokens, role bindings, permission checks | `AgentTokenCreated`, `AgentTokenRevoked`, `ConfigurationChanged` |
+| `access` | OIDC login, JWT validation, agent tokens, role bindings, permission checks, ending sign-ins | `AgentTokenCreated`, `AgentTokenRevoked`, `SignInsEnded`, `ConfigurationChanged` |
 | `audit` | Writes audit events by listening to domain events | None |
 | `maintenance` | Partitions, retention, minute-to-hour downsampling, learned durations, marking stale jobs, submitting unfinished events again | None |
 
@@ -163,10 +163,12 @@ Protocol rules:
 
 Used by the UI (session cookie) and by automation (JWT). Base path `/api/v1`. Lists are paginated (`page`, `size`, `sort`) and return `{ data, page }`. Full contract in [LLD §7](03-low-level-design.md#7-management-api-contract).
 
+The last column names the role that's needed in the environment concerned. An `OPERATOR` and an `AUDITOR` can also do what a `VIEWER` can, and an `ADMIN` can do everything ([§10](#10-access-model)).
+
 | Resource | Operations | Role |
 |---|---|---|
-| `/me` | `GET` the current user and effective roles | Any signed-in user |
-| `/environments` | `GET` list, `POST` create | View: `VIEWER`; create: `ADMIN` |
+| `/me` | `GET` who the caller is for Jobplane, and their roles | None, but signed in or with a valid JWT |
+| `/environments` | `GET` list, `POST` create | View: `VIEWER`; create: `ADMIN` for all environments |
 | `/services` | `GET` list with health roll-up | `VIEWER` |
 | `/jobs`, `/jobs/{id}` | `GET` list with filters, `GET` detail, `PATCH` settings (owner, grace, max duration, concurrency, work key, mute), `DELETE` to remove a job that's gone for good | View: `VIEWER`; settings and removal: `OPERATOR` |
 | `/jobs/{id}/desired-state` | `GET` with per-instance convergence, `PUT` pause or schedule override (requires `If-Match`) | `OPERATOR` |
@@ -178,10 +180,12 @@ Used by the UI (session cookie) and by automation (JWT). Base path `/api/v1`. Li
 | `/jobs/{id}/stats` | `GET` time series (minute or hour steps) | `VIEWER` |
 | `/alerts`, `/alerts/{id}` | `GET` list and detail, `PATCH` acknowledge or resolve (requires `If-Match`) | View: `VIEWER`; change: `OPERATOR` |
 | `/agents` | `GET` connected instances, versions, last seen, clock skew | `VIEWER` |
-| `/agent-tokens` | `GET`, `POST` (token shown once), `DELETE` (revoke) | `ADMIN` |
-| `/notification-channels`, `/notification-routes` | CRUD, plus `POST …/{id}/test-deliveries` | `ADMIN` |
-| `/role-bindings` | `GET`, `POST`, `DELETE` | `ADMIN` |
-| `/audit-events` | `GET` with filters | `ADMIN` |
+| `/agent-tokens` | `GET`, `POST` (token shown once), `DELETE` (revoke) | View: `AUDITOR`; change: `ADMIN` |
+| `/notification-routes` | CRUD | View: `AUDITOR`; change: `ADMIN` |
+| `/notification-channels` | CRUD, plus `POST …/{id}/test-deliveries`. The settings of a channel are never returned | View: `AUDITOR`; change: `ADMIN` for all environments |
+| `/role-bindings` | `GET`, `POST`, `DELETE` | View: `AUDITOR`; change: `ADMIN` where the role counts |
+| `/sign-outs` | `POST` ends all sign-ins of one person | `ADMIN` for all environments |
+| `/audit-events` | `GET` with filters | `AUDITOR` |
 
 ## 6. Key flows
 
@@ -416,24 +420,27 @@ A run is "slow" when it takes more than twice the learned p95. The UI draws char
 | Desired state to agents | Eventually consistent, reconciled until applied | Global sequence number; agents report the sequence they applied. An agent that was out of touch for 90 s registers again and gets everything |
 | Run now, Spring starter | At most once | Single claim with a lease; on lease expiry the command becomes `UNKNOWN`, never re-queued |
 | Run now on a chosen instance | At most once, on that instance only | Only the chosen instance can claim it. Offered only where the connector can guarantee where the run executes (Spring starter, non-clustered Quartz). Expires if the instance goes silent first |
-| Run now, Kubernetes watcher | Effectively once | Job name derived from `commandId`; `AlreadyExists` counts as success |
+| Run now, Kubernetes watcher | Effectively once | Job name derived from `commandId`; `AlreadyExists` counts as success. Offered only in namespaces where it's switched on, because it needs the right to create Jobs ([LLD §11.3](03-low-level-design.md#113-kubernetes-agent)) |
 | Alerts to channels | At least once, for up to 24 hours | Each message is a stored row, tried again until it gets through ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)); a crash right after sending can resend |
 
 Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNOWN` turns into `SUCCEEDED` if a run tagged with that `commandId` arrives later.
 
 ## 10. Access model
 
-| Action | `VIEWER` | `OPERATOR` | `ADMIN` |
-|---|---|---|---|
-| View jobs, runs, statistics, alerts, agents | Yes | Yes | Yes |
-| View run logs, non-production | Yes | Yes | Yes |
-| View run logs, production | No | Yes | Yes |
-| Pause, resume, reschedule, run now, cancel | No | Yes | Yes |
-| Acknowledge or resolve alerts; change job settings; remove jobs | No | Yes | Yes |
-| Tokens, channels, routes, role bindings, environments, audit log | No | No | Yes |
+| Action | `VIEWER` | `OPERATOR` | `AUDITOR` | `ADMIN` |
+|---|---|---|---|---|
+| View jobs, runs, statistics, alerts, agents | Yes | Yes | Yes | Yes |
+| View run logs, non-production | Yes | Yes | Yes | Yes |
+| View run logs, production | No | Yes | No | Yes |
+| Pause, resume, reschedule, run now, cancel | No | Yes | No | Yes |
+| Acknowledge or resolve alerts; change job settings; remove jobs | No | Yes | No | Yes |
+| Read the audit log, the roles, and the lists of tokens, channels and routes | No | No | Yes | Yes |
+| Change tokens, channels, routes, role bindings and environments; end sign-ins | No | No | No | Yes |
 
-- Role bindings map a user (email) or an IdP group to a role, for one environment or all of them. The effective role is the highest one bound.
-- With no binding, access is denied. Initial admins come from required configuration.
+- A role binding gives a role to a user (email), an IdP group or a script (the `sub` of its JWT), for one environment or for all of them. Several roles add up.
+- A role for one environment covers only what belongs to it. Channels, environments, and anything that counts for all environments need a role for all of them. So an admin of one environment can't give anyone a role in another ([LLD §12.3](03-low-level-design.md#123-authorization)).
+- With no binding, access is denied. The first admins come from required configuration, and stay admins for as long as they're listed there.
+- A sign-in ends after 8 hours at the latest, or when an admin ends it ([LLD §12.8](03-low-level-design.md#128-how-long-a-sign-in-lasts)). A script's JWT has to be made for Jobplane ([LLD §12.1](03-low-level-design.md#121-filter-chains)).
 - Agent tokens are environment-scoped with the scopes `INGEST` (registration, events, check-ins) and `CONTROL` (polls, command results). An agent can't see or affect another environment.
 
 ## 11. Non-functional requirements and capacity
@@ -466,12 +473,12 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 |---|---|
 | Overview | Health per environment and service, open alerts, jobs needing attention |
 | Jobs | Filterable list: health, schedule, last run, next expected run, owner, paused. Removed jobs are hidden unless you filter for them |
-| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities), settings, and Remove once no live instance has the job |
+| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities; where run now is switched off for a CronJob, the page says so), settings, and Remove once no live instance has the job |
 | Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days, marked as shut down or as lost. Clicking an instance filters run history to it |
 | Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt, links to the trace and to that pod's logs |
 | Alerts | List with filters, acknowledge and resolve, timeline |
 | Agents | Every instance across all jobs: attributes, connector and protocol version, last seen, clock skew |
-| Admin | Tokens, channels, routes, role bindings, audit log |
+| Admin | Tokens, channels, routes, role bindings, audit log, and signing someone out everywhere. An `AUDITOR` sees it without the buttons |
 
 Job health is derived from active findings and desired state: `HEALTHY`, `FAILING`, `LATE`, `RUNNING_LONG`, `DUPLICATED`, `AT_RISK` (double-run risk or a misconfigured lock), `SILENT`, `PAUSED`, or `UNKNOWN` when there is no history yet.
 
@@ -491,3 +498,4 @@ Teams that manage CronJobs with Argo CD or Flux will see a conflict: Jobplane pa
 - Root-cause hints, such as "missed runs are likely caused by job X holding the only scheduler thread".
 - Spring Batch support, Log4j2 log capture, per-job severity overrides.
 - Proposing CronJob changes as GitOps pull requests.
+- Back-channel logout, so that the identity provider can end a sign-in by itself.
