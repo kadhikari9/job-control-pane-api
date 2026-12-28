@@ -26,5 +26,6 @@ Read in this order:
 | [ADR-012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md) | Jobplane detects double runs; the application owns the lock |
 | [ADR-013](../decisions/ADR-013-connector-compatibility-java11.md) | Connectors on Java 11 and Spring Boot 2.7+; server and Kubernetes agent on Java 25 |
 | [ADR-014](../decisions/ADR-014-one-version-number-and-compatibility.md) | One version number for everything; connectors of any age keep working |
+| [ADR-015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md) | Each scheduler's own code works out when its jobs are due |
 
 All decisions are **Proposed** until the idea is committed to.

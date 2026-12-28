@@ -118,7 +118,7 @@ flowchart LR
     catalog ~~~ audit
 ```
 
-Solid arrows are synchronous calls to a module's API. Dotted arrows are domain events. To keep the picture readable, the events that `audit` listens to aren't drawn: they come from `catalog`, `control`, `alerting`, `notification` and `access` ([LLD §10.13](03-low-level-design.md#1013-audit-trail)). `detection` also listens to `JobRemoved` from `catalog`. `access` (security) and `shared` (errors, time, IDs) are used by all modules. `detection` never calls `ingest` or `alerting`: where it needs something from them, it declares a small interface that they implement ([LLD §3](03-low-level-design.md#3-server-package-structure)).
+Solid arrows are synchronous calls to a module's API. Dotted arrows are domain events. To keep the picture readable, the events that `audit` listens to aren't drawn: they come from `catalog`, `control`, `alerting`, `notification` and `access` ([LLD §10.13](03-low-level-design.md#1013-audit-trail)). `detection` also listens to `JobRemoved` from `catalog`. `access` (security) and `shared` (errors, time, due times, IDs) are used by all modules. `detection` never calls `ingest` or `alerting`: where it needs something from them, it declares a small interface that they implement ([LLD §3](03-low-level-design.md#3-server-package-structure)).
 
 | Module | Responsibility | Publishes |
 |---|---|---|
@@ -375,7 +375,7 @@ Defaults:
 
 - **Grace:** cron jobs use 10% of the period, clamped between 60 s and 15 minutes. Interval jobs use the larger of 3 intervals and 30 s. Configurable per job.
 - **Maximum duration:** the configured value, or else the larger of 3 × learned p95 and 60 s, once at least 20 runs have been seen.
-- **Expected start:** when the connector reports the framework's own next fire time (Spring's `CronExpression`, Quartz's `getNextFireTime()`), that wins over Jobplane's calculation. This matches the scheduler's real daylight-saving behaviour. Check-ins report no such time. When the clocks go back, one hour comes twice, and one run in it is enough for them, as it is for kinds of jobs that the server doesn't know ([LLD §10.5](03-low-level-design.md#105-missed-runs)).
+- **Expected start:** when the connector reports the framework's own next fire time (Spring's `CronExpression`, Quartz's `getNextFireTime()`), that wins over Jobplane's calculation. This matches the scheduler's real daylight-saving behaviour. Otherwise the server works it out, and reads the expression as the job's own scheduler does ([ADR-015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md)). Check-ins report no such time. When the clocks go back, one hour comes twice, and one run in it is enough for them, as it is for kinds of jobs that the server doesn't know ([LLD §10.5](03-low-level-design.md#105-missed-runs)).
 - **Fresh start:** the checks begin anew when a pause ends, when a job gets another schedule, and when a silent group of agents is back. Nothing that was due before then counts as missed.
 - **Single-run guards** detected automatically: ShedLock's `@SchedulerLock` (with its lock name, `lockAtMostFor` and `lockAtLeastFor`), clustered Quartz, `@DisallowConcurrentExecution`, and the CronJob controller. Jobs designed to run on every replica (for example, outbox relays using `SKIP LOCKED`) are marked `concurrency = ALLOWED`.
 - **Clock skew:** each agent's clock offset is measured on every poll. The gap between copies is the largest offset minus the smallest.
@@ -494,8 +494,13 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 | Alerts | List with filters, acknowledge and resolve, timeline with the messages sent |
 | Agents | Every instance across all jobs: attributes, connector and protocol version, last seen, clock skew |
 | Admin | Environments, tokens, channels, routes, role bindings, audit log, and signing someone out everywhere. An `AUDITOR` sees it without the buttons |
+| About | The versions of the server and of the open page, and the license texts of the packages in the UI |
 
 Job health is derived from active findings and desired state: `HEALTHY`, `FAILING`, `LATE`, `RUNNING_LONG`, `DUPLICATED`, `AT_RISK` (double-run risk or a misconfigured lock), `SILENT`, `PAUSED`, or `UNKNOWN` when there is no history yet, or the job's runs can't be seen.
+
+**Charts** are drawn with Recharts. Its charts are React components, you can move through them with the keyboard, and they fit the UI's strict content security policy ([LLD §12.1](03-low-level-design.md#121-filter-chains)).
+
+**Browsers:** the UI works in Chrome and Edge from version 111, Firefox from 114, and Safari from 16.4, also on iPhones and iPads. All of these are from the first half of 2023.
 
 ## 13. GitOps interplay
 

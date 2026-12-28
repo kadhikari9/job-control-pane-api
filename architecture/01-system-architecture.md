@@ -11,7 +11,7 @@
 | Audience | Architects, platform and DevOps engineers, engineering leads, security reviewers, contributors |
 | Stack | Server: Java 25, Spring Boot 4.2, Spring Modulith, React + TypeScript. Connectors: Java 11+, Spring Boot 2.7 to 4. Data: PostgreSQL 16+. Runtime: Kubernetes 1.30+ (or Docker Compose for trials) |
 | Derived from | [Idea one-pager](../job-control-plane.md), [high-level design](02-high-level-design.md), [low-level design](03-low-level-design.md) |
-| Companion docs | [Decision records ADR-001 to ADR-014](../decisions/) |
+| Companion docs | [Decision records ADR-001 to ADR-015](../decisions/) |
 
 ---
 
@@ -327,7 +327,7 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 | `history` | Answers the screens: job lists with health, run history per instance, logs and charts. It only reads |
 | `audit` | Keeps an append-only record of who changed what, for 365 days |
 | `maintenance` | Creates and drops table partitions, deletes data past its retention period, rolls minute statistics into hourly ones, learns typical run times, and tries internal events again that weren't handled |
-| `shared` | Helpers every module uses: the error format, pagination, ETags, the clock, IDs and tracing |
+| `shared` | Helpers every module uses: the error format, pagination, ETags, the clock, the calculation of due times, IDs and tracing |
 
 <details>
 <summary>Developer detail: responsibilities, key classes, tables and specs for each module</summary>
@@ -338,13 +338,13 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 | `catalog` | Environments, services, instances, jobs; reconciles each registration; job settings; marks jobs `STALE`, and `REMOVED` on request | `CatalogService`, `DiscoveryReconciler` | `environment`, `service`, `agent`, `agent_service`, `job` | [HLD §6.1](02-high-level-design.md#61-registration-and-discovery), [LLD §9.6](03-low-level-design.md#96-job) |
 | `ingest` | Registrations, event batches, check-ins, run logs; claims each batch once; sampling; writes in-flight runs, runs, summaries, hot state, per-instance counters; second redaction pass | `EventBatchService`, `CheckInService`, `SamplingPolicy`, `RedactionService`, `InstanceAccumulator` | `ingest_batch`, `run_in_flight`, `run`, `run_log`, `run_rollup_minute` | [LLD §10.1](03-low-level-design.md#101-event-batch-ingest) |
 | `control` | Desired state with one global sequence; commands with idempotency keys, `RUN_IN_PROGRESS` check and pinned instances; long-poll; cross-replica wake-ups; lease and expiry sweep | `DesiredStateService`, `CommandService`, `InstructionService`, `LongPollRegistry`, `ControlNotifier`, `ControlNotificationListener` | `command`, `job` desired-state columns | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify) |
-| `detection` | Evaluator; time-driven rules (missed run, double-run risk, lock settings); event-driven rules (failure, double run, recovery); overrun and liveness scanners; schedule calculators; change-only finding events | `JobEvaluator`, `MissedRunRule`, `DuplicateRiskRule`, `GuardSettingsRule`, `FailureRule`, `DuplicateRunRule`, `RecoveryRule`, `OverrunScanner`, `AgentLivenessScanner`, `FindingTransitionService` | `service_activity` | [HLD §7](02-high-level-design.md#7-detection-rules) |
+| `detection` | Evaluator; time-driven rules (missed run, double-run risk, lock settings); event-driven rules (failure, double run, recovery); overrun and liveness scanners; change-only finding events | `JobEvaluator`, `MissedRunRule`, `DuplicateRiskRule`, `GuardSettingsRule`, `FailureRule`, `DuplicateRunRule`, `RecoveryRule`, `OverrunScanner`, `AgentLivenessScanner`, `FindingTransitionService` | `service_activity` | [HLD §7](02-high-level-design.md#7-detection-rules) |
 | `alerting` | Alert lifecycle; one active alert per job and type; acknowledge and resolve with `If-Match` | `AlertService` | `alert` | [LLD §9.3](03-low-level-design.md#93-alert) |
 | `notification` | Channels and routes; stores each message, then sends it (*Transactional Outbox*), with timeouts, retries for 24 hours and a circuit breaker per channel; SSRF guard; encrypted settings, with keys that can be changed; signed webhooks | `NotificationDispatcher`, `DeliverySender`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher`, `ChannelKeyRotation` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§12.6](03-low-level-design.md#126-outbound-calls) |
 | `history` | Read side: lists of services and jobs with their health, run history by instance, logs, time series, Instances tab | Query services | Reads only | [HLD §12](02-high-level-design.md#12-user-interface) |
 | `audit` | Append-only audit trail from the domain events of every module in which people can change something | `AuditEventListener` | `audit_event` | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
 | `maintenance` | Creates missing partitions and drops expired ones; retention; hourly check for stale jobs; minute-to-hour downsampling; learned p95; purges; tries internal events again that weren't handled | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner`, `EventRepublisher` | `run_rollup_hour` | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§10.17](03-low-level-design.md#1017-internal-events-that-arent-handled) |
-| `shared` | RFC 9457 errors, pagination, ETags, `Clock`, `Uuid7`, tracing helpers, the event for changed settings, the lock order for saves, the database's time limits | `GlobalExceptionHandler`, `ConfigurationChanged`, `JobLocks`, `DatabaseLimits` | — | [LLD §8](03-low-level-design.md#8-error-handling), [§10.15](03-low-level-design.md#1015-database-time-limits) |
+| `shared` | RFC 9457 errors, pagination, ETags, `Clock`, schedule calculators, `Uuid7`, tracing helpers, the event for changed settings, the lock order for saves, the database's time limits | `GlobalExceptionHandler`, `ScheduleCalculatorFactory`, `ConfigurationChanged`, `JobLocks`, `DatabaseLimits` | — | [LLD §8](03-low-level-design.md#8-error-handling), [§10.5](03-low-level-design.md#105-missed-runs), [§10.15](03-low-level-design.md#1015-database-time-limits) |
 
 </details>
 
@@ -768,7 +768,7 @@ sequenceDiagram
 
 | Component | What it is | Key rules |
 |---|---|---|
-| **`jobplane-protocol`** | Java 11 library with every protocol message (Lombok `@Value` classes), its enums, `Uuid7` IDs and the generated JSON Schemas (`schemas/v1`) | Contracts only, no logic; no runtime dependencies; within v1, changes only add things; a breaking change means `/connect/v2` alongside v1 |
+| **`jobplane-protocol`** | Java 11 library with every protocol message (Lombok `@Value` classes), its enums, `Uuid7` IDs and the JSON Schemas (`schemas/v1`), which describe every message for connectors in other languages | Contracts only, no logic; no runtime dependencies; within v1, changes only add things; a breaking change means `/connect/v2` alongside v1 |
 | **Check-in API** | `POST /connect/v1/check-ins`, handled by the `ingest` module. Fields: `job`, `service`, `status` (`STARTED`, `SUCCEEDED`, `FAILED`), `runId`, and optionally `schedule`, `exitCode`, `log` ([LLD §6.5](03-low-level-design.md#65-check-ins)) | A job name it hasn't seen before creates the job; sending a `runId` makes retries safe; report only, no control; a run that never reports its end is marked `LOST` (`NO_REPORT`) after 24 hours, or after 10 times its maximum duration if that's longer |
 | **React UI** | The screens: overview, jobs, job detail with the Instances tab, run detail, alerts, agents and admin ([HLD §12](02-high-level-design.md#12-user-interface)) | Session cookie plus a CSRF header; shows only the actions a job's connector supports; shows logs as plain text; shows trace and log links only when URL templates are configured |
 | **`jobctl`** (next release) | `jobctl run <job> -- <command>`: a native binary (Java 25, built with GraalVM) | Reports the run; skips it while the job is paused; refuses to start an overlapping run; never schedules anything |
@@ -929,7 +929,7 @@ Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
 |---|---|---|---|---|
 | Kubernetes | EKS | GKE | AKS | Any conformant cluster |
 | PostgreSQL 16+ | RDS for PostgreSQL (Multi-AZ) | Cloud SQL for PostgreSQL (HA) | Azure Database for PostgreSQL Flexible Server (zone-redundant HA) | CloudNativePG or Crunchy operator |
-| Way in: load balancer and web firewall | ALB + AWS WAF | Cloud Load Balancing + Cloud Armor | Application Gateway + WAF | Traefik or NGINX ingress, ModSecurity |
+| Way in: load balancer and web firewall | ALB + AWS WAF | Cloud Load Balancing + Cloud Armor | Application Gateway + WAF | Traefik or F5's NGINX Ingress Controller, ModSecurity |
 | Secret store and encryption keys | Secrets Manager + KMS | Secret Manager + Cloud KMS | Key Vault | Vault or Sealed Secrets |
 | Way out (egress) | NAT gateway | Cloud NAT | NAT gateway | Egress gateway or firewall |
 | Image registry | ECR | Artifact Registry | ACR | Harbor |
@@ -1201,7 +1201,7 @@ Detail: [HLD §10](02-high-level-design.md#10-access-model), [LLD §12.3](03-low
 | **The connector API and check-ins** (`/connect/v1`), reachable from many networks | Someone guesses tokens, floods the API, or sends huge or malformed requests | Tokens hold 256 random bits, plus a checksum that rejects garbage before any database lookup. Rate limits apply at the firewall, per token and per instance. Request sizes are capped, and events dated more than 7 days back or 5 minutes ahead are refused. SQL is parameterized, and a token sees only its own environment |
 | **Job logs and error messages** | Secrets or personal data get stored, or a line carries a script into the UI | Secrets are removed twice, in the connector and on the server. Both are shown as plain text, and alert messages quote neither. Logs are capped at 64 KB and deleted after 14 days. In production, only an `OPERATOR` or `ADMIN` can read them |
 | **Webhook addresses** | Someone points a webhook at an internal service or cloud metadata (SSRF) | The SSRF guard, with an optional network allow-list behind it |
-| **Cron expressions**, when rescheduling | A malformed schedule | Checked against the rules of the job's own scheduler |
+| **Cron expressions**, when rescheduling | A malformed schedule, or one that's never due, such as 30 February | Checked against the rules of the job's own scheduler |
 | **Job keys, labels and instance attributes** | Oversized values, or scripts carried into the UI | Length and count limits; escaped in the UI |
 
 **If an agent token leaks,** whoever has it can send false reports, or take instructions meant for connectors, in that one environment. They can't pause or start a job, or open the UI. Revoking the token stops them at once.
@@ -2339,7 +2339,7 @@ Read it top to bottom. Each row has to pass before the next one starts.
 | **Tests with 90% coverage** | Every pull request | Code that nobody has tested |
 | **Connector tests** | Every pull request | A starter that breaks someone's app |
 | **Messages of every older connector** | Every pull request | A server that no longer understands an app with an older connector |
-| **Security scan** | Every pull request, and every night on the newest release | A library or an image that's known to be vulnerable, also when that becomes known only after the release |
+| **Security scan** | Every pull request, and every night on the newest release | A known vulnerability in a library of the server, the UI or the agent, or anywhere else in the images. At night, also one that became known only after the release |
 | **Whole system** | Main branch and every release | Parts that work alone but not together. Each flow is tested when it works and when it fails |
 | **Upgrade and back** | Main branch and every release | An upgrade that loses reports, sends false alerts or can't be undone |
 | **Agent in a real cluster** | Every night and every release | Surprises from Kubernetes itself, because the other tests only imitate it |
@@ -2353,6 +2353,7 @@ Read it top to bottom. Each row has to pass before the next one starts.
 | **Helm charts:** one for the server, one for the agent | Whoever runs Jobplane | GitHub's container registry | A signed record says where it was built |
 | **Java libraries:** the Spring Boot starter, and the two libraries it's built on | App teams | Maven Central | Signed with the project's key |
 | **API descriptions:** OpenAPI for both APIs, and JSON Schemas for the connectors' messages | Anyone who writes a script or a connector | The release page on GitHub | GitHub signs the list of files, and nobody can change them later |
+| **Lists of libraries** (SBOM): one each for the server, the UI and the Kubernetes agent | Security teams | The release page on GitHub | GitHub signs the list of files, and nobody can change them later |
 
 `jobctl`, the command-line tool, follows in the next release. A library on Maven Central can't be changed or taken back, so a mistake there needs a new version.
 
@@ -2439,9 +2440,9 @@ Read it left to right. The boxes with a thick border run the new version. At eve
 | Unit and integration tests | JUnit, Mockito and AssertJ, with a real local PostgreSQL. JaCoCo requires 90% of lines and branches in each module | [LLD §15](03-low-level-design.md#15-testing-strategy) |
 | Formatting | Spotless | [§17](#17-appendix-technology-inventory) |
 | Connector matrix | Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 | [ADR-013](../decisions/ADR-013-connector-compatibility-java11.md) |
-| Older connectors | Every release adds the messages of its connectors to the test data. Every build sends all of them to the server, and checks them against the JSON Schemas, which are generated from the protocol classes | [LLD §15](03-low-level-design.md#15-testing-strategy), [§6](03-low-level-design.md#6-connector-protocol-contract) |
-| Security scan | OWASP Dependency-Check for the libraries, and a scan of both images. Every night, the same for the newest release | [LLD §16.4](03-low-level-design.md#164-publishing-a-release), [§13](#13-security--compliance-summary) |
-| Whole system and UI | Every business flow on the Docker Compose stack: the happy path and the main failure path. Playwright drives the UI | [LLD §15](03-low-level-design.md#15-testing-strategy) |
+| Older connectors | Every release adds the messages of its connectors to the test data. Every build sends all of them to the server, and checks them against the JSON Schemas | [LLD §15](03-low-level-design.md#15-testing-strategy), [§6](03-low-level-design.md#6-connector-protocol-contract) |
+| Security scan | Grype, for the three lists of libraries and both images. It needs no key, so it also works for pull requests from forks. Every night, the same for the newest release, and OWASP Dependency-Check as a second opinion on the Java libraries | [LLD §16.4](03-low-level-design.md#164-publishing-a-release), [§13](#13-security--compliance-summary) |
+| Whole system and UI | Every business flow on the Docker Compose stack: the happy path and the main failure path. Playwright drives the UI in Chromium, Firefox and WebKit | [LLD §15](03-low-level-design.md#15-testing-strategy) |
 | Kubernetes agent | On pull requests against fabric8's mock server, and every night on `kind`, a small real cluster | [LLD §15](03-low-level-design.md#15-testing-strategy) |
 | Upgrade and back | The newest release on the Docker Compose stack, upgraded while reports keep coming in, and then taken back. Before a release, with a database of about 20 GB | [LLD §15](03-low-level-design.md#15-testing-strategy) |
 | Load tests | Gatling, with 1,000 simulated app instances on the sizes from [§14](#14-capacity--sizing-assumptions). In one step a server copy stops, and in another every run fails. This test and the upgrade test need a bigger machine than GitHub's free ones | [LLD §15](03-low-level-design.md#15-testing-strategy) |
@@ -2527,7 +2528,7 @@ Read it from the top, and each row left to right. The first check is your firewa
 | **How do you take access away?** | If you close the account at your identity provider, the person can't sign in again, and their last sign-in ends within 8 hours. An admin can also end it at once. Removing a role in Jobplane works within a minute, and revoking an agent token at once. Whatever is done in Jobplane is in the audit trail |
 | **Where is the data, and who else gets it?** | It's in your own database and its backups. Alerts go to your channels, and traces to your trace viewer if you've set one up |
 | **Which personal data do you keep?** | User identifiers, such as email addresses. Job logs can hold more. What's stored where, and for how long, is in [§7.6](#76-backup-retention-and-privacy) and [§7.7](#77-data-classification) |
-| **How do you deal with vulnerabilities?** | The nightly scan, the security notices on GitHub, and the list of libraries (SBOM) that comes with each release ([§12](#12-cicd--provisioning)) |
+| **How do you deal with vulnerabilities?** | The nightly scan, the security notices on GitHub, and the lists of libraries (SBOM) that come with each release ([§12](#12-cicd--provisioning)) |
 | **Who controls changes to the software?** | Every change is tested before it's merged, and a maintainer approves each release ([§12](#12-cicd--provisioning)) |
 | **Can you recover from a disaster?** | Your backups, and the result of your last test restore ([§10.2](#102-backup-and-disaster-recovery)) |
 
@@ -2550,7 +2551,7 @@ Read it from the top, and each row left to right. The first check is your firewa
 | Privacy | `SecretRedactor` in the connector and `RedactionService` on the server, for logs, error messages and command results; log excerpts kept for 14 days; retention settings for each kind of history | [§7.6](#76-backup-retention-and-privacy), [LLD §12.9](03-low-level-design.md#129-secrets-in-what-jobs-write), [§13](03-low-level-design.md#13-configuration-properties) |
 | Edge | Web firewall (WAF) with rate-based rules; optional IP allow-list for the UI and `/api/v1`; in the server, body limits, and a Resilience4j `RateLimiter` per token and per instance | [§6.4](#64-controls-by-layer), [LLD §12.4](03-low-level-design.md#124-input-limits) |
 | Egress | `OutboundUrlValidator`, and an address filter in the HTTP client (SSRF guard); optional network allow-list | [LLD §12.6](03-low-level-design.md#126-outbound-calls) |
-| Supply chain | No third-party runtime dependencies in the in-app connector; OWASP Dependency-Check and image scans on every pull request and every night; artifact attestations, GPG signatures and an SBOM | [LLD §16.4](03-low-level-design.md#164-publishing-a-release) |
+| Supply chain | No third-party runtime dependencies in the in-app connector; Grype on every pull request and every night, and OWASP Dependency-Check every night; artifact attestations and GPG signatures; an SBOM each for the server, the UI and the Kubernetes agent | [LLD §16.4](03-low-level-design.md#164-publishing-a-release) |
 | Auditability | Rows in `audit_event`, written from events that are stored together with the change; an integration test finds any endpoint that changes something without leaving an entry; `retention.audit` is 365 days | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
 
 </details>
@@ -2738,7 +2739,7 @@ The full list is in [LLD §17](03-low-level-design.md#17-open-items-for-the-spec
 | Risk | Mechanism | Spec |
 |---|---|---|
 | One connector for every version | Only the scheduler gets a wrapped version of a job (`ScheduledJobProcessor`). A prototype did this with about 30 kinds of jobs on Spring Framework 5.3, 6.2 and 7.0. Next comes a spike with the real ShedLock, Spring Cloud Sleuth and OpenTelemetry Java agent, and one starter artifact on Spring Boot 2.7, 3.x and 4.x: it sees every scheduled run, also on virtual threads, sits inside ShedLock's lock in both modes, and finds the trace ID when a run starts. After that, the CI matrix checks 13 combinations of Spring Boot and Java on each pull request | [ADR-013](../decisions/ADR-013-connector-compatibility-java11.md), [LLD §11.2](03-low-level-design.md#112-spring-boot-starter), [§17](03-low-level-design.md#17-open-items-for-the-specs) |
-| Clock changes (daylight saving) | The framework's own next fire time wins: `CronExpression` in Spring, `getNextFireTime()` in Quartz. For the rest, cron-utils. For check-ins and for kinds of jobs the server doesn't know, `RepeatedHourCalculator` expects one run in the hour that comes twice. Characterization tests cover two years in four time zones, against Spring, Quartz and times generated with robfig/cron, the library Kubernetes uses | [LLD §10.5](03-low-level-design.md#105-missed-runs), [§15](03-low-level-design.md#15-testing-strategy) |
+| Due times and clock changes (daylight saving) | The framework's own next fire time wins: `CronExpression` in Spring, `getNextFireTime()` in Quartz. For the rest, the server uses the same classes itself, and `UnixCronTimes` for five-field expressions. For check-ins and for kinds of jobs the server doesn't know, `RepeatedHourCalculator` expects one run in the hour that comes twice. A prototype raised no false alert for 524 simulated jobs over two years, still without Quartz's class. The tests cover two years in four time zones, also against times generated with robfig/cron, the library Kubernetes uses | [ADR-015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md), [LLD §10.5](03-low-level-design.md#105-missed-runs), [§15](03-low-level-design.md#15-testing-strategy) |
 | Jobs the connector can't see into | Registered with an `untrackedReason` and no capabilities, and left out of the checks for missed runs | [LLD §10.5](03-low-level-design.md#105-missed-runs), [§11.2](03-low-level-design.md#112-spring-boot-starter) |
 | Changes undone by GitOps tools | Once an instance has applied a change and then reports other values twice in a row, the UI shows "not converged: reverted by another controller". `spec.suspend` stays out of the CronJob's file, or the tool is told to ignore it | [LLD §9.4](03-low-level-design.md#94-desired-state-convergence), [HLD §13](02-high-level-design.md#13-gitops-interplay) |
 | Kubernetes agent | Role bindings per namespace; a `ValidatingAdmissionPolicy` that keeps it from changing what a CronJob runs; the right to create Jobs only in namespaces with run now; read-only mode | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent), [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
@@ -2787,7 +2788,7 @@ Read it from left to right. What each module of the server owns is in [§4.1](#4
 |---|---|---|
 | **A connector** for another language or platform | A program or library of its own that speaks protocol v1 | The server needs no change, because a connector chooses the names for itself and for its kinds of jobs. But look at check-ins first. If you only want to see the runs, two HTTPS requests for each run are enough, and you need no connector. Otherwise, do what `jobplane-connector-core` does: never hold up a job, keep reports in limited memory, and send them again after an outage |
 | **A control,** such as skipping the next run | The protocol, the connectors that can do it, `control`, and a button in the UI | It may only act on jobs that already exist ([ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md)). Each connector says whether it can do it (a *capability*), and only those get it |
-| **A field** in the connectors' messages | `jobplane-protocol`, and `ingest`, which stores it | Make it optional, because older connectors don't send it. The JSON Schemas are generated from the classes, so don't edit them by hand |
+| **A field** in the connectors' messages | `jobplane-protocol`, and `ingest`, which stores it | Make it optional, because older connectors don't send it. Change its JSON Schema first, because that's the contract, and then the class. A test fails if the two don't match |
 | **A rule** that finds a new kind of problem | `detection` | A rule only says what it sees. One service decides whether that's news, so no rule sends an alert itself. A new type of alert takes two releases |
 | **A channel for alerts,** such as Microsoft Teams | `notification` | You only write how one message is sent. Retries, the circuit breaker and the encrypted settings are already there. A new type of channel takes two releases |
 | **An endpoint** | The module that owns the data. `history` has those that only show jobs and their runs | Say which permission it needs, or the server doesn't start. A list comes in pages, and leaves out what the caller may not see. Every change leaves an entry in the audit trail |
@@ -2803,7 +2804,7 @@ Read it from left to right. What each module of the server owns is in [§4.1](#4
 |---|---|---|---|
 | A connector | In Java, a `JobSource` on top of `jobplane-connector-core`. In another language, the JSON Schemas, and the table of what a connector does with each answer | A name for itself (`connector.type`) and for each kind of job (`sourceType`), such as `PYTHON_APSCHEDULER`. `runsElsewhere`, if its runs go on without it. A bounded buffer, numbered batches, the long-poll loop, fail-open. It refuses `http://` addresses, and removes secrets from logs and error messages before it sends them | [LLD §6](03-low-level-design.md#6-connector-protocol-contract), [§11.1](03-low-level-design.md#111-connector-core), [§12.2](03-low-level-design.md#122-agent-tokens), [§12.9](03-low-level-design.md#129-secrets-in-what-jobs-write) |
 | A control | A new `Capability`, then `DesiredStateService` or `CommandService` (pattern 4) | A new command type also has to be allowed in `command.type`, which takes two releases | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify), [§10.9](03-low-level-design.md#109-command-claim-and-expiry), [§16.1](03-low-level-design.md#161-versions) |
-| A field | The message's class in `jobplane-protocol`, then `EventBatchService` or `DiscoveryReconciler` | Additive only. The next release adds its messages to the test data | [LLD §6](03-low-level-design.md#6-connector-protocol-contract), [§15](03-low-level-design.md#15-testing-strategy) |
+| A field | The message's JSON Schema and its class in `jobplane-protocol`, then `EventBatchService` or `DiscoveryReconciler` | Additive only. The next release adds its messages to the test data | [LLD §6](03-low-level-design.md#6-connector-protocol-contract), [§15](03-low-level-design.md#15-testing-strategy) |
 | A rule | `TimeDrivenRule` (checked by timers) or `RunSignalRule` (checked with every run report) in `detection.rule`. It publishes only through `FindingTransitionService` | A migration that allows the new `alert.type`, and a row in the list of rules in HLD §7 | [HLD §7](02-high-level-design.md#7-detection-rules), [LLD §4](03-low-level-design.md#4-key-types), [§10.4](03-low-level-design.md#104-evaluator-loop) |
 | A channel | `NotificationSender` in `notification.client` | A migration that allows the new `notification_channel.type`. The time limit `notifications.timeout`. For web addresses, `OutboundUrlValidator` and the HTTP client with the address filter (SSRF guard) | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§12.6](03-low-level-design.md#126-outbound-calls) |
 | An endpoint | `@PreAuthorize` in one of five forms, for example `@access.can('JOB', #id, 'OPERATE')`. A list also needs `CallerAccess.scopeOf(…)` in its query | A row in LLD §7, and one in `EndpointPermissionTest`. `ConfigurationChanged` or an event of its own, in the same transaction as the change. DTOs, never entities. For a `PATCH`, a request class with `Optional` fields instead of a record. The OpenAPI file is generated | [LLD §7](03-low-level-design.md#7-management-api-contract), [§8](03-low-level-design.md#8-error-handling), [§10.13](03-low-level-design.md#1013-audit-trail), [§12.3](03-low-level-design.md#123-authorization) |
@@ -2839,7 +2840,7 @@ Read it from left to right. What each module of the server owns is in [§4.1](#4
 |---|---|---|---|---|
 | **The big picture:** what Jobplane is, and what it consists of | [§1](#1-introduction), [§2](#2-system-context-c4-level-1), [§3](#3-container-architecture-c4-level-2) | [§1](02-high-level-design.md#1-scope), [§2](02-high-level-design.md#2-domain-model) | [§1](03-low-level-design.md#1-scope-and-conventions), [§2](03-low-level-design.md#2-maven-modules-and-dependencies) | [001](../decisions/ADR-001-control-plane-not-scheduler.md), [002](../decisions/ADR-002-postgresql-only-infrastructure.md), [003](../decisions/ADR-003-modular-monolith-server.md), [009](../decisions/ADR-009-single-tenant-per-install.md) |
 | **Inside the server and the connectors** | [§4](#4-component-architecture-c4-level-3) | [§3](02-high-level-design.md#3-server-modules), [§12](02-high-level-design.md#12-user-interface) | [§3](03-low-level-design.md#3-server-package-structure), [§4](03-low-level-design.md#4-key-types), [§11](03-low-level-design.md#11-connector-internals) | [003](../decisions/ADR-003-modular-monolith-server.md), [004](../decisions/ADR-004-thin-connectors-server-side-sampling.md), [010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md), [013](../decisions/ADR-013-connector-compatibility-java11.md) |
-| **How problems are found** | [§4.1](#41-jobplane-server), [§8.9](#89-detection-timing-when-is-a-run-missed) | [§7](02-high-level-design.md#7-detection-rules) | [§10.3](03-low-level-design.md#103-double-runs) to [§10.7](03-low-level-design.md#107-agent-liveness-and-silent-services) | [012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md) |
+| **How problems are found** | [§4.1](#41-jobplane-server), [§8.9](#89-detection-timing-when-is-a-run-missed) | [§7](02-high-level-design.md#7-detection-rules) | [§10.3](03-low-level-design.md#103-double-runs) to [§10.7](03-low-level-design.md#107-agent-liveness-and-silent-services) | [012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md), [015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md) |
 | **How the parts talk:** reports, pause, run now | [§8](#8-runtime-integration-architecture) | [§4](02-high-level-design.md#4-connector-protocol), [§5](02-high-level-design.md#5-management-api), [§6](02-high-level-design.md#6-key-flows), [§9](02-high-level-design.md#9-control-semantics-and-delivery-guarantees) | [§6](03-low-level-design.md#6-connector-protocol-contract) to [§10](03-low-level-design.md#10-algorithms) | [005](../decisions/ADR-005-desired-state-and-one-shot-commands.md), [006](../decisions/ADR-006-long-poll-with-postgres-notify.md) |
 | **Installing and running it** | [§5](#5-deployment-architecture) | [§11](02-high-level-design.md#11-non-functional-requirements-and-capacity), [§13](02-high-level-design.md#13-gitops-interplay) | [§13](03-low-level-design.md#13-configuration-properties) | [002](../decisions/ADR-002-postgresql-only-infrastructure.md) |
 | **Security:** network, sign-in, roles, secrets | [§6](#6-network--security-architecture), [§13](#13-security--compliance-summary) | [§10](02-high-level-design.md#10-access-model) | [§10.13](03-low-level-design.md#1013-audit-trail), [§12](03-low-level-design.md#12-security-implementation) | [008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md), [009](../decisions/ADR-009-single-tenant-per-install.md), [011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
@@ -2874,6 +2875,7 @@ ADR-007 isn't in the table, because ADR-013 has replaced it. Words you don't kno
 | **Spring Boot** | 4.2 | Inside both images | Until the end of 2027 |
 | **PostgreSQL** | 16 or newer | Your database | Version 16 until November 2028 |
 | **Kubernetes** | 1.30 or newer | Only clusters with the Kubernetes agent | 1.30 gets none any more, so a newer one is better |
+| **Browser** | Chrome 111, Edge 111, Firefox 114, Safari 16.4, or newer | Whoever opens the UI | Most browsers update themselves |
 | **Java in your apps** | 11 or newer | Only apps with the starter | Depends on the vendor of your Java |
 | **Spring Boot in your apps** | 2.7 to 4 | Only apps with the starter | From 2027 on, only 4.1 and 4.2 get them. The starter works with older ones all the same |
 
@@ -2888,7 +2890,7 @@ The dates are as of December 2026. The other tables name a version only where it
 | **Storing data** | PostgreSQL 16 or newer, with Spring Data JPA and `JdbcClient` | Keeps everything, and lets the server copies share work and wake each other |
 | **Changing the tables** | Flyway | Updates the database when a new version starts |
 | **Signing in** | Spring Security 7.2, Spring Session JDBC | Checks people (OIDC), scripts (JWT) and connectors (agent tokens). The sessions are in the database, so every server copy knows them |
-| **Due times** | cron-utils | Works out when a job should run, unless its connector has said so. Also checks a new schedule that someone enters |
+| **Due times** | The cron classes of Spring and Quartz, and a small one of our own for CronJobs and scripts | Work out when a job should run, unless its connector has said so. They also check a new schedule that someone enters ([ADR-015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md)) |
 | **Failed calls, and too many calls** | Resilience4j | Tries again (retry), leaves a dead alert channel alone for a while (circuit breaker), and limits how much a connector can send (rate limit) |
 | **Sending alerts** | Apache HttpClient, Spring Mail | Calls webhooks, such as Slack's, and refuses internal addresses unless you've allowed them. Sends email |
 | **Watching Jobplane itself** | Micrometer, OpenTelemetry, Spring Boot Actuator, structured logs | Metrics, traces, health checks and logs ([§11](#11-observability)) |
@@ -2899,9 +2901,9 @@ The dates are as of December 2026. The other tables name a version only where it
 
 | For | Technology | What it does in Jobplane |
 |---|---|---|
-| **The screens** | React, TypeScript, and a chart library that isn't chosen yet | Everything people see |
+| **The screens** | React, TypeScript, and Recharts for the charts | Everything people see |
 | **Loading data** | TanStack Query | Gets the data from the management API, and keeps it up to date |
-| **Building it** | Vite, with `vite-plugin-singlefile` | Puts the whole UI into one file, which becomes part of the server's image ([§12](#12-cicd--provisioning)) |
+| **Building it** | Vite, with `vite-plugin-singlefile` | Puts the whole UI into one file, which becomes part of the server's image ([§12](#12-cicd--provisioning)). Also collects the license texts of all packages in it, for the *About* page |
 
 **What the connectors are built with**
 
@@ -2931,9 +2933,10 @@ The matching products for Google Cloud and Azure are in [§5.4](#54-provider-map
 | Clean code | Spotless for the formatting, and JSpecify's annotations for what may be `null`. The connector libraries use Lombok's `@Value` classes, because Java 11 has no records |
 | Unit and integration tests | JUnit 6, Mockito, AssertJ, Awaitility and a real PostgreSQL. The connector libraries stay on JUnit 5, because their tests also run on Java 11. JaCoCo measures the coverage |
 | Tests of the Kubernetes agent | fabric8's mock server, and every night `kind`, a small real cluster |
-| Tests of the whole system | Docker Compose, with Keycloak for the sign-in. Playwright clicks through the UI, and Gatling makes the load |
-| Known vulnerabilities | OWASP Dependency-Check for the libraries, a scanner for the images that isn't chosen yet, and GitHub's own alerts |
-| The list of libraries in a release (SBOM) | CycloneDX |
+| Tests of the whole system | Docker Compose, with Keycloak for the sign-in. Playwright clicks through the UI in three browsers, and Gatling makes the load |
+| Messages of the connectors | JSON Schemas, written by hand. networknt's `json-schema-validator` checks every message against them |
+| Known vulnerabilities | Grype for all libraries and both images, OWASP Dependency-Check as a second opinion on the Java libraries, and GitHub's own alerts |
+| The lists of libraries in a release (SBOM) | CycloneDX's Maven plugin for the server and the agent, and `npm sbom` for the UI |
 | Images and charts | Spring Boot's buildpacks and Helm. Both are published in GitHub's container registry |
 | Java libraries | Maven Central, signed with the project's GPG key |
 | Proof of where a release comes from | GitHub's artifact attestations and immutable releases |
@@ -2941,13 +2944,6 @@ The matching products for Google Cloud and Azure are in [§5.4](#54-provider-map
 What each check prevents is in [§12](#12-cicd--provisioning). Which module uses which library, and why, is in [LLD §2](03-low-level-design.md#2-maven-modules-and-dependencies).
 
 </details>
-
-**Not settled yet**
-
-1. **`cron-utils` hardly gets updates any more.** Its last release is from March 2023, and fixes from 2024 are still waiting for the next one. If it gets a due time wrong, you'd see a false alert, or a missed run would go unnoticed. The tests compare it with Spring, Quartz and Kubernetes, but the design doesn't say what to do if they find a mistake.
-2. **The UI's packages, such as React, are easy to overlook.** A release's list of libraries leaves them out, because the tool that writes it sees only Java libraries. A scan of the image doesn't find them either, because the UI is one finished file. The design doesn't name another check for them. Their license texts are missing too: they have to come with every copy, but the build leaves them out by default.
-3. **The security scan can't work properly for pull requests from outside.** It loads its data from a public database (NVD), which is very slow without a key. GitHub doesn't give keys to a pull request from a fork.
-4. **Some tools aren't chosen yet:** the chart library, the scanner for images, and the generator for the JSON Schemas. The chart library has to work with the UI's strict security policy, which blocks style sheets that a library adds while the page is open. The design doesn't say which browsers the UI supports either.
 
 ---
 
@@ -2986,4 +2982,4 @@ What each check prevents is in [§12](#12-cicd--provisioning). Which module uses
 - [Idea one-pager](../job-control-plane.md): problem, gap, scope, "not doing" list
 - [High-level design](02-high-level-design.md): domain model, modules, flows, rules, guarantees, capacity
 - [Low-level design](03-low-level-design.md): schema, API contracts, state machines, algorithms, configuration, tests, releases and upgrades
-- [Decisions](../decisions/): ADR-001 to ADR-014
+- [Decisions](../decisions/): ADR-001 to ADR-015

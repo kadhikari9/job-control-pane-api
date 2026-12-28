@@ -50,7 +50,7 @@ Apps that already emit OpenTelemetry spans can be observed without any connector
 ## Stress test
 
 - **Painkiller or vitamin?** A painkiller for teams with dozens of jobs, where a missed run costs money (payments, reports, data sync). A vitamin for teams with five. Target the first group.
-- **Hardest part:** deciding correctly that a job "should have run by now" across cron formats (Unix 5-field, Quartz/Spring with seconds), time zones and daylight-saving days. Use cron-utils (Unix, Quartz, Spring, cron4j formats) rather than a home-grown parser, and test DST edge cases hard.
+- **Hardest part:** deciding correctly that a job "should have run by now" across cron formats (Unix 5-field, Quartz/Spring with seconds), time zones and daylight-saving days. Let Spring's and Quartz's own classes read their expressions, write only the five-field format ourselves, and test DST edge cases hard.
 - **Biggest trap:** "generic" turning into SDKs for six languages. The API, CLI and Kubernetes watcher already cover every language. Write only the Java adapter, then Python to prove the protocol.
 - **What could kill it:** Healthchecks or Sentry adding control features; platform teams refusing a watcher that can change CronJobs; teams wanting only alerts, not control.
 
@@ -101,4 +101,4 @@ Apps that already emit OpenTelemetry spans can be observed without any connector
 - [Cron monitoring tools comparison](https://betterstack.com/community/comparisons/cronjob-monitoring-tools)
 - [Kronic](https://github.com/mshade/kronic), [kubernetes-job-ui](https://github.com/lhopki01/kubernetes-job-ui), [sk8l-ui](https://github.com/danroux/sk8l-ui)
 - [OpenTelemetry CI/CD spans](https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/), [How to write OpenTelemetry conventions](https://opentelemetry.io/docs/specs/semconv/how-to-write-conventions/)
-- [cron-utils CLI](https://github.com/jmrozanec/cron-utils-cli)
+- [robfig/cron](https://github.com/robfig/cron), which works out the times of Kubernetes CronJobs
