@@ -20,7 +20,7 @@ This document breaks the system into modules, defines the domain model, outlines
 | Agent (instance) | One running connector instance, such as one pod of `billing-api` with the starter, or one Kubernetes watcher. Identified by an instance ID plus OpenTelemetry-style attributes: host, pod, node, process ID, service version |
 | Job | A scheduled unit of work, identified by `(service, jobKey)` |
 | Run | One execution of a job, recording the instance that ran it, a status (`RUNNING`, `SUCCEEDED`, `FAILED`, `INTERRUPTED`, `LOST`, `SKIPPED`) and an end reason ([§6.7](#67-an-instance-crashes-mid-run)) |
-| Capability | What a connector can do to a job: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` (run now on a chosen instance), `RESCHEDULE`, `CANCEL`. Watching is always available |
+| Capability | What a connector can do to a job: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` (run now on a chosen instance), `RESCHEDULE`, `CANCEL`. Watching needs none |
 | Desired state | What Jobplane wants for a job (paused or not, schedule override). Agents reconcile toward it |
 | Actual state | What each agent reports it applied |
 | Command | A one-shot instruction (`TRIGGER`, `CANCEL_RUN`) that exactly one agent claims |
@@ -197,7 +197,7 @@ sequenceDiagram
     participant App as Spring app<br/>(starter)
     participant S as jobplane-server
     participant DB as PostgreSQL
-    App->>App: after startup, scan<br/>@Scheduled methods<br/>and Quartz jobs
+    App->>App: find @Scheduled<br/>methods and<br/>Quartz jobs
     App->>S: POST /connect/v1/registrations<br/>(instanceId, service, jobs, capabilities)
     S->>DB: upsert service, agent, jobs,<br/>agent_job_state
     S->>DB: create job_activity rows for new jobs,<br/>set first next_check_at
@@ -213,12 +213,14 @@ sequenceDiagram
 
 Check-in jobs don't belong to an instance, so they never become `STALE`. A script that has been retired is removed the same way ([LLD §9.6](03-low-level-design.md#96-job)).
 
+**When the starter can't see into a job.** Spring's scheduler calls each `@Scheduled` job through a wrapper, which records the run. The rest of the app doesn't notice, because it keeps its own beans. Where no wrapper can be built, for example for a `final` class, the job runs as it always did. The starter then registers it with the reason. Nobody can see its runs or pause it, and it never counts as missed ([LLD §11.2](03-low-level-design.md#112-spring-boot-starter)).
+
 ### 6.2 Run reporting and sampling
 
 ```mermaid
 sequenceDiagram
     participant Sch as App scheduler
-    participant A as Starter aspect
+    participant A as Starter
     participant Buf as Event buffer
     participant S as jobplane-server
     participant DB as PostgreSQL
@@ -358,7 +360,7 @@ How each ending is told apart:
 
 | Rule | Driven by | Raises when | Clears when | Default severity |
 |---|---|---|---|---|
-| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start, the job isn't paused or removed, and the agents that report it aren't all silent | The next scheduled start arrives, or someone removes the job | Critical |
+| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start. The job isn't paused or removed, its runs can be seen, and the agents that report it aren't all silent | The next scheduled start arrives, or someone pauses or removes the job | Critical |
 | `FAILED_RUN` | Run event | `NORMAL` job: first failure. `HIGH` job: 3 failures in a row. A `LOST` run counts as a failure; an `INTERRUPTED` run doesn't | `NORMAL`: next success. `HIGH`: 10 successes in a row | Critical |
 | `OVERRUN` | Time | A run has been in flight longer than its maximum duration | The run finishes, or is marked `LOST` | Warning |
 | `DUPLICATE_RUN` | Run event | A `SINGLE_EXPECTED` job started on more than one agent within the window, or two jobs of one work group both started. Cron: one occurrence. Interval: 3 windows in a row | 3 single-agent windows in a row | Critical |
@@ -370,7 +372,8 @@ Defaults:
 
 - **Grace:** cron jobs use 10% of the period, clamped between 60 s and 15 minutes. Interval jobs use the larger of 3 intervals and 30 s. Configurable per job.
 - **Maximum duration:** the configured value, or else the larger of 3 × learned p95 and 60 s, once at least 20 runs have been seen.
-- **Expected start:** when the connector reports the framework's own next fire time (Spring's `CronExpression`, Quartz's `getNextFireTime()`), that wins over Jobplane's calculation. This matches the scheduler's real daylight-saving behaviour.
+- **Expected start:** when the connector reports the framework's own next fire time (Spring's `CronExpression`, Quartz's `getNextFireTime()`), that wins over Jobplane's calculation. This matches the scheduler's real daylight-saving behaviour. Check-ins report no such time. When the clocks go back, one hour comes twice, and one run in it is enough for them ([LLD §10.5](03-low-level-design.md#105-missed-runs)).
+- **Fresh start:** the checks begin anew when a pause ends, when a job gets another schedule, and when a silent group of agents is back. Nothing that was due before then counts as missed.
 - **Single-run guards** detected automatically: ShedLock's `@SchedulerLock` (with its lock name, `lockAtMostFor` and `lockAtLeastFor`), clustered Quartz, `@DisallowConcurrentExecution`, and the CronJob controller. Jobs designed to run on every replica (for example, outbox relays using `SKIP LOCKED`) are marked `concurrency = ALLOWED`.
 - **Clock skew:** each agent's clock offset is measured on every poll. The gap between copies is the largest offset minus the smallest.
 - **Muting:** a muted job still records findings but sends no notifications until the mute ends.
@@ -395,7 +398,7 @@ What Jobplane recommends in each finding:
 | Claim work rows with `FOR UPDATE SKIP LOCKED`, and mark the job `ALLOWED` | Work-queue jobs that every copy can run safely |
 | An idempotent effect, such as a unique key per business action | Always, as the last safety net. Locks can expire; only idempotency makes a double run harmless |
 
-Run tracking must sit *inside* the lock. Otherwise a copy that lost the lock and skipped would still report a start, and Jobplane would raise a false `DUPLICATE_RUN`. The starter orders its interception after ShedLock's ([LLD §11.2](03-low-level-design.md#112-spring-boot-starter)).
+Run tracking must sit *inside* the lock. Otherwise a copy that lost the lock and skipped would still report a start, and Jobplane would raise a false `DUPLICATE_RUN`. The starter puts its own step right before the job's method, so it's always inside the lock ([LLD §11.2](03-low-level-design.md#112-spring-boot-starter)).
 
 ## 8. Run storage and sampling
 
@@ -444,7 +447,7 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 - A role for one environment covers only what belongs to it. Channels, environments, and anything that counts for all environments need a role for all of them. So an admin of one environment can't give anyone a role in another ([LLD §12.3](03-low-level-design.md#123-authorization)).
 - With no binding, access is denied. The first admins come from required configuration, and stay admins for as long as they're listed there.
 - A sign-in ends after 8 hours at the latest, or when an admin ends it ([LLD §12.8](03-low-level-design.md#128-how-long-a-sign-in-lasts)). A script's JWT has to be made for Jobplane ([LLD §12.1](03-low-level-design.md#121-filter-chains)).
-- Agent tokens are environment-scoped with the scopes `INGEST` (registration, events, check-ins) and `CONTROL` (polls, command results). An agent can't see or affect another environment.
+- Agent tokens are environment-scoped with the scopes `INGEST` (registration, events, check-ins) and `CONTROL` (polls, command results). An agent can't see or affect another environment. The starter and the Kubernetes agent send them only over HTTPS, unless someone allows plain HTTP for a network that encrypts by itself ([LLD §12.2](03-low-level-design.md#122-agent-tokens)).
 
 ## 11. Non-functional requirements and capacity
 
@@ -480,22 +483,57 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 |---|---|
 | Overview | Health per environment and service, open alerts, jobs needing attention |
 | Jobs | Filterable list: health, schedule, last run, next expected run, owner, paused. Removed jobs are hidden unless you filter for them |
-| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities; where run now is switched off for a CronJob, the page says so), settings, and Remove once no live instance has the job |
+| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities; where run now is switched off for a CronJob, or the connector can't see into a job, the page says why), settings, and Remove once no live instance has the job |
 | Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days, marked as shut down or as lost. Clicking an instance filters run history to it |
 | Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt (or why there's none), links to the trace and to that pod's logs |
 | Alerts | List with filters, acknowledge and resolve, timeline |
 | Agents | Every instance across all jobs: attributes, connector and protocol version, last seen, clock skew |
 | Admin | Tokens, channels, routes, role bindings, audit log, and signing someone out everywhere. An `AUDITOR` sees it without the buttons |
 
-Job health is derived from active findings and desired state: `HEALTHY`, `FAILING`, `LATE`, `RUNNING_LONG`, `DUPLICATED`, `AT_RISK` (double-run risk or a misconfigured lock), `SILENT`, `PAUSED`, or `UNKNOWN` when there is no history yet.
+Job health is derived from active findings and desired state: `HEALTHY`, `FAILING`, `LATE`, `RUNNING_LONG`, `DUPLICATED`, `AT_RISK` (double-run risk or a misconfigured lock), `SILENT`, `PAUSED`, or `UNKNOWN` when there is no history yet, or the job's runs can't be seen.
 
 ## 13. GitOps interplay
 
-Teams that manage CronJobs with Argo CD or Flux will see a conflict: Jobplane patches `spec.suspend` or `spec.schedule`, and a GitOps tool with self-heal patches it back.
+Argo CD, Flux and Helm put a cluster back to what's in Git or in a chart. Jobplane pauses a CronJob by setting `spec.suspend`, and reschedules it by setting `spec.schedule`. So one of these tools can undo that, although nobody decided to.
 
-- **Recommended:** add `ignoreDifferences` for `/spec/suspend` (and `/spec/schedule` if reschedule is used) to the Argo CD Application. The docs ship a ready snippet.
-- **Visible either way:** when actual state keeps differing from desired state after it was applied, the job shows "not converged: reverted by another controller", so nobody is misled.
-- **Later:** an option to propose the change as a pull request to the GitOps repository instead of patching the cluster.
+**For pauses, leave `suspend` out of the CronJob's file.** A tool only looks after the fields that are in its files, so it leaves a pause alone. This works with all three, as long as the tool doesn't replace whole objects (`Replace=true` in Argo CD). Take the field out while the job isn't paused, because the next update removes it from the cluster once, and that would end a pause.
+
+**If `suspend` has to stay in the file,** tell the tool to ignore it:
+
+| Tool | Setting | Good to know |
+|---|---|---|
+| Argo CD | `ignoreDifferences`, and the sync option `RespectIgnoreDifferences=true` | Without the option, the next sync still writes the value from Git |
+| Flux, plain files | `ignore` in the `Kustomization` | Needs Flux 2.9 or newer |
+| Flux, Helm charts | `driftDetection.ignore` in the `HelmRelease` | Needed only if drift detection is on. An upgrade still writes the chart's value |
+| Helm or `kubectl apply` by hand | None | Every update writes the value. Helm 4 can also stop with a conflict, because the agent has changed the same field |
+
+```yaml
+# Argo CD: in the Application
+spec:
+  ignoreDifferences:
+    - group: batch
+      kind: CronJob
+      jsonPointers: [/spec/suspend]
+  syncPolicy:
+    syncOptions: [RespectIgnoreDifferences=true]
+```
+
+```yaml
+# Flux 2.9 or newer: in the Kustomization
+spec:
+  ignore:
+    - paths: [/spec/suspend]
+      target:
+        kind: CronJob
+```
+
+A tool that ignores the field also ignores it when someone changes it in Git later, for every CronJob that's already in the cluster.
+
+**Change schedules in Git, not in Jobplane.** The schedule is always in the file, and a tool that ignored it would never bring a new one from Git. So a schedule set in Jobplane only lasts until the tool's next update. To keep it, undo it in Jobplane first, then change it in Git.
+
+**Jobplane never fights back.** It applies a change once, and again only after the agent has registered again ([LLD §11.3](03-low-level-design.md#113-kubernetes-agent)). If another tool has undone it, the job shows "not converged: reverted by another controller", so nobody is misled.
+
+**Later:** an option to propose the change as a pull request to the GitOps repository instead of patching the cluster.
 
 ## 14. Deferred to later releases
 

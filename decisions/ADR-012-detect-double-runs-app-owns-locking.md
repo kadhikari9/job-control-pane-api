@@ -34,5 +34,5 @@ Prevention stays in the application: ShedLock or clustered Quartz, work claimed 
 ## Consequences
 - Jobplane stays an observer: an outage of Jobplane never stops or duplicates a job.
 - Teams still have to add a lock. Jobplane makes that need visible early and specific ("3 copies, no lock, runs at 02:00").
-- Run tracking must sit inside any lock interception, or a copy that loses the lock would look like a double run. This is verified in the connector spike.
+- Run tracking must sit inside any lock interception, or a copy that loses the lock would look like a double run. So the starter puts its step right before the job's method ([LLD §11.2](../architecture/03-low-level-design.md#112-spring-boot-starter)). The connector spike still has to confirm this with the real ShedLock.
 - A gap of about a second remains for "run now" against a scheduled run starting on another unlocked copy. The app's own guard or idempotency covers it.

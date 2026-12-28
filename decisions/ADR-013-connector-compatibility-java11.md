@@ -13,6 +13,7 @@ The connector libraries run inside other teams' applications, and a library comp
 - `jobplane-protocol`, `jobplane-connector-core` and `jobplane-spring-boot-starter` compile with `--release 11`. `jobplane-server`, `jobplane-agent-kubernetes` and `jobctl` target Java 25.
 - **The server and the Kubernetes agent use Spring Boot 4.2.** It gets free updates until the end of 2027, while those for 4.0 end on 2026-12-31.
 - **One starter for Spring Boot 2.7, 3.x and 4.x.** It uses only Spring APIs that are the same across Spring Framework 5.3 to 7, and no `javax.*` or `jakarta.*` API at all. Where Spring Boot moved a class (the health indicator), two small configurations exist and are selected by class name. Auto-configuration is registered in both `META-INF/spring.factories` (Boot 2.7) and `AutoConfiguration.imports` (Boot 2.7 to 4).
+- **Only Spring's scheduler gets a wrapped version of a job.** The starter takes the place of the class with which Spring finds `@Scheduled` methods, and gives the scheduler a proxy for each job. The app's own beans stay as they are. A job that can't be wrapped runs directly, as it does without Jobplane ([LLD §11.2](../architecture/03-low-level-design.md#112-spring-boot-starter)).
 - **No third-party runtime dependencies in the connector.** JSON uses a vendored copy of Gson's streaming `JsonReader` and `JsonWriter` (Apache 2.0, relocated to `io.jobplane.connector.internal.json`, license notice included), the same approach the Sentry Java SDK takes. Apps pinned to old Jackson versions can't conflict with it. The `JsonCodec` abstraction from ADR-007 is removed.
 - **Value types in Java 11 modules are immutable classes** with Lombok `@Value` and `@Builder`, because records need Java 16.
 - **Starter properties are a JavaBean validated in code at startup** (fail fast with a clear message), because Bean Validation moved from `javax` to `jakarta` between Boot 2 and 3.
@@ -40,9 +41,15 @@ The connector libraries run inside other teams' applications, and a library comp
 - Cons: two or three artifacts to release, document and keep in step.
 - Rejected while one artifact can stay on stable APIs. Revisit if Spring Boot APIs diverge further.
 
+### An `@Aspect` around `@Scheduled` methods
+- Pros: little code, and a well-known way.
+- Cons: every bean with a job becomes a proxy for the whole app. An app with a job in a `final` class, or in a `private` method, then no longer starts. It also needs AspectJ, which a plain web app doesn't have.
+- Rejected: switching the connector on must never break an app.
+
 ## Consequences
 - The starter works in apps on Java 11 to 25 with Spring Boot 2.7 to 4.
-- Connector modules can't use records, sealed types, switch expressions, virtual threads or scoped values. They use two daemon platform threads and a `ThreadLocal` for the manual-trigger context.
+- Connector modules can't use records, sealed types, switch expressions, virtual threads or scoped values. They use two daemon platform threads.
+- The starter extends one of Spring's own classes, `ScheduledAnnotationBeanPostProcessor`. The method it overrides, `processScheduled`, is the same in Spring Framework 5.3 to 7.1, but Spring could change it one day. The CI matrix would show that before a release.
 - The CI matrix is larger. It's the price of reaching legacy apps.
 - A small, stable vendored JSON package needs its license notice kept.
 - The Java 25 server reads the protocol classes from the Java 11 module without issue.
