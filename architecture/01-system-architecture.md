@@ -2949,31 +2949,145 @@ What each check prevents is in [§12](#12-cicd--provisioning). Which module uses
 
 ## 18. Appendix: Glossary
 
-| Term | Meaning |
+> **In short:** This section explains the words that this document uses. A picture first shows how the main ones fit together, with one job as the example. Then come words that are easy to mix up, such as *instance* and *server copy*, and the rest of Jobplane's own words. General technical terms, such as JWT or circuit breaker, are at the end.
+
+**Key points**
+
+- **A job is the plan, a run is one time that it happens.** Nearly everything that Jobplane checks, shows and stores is about one of these two.
+- **Instances are yours, server copies are Jobplane's.** An instance is a running copy of your app with the starter, or of the Kubernetes agent in your cluster. A server copy is a running copy of Jobplane's own server.
+- **Here, "agent" means the Kubernetes agent.** The high-level design (HLD) and the low-level design (LLD) call every instance an agent.
+- **Kubernetes uses some of the same words for other things,** above all *job* and *service*.
+- **This document uses plain words, the API and the database use exact names.** A missed run, for example, is `MISSED_RUN` there. The expandable block below lists these names.
+
+**How the main words fit together**
+
+```mermaid
+flowchart TB
+    subgraph WHAT["What there is, and what happens"]
+        direction LR
+        ENV["<b>Environment</b><br/>prod"] --> SVC["<b>Service</b><br/>billing-api"]
+        SVC --> INS["<b>Instance</b><br/>one of its<br/>three pods"]
+        SVC --> JOB["<b>Job</b><br/>closeDay,<br/>daily at 02:00"]
+        INS -->|"does it"| RUN["<b>Run</b><br/>the one from<br/>today, 02:00"]
+        JOB -->|"is due"| RUN
+    end
+    subgraph TOLD["What people hear about it"]
+        direction LR
+        FND["<b>Finding</b><br/>this run<br/>has failed"] --> ALT["<b>Alert</b><br/>open until<br/>a run works"]
+        ALT -->|"a route<br/>decides"| CHN["<b>Channel</b><br/>the team's<br/>Slack"]
+    end
+    WHAT -->|"a rule notices"| TOLD
+```
+
+Read the upper row left to right, then the lower one.
+
+| Word | What it means | In the example |
+|---|---|---|
+| **Environment** | A deployment stage, such as `dev` or `prod`. An agent token works in one environment only, and a role can be given for just one | `prod` |
+| **Service** | One of your apps, in one environment | `billing-api` |
+| **Connector** | What links Jobplane to your jobs: the Spring Boot starter in an app, the Kubernetes agent in a cluster, or check-ins from scripts. The command-line tool `jobctl` follows in the next release | The starter in `billing-api` |
+| **Instance** | One running copy of a connector, such as one pod of an app with the starter. It has its own ID, and it says where it runs, for example on which machine and in which pod (*OpenTelemetry attributes*) | One of the three pods |
+| **Job** | Work that's done again and again, usually on a schedule. Your own scheduler starts it, and Jobplane watches | `closeDay`, daily at 02:00 |
+| **Job key** | The name of a job inside its service. Every instance uses the same one, so three pods still show up as one job. A CronJob's key looks like `billing/ledger-export` | `com.example.billing.InvoiceJob#closeDay` |
+| **Run** | One time that a job is done, with the instance that did it, a status and, if it didn't succeed, an end reason | The one from today, 02:00 |
+| **Finding** | A problem that one of Jobplane's rules has noticed | This run has failed |
+| **Alert** | What people see of a finding. It's open until the problem is over, and someone can acknowledge it in between. An alert can also be about a whole service that has gone silent | Open until a run works |
+| **Channel** | Where messages about alerts go: Slack, Discord, email or a webhook | The team's Slack |
+| **Route** | Which alerts go to which channel, by environment, service and severity | Critical alerts of `billing-api` |
+
+**Words that are easy to mix up**
+
+| Words | The difference | More |
+|---|---|---|
+| **Job** here and in Kubernetes | In Kubernetes, the plan is a *CronJob*, and each time it starts, it creates a *Job*. For Jobplane, the CronJob is the job, and each of those Jobs is a run | [§4.3](#43-kubernetes-agent) |
+| **Service** here and in Kubernetes | Here it's one of your apps. In Kubernetes, a *Service* is the address of a group of pods | [§5.2](#52-what-the-helm-charts-install) |
+| **Instance** and **server copy** | An instance is a running copy of a connector. A server copy is a running copy of Jobplane's server. The HLD and the LLD call that a *replica* | [§3](#3-container-architecture-c4-level-2) |
+| **Agent** here and in the HLD and LLD | Here it's the Kubernetes agent. There it's any instance, also one with the starter. The Kubernetes agent is sometimes called the *watcher* there | [§4.3](#43-kubernetes-agent), [HLD §2.1](02-high-level-design.md#21-concepts) |
+| **Agent token** and **JWT** | An agent token comes from Jobplane and works in one environment only. Connectors use it, and so do scripts that report their own runs. A JWT comes from your identity provider. Scripts that manage Jobplane use it, for example in a CI pipeline | [§6.5](#65-credential-planes) |
+| **Setting** and **command** | A setting, such as a pause or another schedule, holds on every instance until someone changes it (*desired state*). A command, such as run now, is done once, by exactly one instance | [§8.8](#88-desired-state-versus-one-shot-commands) |
+| **Failed**, **interrupted** and **lost** | *Failed:* the job went wrong, or Kubernetes stopped it, for example because it used too much memory. *Interrupted:* the job was fine, but its app shut down or someone cancelled the run. *Lost:* nobody reported how the run ended, for example because the app crashed | [§8.7](#87-state-machines) |
+| **Missed** and **skipped** | *Missed:* a run was due, but nothing started. *Skipped:* the connector says that it left a run out, for example because the job is paused | [§8.9](#89-detection-timing-when-is-a-run-missed) |
+| **Silent** and **gone** | *Silent:* an instance hasn't been in contact for 90 seconds, but may come back. *Gone:* it has signed off, or was silent for 24 hours | [§8.7](#87-state-machines) |
+| **Zone** in §5 and in §6 | In §5 it's an *availability zone*: one of several separate data centres in the same region. In §6 it's a *trust zone*: a part of the network with its own rules | [§5.1](#51-topology-aws-reference), [§6.1](#61-trust-zones) |
+| **Container** and **container image** | In §3, a container is any part of Jobplane that runs on its own, such as the server or the database. A container image is the package from which Kubernetes or Docker starts a program | [§3](#3-container-architecture-c4-level-2), [§12](#12-cicd--provisioning) |
+
+**Words about problems**
+
+| Word | What it means | More |
+|---|---|---|
+| **Grace** | The extra time that a run gets after its expected start. If nothing has started by then, the run counts as missed | [§8.9](#89-detection-timing-when-is-a-run-missed) |
+| **Overrun** | A run that's still going after the job's maximum duration | [§4.1](#41-jobplane-server) |
+| **Double run** | Two instances have started a job for the same scheduled time, although it should run only once | [HLD §7.1](02-high-level-design.md#71-double-runs) |
+| **Double-run risk** | Several instances have a job that should run only once, and nothing keeps them from all starting it | [HLD §7.1](02-high-level-design.md#71-double-runs) |
+| **Concurrency** | Whether a job should run once each time, or may run on every instance. Once is the default | [HLD §2.1](02-high-level-design.md#21-concepts) |
+| **Single-run guard** | What keeps a job from running on two instances at once: ShedLock, clustered Quartz, the CronJob controller of Kubernetes, or a guard that the team declares | [HLD §7.1](02-high-level-design.md#71-double-runs) |
+| **Work group** | Jobs in different services that do the same work. They share a *work key*, and are checked for double runs as if they were one job | [HLD §2.2](02-high-level-design.md#22-job-identity) |
+| **Stale job** | A job that no instance has had for 24 hours. It's still checked for missed runs until someone removes it | [§8.7](#87-state-machines) |
+| **End reason** | Why a run didn't succeed, for example an error in the job, or an instance that went silent | [LLD §9.1](03-low-level-design.md#91-run) |
+
+**The rest of Jobplane's own words**
+
+| Word | What it means | More |
+|---|---|---|
+| **Audit trail** | The record of who changed what in Jobplane, and when | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
+| **Capability** | What a connector can do to a job: pause it, run it now, run it now on a chosen instance, change its schedule, or cancel a run. The UI offers only what's possible | [HLD §2.1](02-high-level-design.md#21-concepts) |
+| **Check-in** | A simple web request with which a script reports its own run. It needs no connector library | [§4.4](#44-shared-and-edge-components) |
+| **Frequency class** | Whether a job runs more than once a minute. If it does, Jobplane stores totals and only a few of its runs. If not, it stores every run | [§7.3](#73-data-lifecycle) |
+| **Internal event** | A message from one module of the server to others, such as "an alert was opened". It's saved in the database, so a crash can't lose it | [§8.3](#83-internal-domain-events) |
+| **Log excerpt** | The first and the last lines that a run has logged, up to 64 KB. By default, only failed runs have one | [§4.2](#42-in-app-connector) |
+| **Long-poll** | A request that a connector keeps open for up to 30 seconds, until the server has something for it. So a pause arrives quickly, although the server never calls a connector | [§8.1](#81-connector-lifecycle) |
+| **Module** | A part of the server with one task, such as `detection`. The build fails if a module uses the insides of another one | [§4.1](#41-jobplane-server) |
+| **Role** | What someone may do: look, control jobs, read the audit trail, or everything. It's given for one environment or for all of them | [§6.6](#66-authorization) |
+| **Totals** | How many runs a job had in a minute or an hour, how many went wrong, and how long they took. The charts come from them | [§7.3](#73-data-lifecycle) |
+
+<details>
+<summary>Developer detail: the exact names in the API and the database</summary>
+
+| In plain words | Exact names |
 |---|---|
-| Admission policy | A rule in Kubernetes that checks a change before it's saved. Jobplane's applies only to its own agent |
-| Agent (instance) | One running connector: one pod of an app with the starter, or one Kubernetes agent. Has an instance ID and OpenTelemetry-style attributes |
-| Alert | The user-facing record of a finding, with a lifecycle (`OPEN`, `ACKNOWLEDGED`, `RESOLVED`) and notifications |
-| Artifact attestation | A signed record from GitHub that says which workflow built a file, and from which commit |
-| Audience (`aud`) | The name inside a JWT that says which app it was made for |
-| Capability | What a connector can do to a job: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER`, `RESCHEDULE`, `CANCEL` |
-| Check-in | A run that a script reports itself with a simple web request, without a connector library |
-| Command | A one-shot instruction (`TRIGGER`, `CANCEL_RUN`) claimed by exactly one instance |
-| Concurrency | `SINGLE_EXPECTED` (run once per fire across all instances) or `ALLOWED` (every instance may run it) |
-| Connector | A kind of integration: Spring starter, Kubernetes agent, `jobctl`, check-in API |
-| Desired state | What Jobplane wants for a job on every instance: paused or not, schedule override |
-| End reason | Why a run ended other than successfully: `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `SHUTDOWN`, `INSTANCE_SILENT` and others |
-| Environment | A deployment stage such as `dev` or `prod`; the boundary for tokens and permissions |
-| Finding | A condition a detection rule found, such as a missed run; becomes an alert |
-| Frequency class | `HIGH` for jobs that run more than once a minute (sampled storage), otherwise `NORMAL` |
-| Grace | How long after the expected start a run may begin before it counts as missed |
-| Job key | A job's identity inside its service, such as `com.example.billing.InvoiceJob#closeDay` or `billing/ledger-export` |
-| Long-poll | A connector request the server holds open for up to 30 s until there is something to send |
-| Run | One execution of a job, with the instance that ran it, a status and an end reason |
-| Service | A deployable application inside an environment |
-| Single-run guard | What stops a job running on two instances at once: ShedLock, clustered Quartz, the CronJob controller, or a declared guard |
-| Stale job | A job that no instance has had for 24 hours. It's still checked for missed runs until someone removes it |
-| Work group | Jobs in different services linked by a shared work key, checked for double runs as one job |
+| The problem that an alert is about | `MISSED_RUN`, `FAILED_RUN`, `OVERRUN`, `DUPLICATE_RUN` (double run), `DUPLICATE_RISK` (double-run risk), `GUARD_MISCONFIGURED` (lock settings that can't prevent double runs), `SERVICE_SILENT` |
+| How serious it is (severity) | `CRITICAL`, `WARNING`, `INFO` |
+| End reason of a failed run | `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT` |
+| End reason of an interrupted run | `SHUTDOWN`, `CANCELLED` |
+| End reason of a lost run | `INSTANCE_SILENT`, `NO_REPORT` |
+| Capability | `PAUSE`, `TRIGGER` (run now), `TARGETED_TRIGGER` (run now on a chosen instance), `RESCHEDULE`, `CANCEL` |
+| Command | `TRIGGER` (run now), `CANCEL_RUN` |
+| Concurrency | `SINGLE_EXPECTED` (once each time, across all instances), `ALLOWED` (every instance may run it) |
+| Frequency class | `HIGH` (more than once a minute), `NORMAL` |
+| What an agent token allows | `INGEST` (report), `CONTROL` (take instructions) |
+| Role | `VIEWER`, `OPERATOR`, `AUDITOR`, `ADMIN` ([§6.6](#66-authorization)) |
+
+The statuses of runs, commands, alerts, instances and jobs are in [§8.7](#87-state-machines).
+
+</details>
+
+**General technical terms**
+
+| Term | What it means | Where you meet it in Jobplane |
+|---|---|---|
+| **Admission policy** | A rule in Kubernetes that checks a change before it's saved | It limits what Jobplane's own agent may change. It doesn't apply to anyone else ([§6.3](#63-kubernetes-network-policies-and-permissions)) |
+| **ADR** (architecture decision record) | A short document about one decision: what was chosen, and why | They're in the [`decisions`](../decisions/) folder |
+| **Artifact attestation** | A signed record from GitHub that says which workflow built a file, and from which commit | The images and Helm charts of every release have one ([§12](#12-cicd--provisioning)) |
+| **Audience** (`aud`) | The name inside a JWT that says which app it was made for | Jobplane takes only tokens made for Jobplane ([§6.5](#65-credential-planes)) |
+| **C4** | A way to describe a system in levels, from the outside in: context, containers, components, code | [§2](#2-system-context-c4-level-1), [§3](#3-container-architecture-c4-level-2) and [§4](#4-component-architecture-c4-level-3) are the first three levels |
+| **Circuit breaker** | After too many failures, a call isn't even tried for a while | Each alert channel has one, so a dead channel doesn't hold up the others ([§8.4](#84-external-integrations)) |
+| **CSRF header** | A value that only the app's own page can add to a request. It proves that the request doesn't come from another website | The web UI sends it with every change ([§8.6](#86-sign-in-and-every-ui-request)) |
+| **Fail open** | If a helper breaks, the main thing goes on without it | If Jobplane is down, your jobs still run ([§4.2](#42-in-app-connector)) |
+| **Fire** | What a scheduler does when it starts a job at its time | The *next fire time* is when a job is due next ([§4.2](#42-in-app-connector)) |
+| **GitOps tool** | A program that keeps a cluster the way its files in Git say, such as Argo CD or Flux | It can undo a pause, unless the file leaves that setting out ([§5.6](#56-operational-notes)) |
+| **Helm chart** | A package that installs a program on Kubernetes | There's one for the server and one for the Kubernetes agent ([§5.2](#52-what-the-helm-charts-install)) |
+| **Identity provider** | The service where the people of your company sign in, such as Okta, Entra ID or Keycloak | People sign in to Jobplane there too ([§6.5](#65-credential-planes)) |
+| **JWT** (JSON Web Token) | A signed token that says who's calling, and until when it's valid | Scripts use one to manage Jobplane ([§6.5](#65-credential-planes)) |
+| **`LISTEN/NOTIFY`, `SKIP LOCKED`, advisory lock** | Three features of PostgreSQL. With the first, one program wakes up others. With the other two, they share work without getting in each other's way | They let the server copies work together without another system ([§4.1](#41-jobplane-server)) |
+| **Migration** | A numbered file that changes the tables of a database | A new version of the server runs the new ones when it starts ([§12](#12-cicd--provisioning)) |
+| **Namespace** | A part of a Kubernetes cluster with its own permissions | The Kubernetes agent can only touch the ones you list ([§5.2](#52-what-the-helm-charts-install)) |
+| **OIDC** (OpenID Connect) | The standard way to let people sign in through an identity provider | How people get into the web UI ([§8.6](#86-sign-in-and-every-ui-request)) |
+| **Partition** | One piece of a big table, such as one day. Deleting a whole piece is fast | Runs, logs, totals and the audit trail are stored that way ([§7.3](#73-data-lifecycle)) |
+| **SBOM** (software bill of materials) | The list of all libraries in a program | Every release comes with one each for the server, the UI and the Kubernetes agent ([§12](#12-cicd--provisioning)) |
+| **SSRF guard** | SSRF is an attack that makes a server call addresses inside your network. The guard stops that | Webhooks can't call internal addresses unless you allow it ([§6.4](#64-controls-by-layer)) |
+| **Standby** | A second copy that takes over when the first one fails | In production, the database has one. The Kubernetes agent can have one too ([§5.1](#51-topology-aws-reference)) |
+| **Trace ID** | An ID that a request keeps on its way through all the parts | You find it in error messages, log lines and traces ([§11](#11-observability)) |
+| **Web firewall** (WAF) | A filter in front of a server that turns away known kinds of attacks | It belongs to the load balancer ([§6.4](#64-controls-by-layer)) |
 
 ---
 
