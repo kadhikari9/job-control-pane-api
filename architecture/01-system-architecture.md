@@ -2624,19 +2624,110 @@ The whole estimate is in [HLD §11](02-high-level-design.md#11-non-functional-re
 
 ## 15. Risks & Assumptions
 
-**Assumptions:** installations have Kubernetes 1.30+ (for the agent) and PostgreSQL 16+; an OIDC identity provider exists; the server can reach notification channels through controlled egress; connectors can reach the server over HTTPS; hosts keep their clocks in sync with NTP.
+> **In short:** Nothing is built yet, so parts of this design are still assumptions. The biggest one is that a single connector works in every app from Spring Boot 2.7 to 4, and never harms one. So that gets tried out before anything else is built. The other risks are known, and each has a plan. This section also lists what Jobplane needs from your environment, and what's still open.
 
-| Risk | Mitigation |
+**Key points**
+
+- **The connector comes first.** It runs inside other teams' apps, so it must never stop one from starting, or break one of its jobs.
+- **Alerts have to be right.** After a few false ones, nobody reads them any more. The hardest part is knowing when a job should have run, above all on the days when the clocks change.
+- **Git has the last word on CronJobs.** A tool that deploys from Git can undo a pause or a new schedule. Jobplane shows when that happens, but can't prevent it on its own.
+- **Platform teams have to trust the Kubernetes agent.** That's why it starts with few rights, and you decide where it gets more.
+- **Jobplane stays small.** It never runs jobs itself, and it doesn't bring a library for every language.
+
+**When each risk is checked**
+
+```mermaid
+flowchart LR
+    subgraph S1["1 · Before building"]
+        direction TB
+        A1["Does one<br/>connector fit<br/>every app?"] ~~~ A2["Are the run<br/>times right?"] ~~~ A3["Do teams<br/>want this?"]
+    end
+    subgraph S2["2 · With every change"]
+        direction TB
+        B1["Does it still fit<br/>every Spring<br/>Boot version?"] ~~~ B2["Are the run<br/>times still right?"]
+    end
+    subgraph S3["3 · Before a release"]
+        direction TB
+        C1["Are the sizes<br/>big enough?"] ~~~ C2["Do upgrades<br/>work?"] ~~~ C3["Does the agent<br/>work in a real<br/>cluster?"]
+    end
+    subgraph S4["4 · In your installation"]
+        direction TB
+        D1["Does it work<br/>in staging?"] ~~~ D2["Do the sizes<br/>match what<br/>you measure?"]
+    end
+    S1 --> S2 --> S3 --> S4
+```
+
+Read it from left to right. The questions that could still change the whole design come first, because nothing has been built on the answers yet.
+
+**What the design assumes**
+
+| The design assumes | If that isn't true for you |
 |---|---|
-| GitOps tools undo a CronJob pause or schedule change | `ignoreDifferences` snippet; "not converged" shown in the UI |
-| Expected-time calculation differs from the real scheduler on daylight-saving days | Prefer the framework's own next fire time; characterization tests against Spring, Quartz and Kubernetes |
-| Platform teams refuse an agent that can change CronJobs | Namespace-scoped bindings; a policy that keeps it from changing what a CronJob runs; run now off by default; read-only mode |
-| Someone who took over the agent starts their own containers | Possible only in namespaces with run now; keep that list short, and enforce the Pod Security Standard `restricted` there |
-| One starter artifact can't stay on stable APIs across Spring Boot 2.7 to 4 | Early spike; fall back to one artifact per Spring Boot generation ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)) |
-| Agent tokens sent in plaintext inside a cluster | Mesh mTLS or server-side TLS recommended; HTTPS mandatory outside the cluster |
-| Scope creep into a scheduler | [ADR-001](../decisions/ADR-001-control-plane-not-scheduler.md) and the one-pager's "not doing" list |
+| **PostgreSQL 16 or newer** | Jobplane won't work. It supports no other database ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)) |
+| **An identity provider that speaks OIDC,** such as Okta, Entra ID or Keycloak | The server won't start without one. Only the trial setup brings its own |
+| **Your apps can reach the server over HTTPS** | Their jobs run as usual, but the reports wait in the app's memory, and once that's full, the oldest ones are lost. One outgoing connection is enough, also through a proxy |
+| **The server can reach your alert channels,** such as Slack or your mail server | You still see every problem in the UI, but no message goes out |
+| **Every clock is right (NTP)** | Run times are off. If a clock is more than 5 minutes fast, the reports from that host are turned down |
+| **For the Kubernetes agent:** Kubernetes 1.30 or newer, and someone with admin rights for the whole cluster who installs it | You can't use the agent. CronJobs can still report with check-ins, but you can't pause them from Jobplane |
+| **For the connector inside your apps:** Java 11 and Spring Boot 2.7, or newer | Older apps can report with check-ins too |
 
-Open questions carried into the specs: product name and license; job identity across renames; exact JSON Schemas for protocol v1 ([LLD §17](03-low-level-design.md#17-open-items-for-the-specs)).
+**What could go wrong while it's being built**
+
+| What could go wrong | What it would mean | The plan |
+|---|---|---|
+| **One connector doesn't fit** every version of Spring Boot, or harms an app | Several connectors to build and test, or teams that don't dare to use it | Try it out in small test apps before anything else. If one isn't enough, there will be one for each generation of Spring Boot ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)) |
+| **The calculated sizes are too small** | Reports arrive late, or the disk fills up | Load tests on exactly the recommended sizes ([§14](#14-capacity--sizing-assumptions)) |
+| **Teams only want alerts,** and don't need to pause or start jobs | Simpler tools already do that, so few teams would switch | Ask five engineering leads and two platform engineers first ([one-pager](../job-control-plane.md)) |
+| **It turns into a scheduler** step by step, or into libraries for many languages | Too much to build and look after | A firm decision against it ([ADR-001](../decisions/ADR-001-control-plane-not-scheduler.md)), and a list of what Jobplane won't do ([one-pager](../job-control-plane.md)) |
+
+**What could go wrong once it's in use**
+
+| What could go wrong | What you'd notice | What the design does about it |
+|---|---|---|
+| **A false alert when the clocks change** | A "missed run" for a job that's fine | Spring and Quartz say themselves when a job runs next. For CronJobs and scripts, Jobplane calculates it, and tests compare the result with the real schedulers |
+| **Argo CD, Flux or Helm puts a CronJob back** to what its file says | A paused job runs again, or the old schedule is back | The job's page says that another tool has undone the change. How to set up these tools is in [§5.6](#56-operational-notes), but still incomplete (see below) |
+| **The platform team refuses the agent** | You can't pause CronJobs, and see only those that send check-ins | The agent gets its rights namespace by namespace. It can't change what a CronJob runs, and can't start one until you allow it. There's also a read-only mode |
+| **Someone takes over the agent** | CronJobs that are paused or rescheduled, although nobody did that in Jobplane. Where run now is allowed, also containers you don't know | Run now is off by default. Keep the list of namespaces with it short, and enforce the Pod Security Standard `restricted` there ([§6.3](#63-kubernetes-network-policies-and-permissions)) |
+| **Someone reads a connector's token** on its way to the server | Reports that can't be right, in one environment | HTTPS for everything that comes from outside the cluster. Inside it, a service mesh or TLS on the server's port. A token you've revoked stops working at once |
+| **A secret ends up in an error message** | A password on a run's page | Secrets are removed twice, but only those with a known shape. Alert messages never quote an error ([§13](#13-security--compliance-summary)) |
+
+What can fail while Jobplane is running is in [§10.3](#103-failure-mode-matrix), and what could be attacked is in [§6.7](#67-most-exposed-surfaces).
+
+**Still open, to be answered in the specs**
+
+| Topic | What's open |
+|---|---|
+| **Name and license** | "Jobplane" is a working name. The repository has the Apache 2.0 license, which makes it easy for others to use. A stricter one would protect a later business, but it's hard to change once others have contributed code |
+| **Renamed jobs** | So far, a renamed job counts as a new one, and the old one is still checked until someone removes it. Giving the job a fixed key in the code avoids that |
+| **Settings in the code and in the UI** | If both set the same thing, which one counts after the next deployment? |
+| **Skipped runs** | So far, they're only counted. Should each one show up in the history? |
+| **Runs without an end** | If a Kubernetes Job is deleted while nobody is watching, how does its run end in the history? |
+| **Deleted alert channels** | What happens to the rules and messages that still use one? |
+| **Quartz jobs kept in a database** | After a restart, how does the connector tell its own pauses from your team's? |
+
+The full list is in [LLD §17](03-low-level-design.md#17-open-items-for-the-specs). It also has the work that's left: the exact message formats (JSON Schemas) for protocol v1, drafts of the screens, the settings of the Helm charts, and designs for `jobctl` and the Python adapter.
+
+<details>
+<summary>Developer detail: how each risk is handled, and where it's specified</summary>
+
+| Risk | Mechanism | Spec |
+|---|---|---|
+| One connector for every version | An early spike with one starter artifact on Spring Boot 2.7, 3.x and 4.x: it sees every scheduled run, also on virtual threads, sits inside ShedLock's lock in both modes, and finds the trace ID when a run starts. After that, the CI matrix checks 13 combinations of Spring Boot and Java on each pull request | [ADR-013](../decisions/ADR-013-connector-compatibility-java11.md), [LLD §11.2](03-low-level-design.md#112-spring-boot-starter), [§17](03-low-level-design.md#17-open-items-for-the-specs) |
+| Clock changes (daylight saving) | The framework's own next fire time wins: `CronExpression` in Spring, `getNextFireTime()` in Quartz. For the rest, cron-utils. Characterization tests cover two years in four time zones, against Spring, Quartz and times generated with robfig/cron, the library Kubernetes uses | [LLD §10.5](03-low-level-design.md#105-missed-runs), [§15](03-low-level-design.md#15-testing-strategy) |
+| Changes undone by GitOps tools | Once an instance has applied a change and then reports other values twice in a row, the UI shows "not converged: reverted by another controller". For Argo CD, an `ignoreDifferences` snippet | [LLD §9.4](03-low-level-design.md#94-desired-state-convergence), [HLD §13](02-high-level-design.md#13-gitops-interplay) |
+| Kubernetes agent | Role bindings per namespace; a `ValidatingAdmissionPolicy` that keeps it from changing what a CronJob runs; the right to create Jobs only in namespaces with run now; read-only mode | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent), [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
+| Agent tokens in plaintext | HTTPS mandatory outside the cluster; mesh mTLS or server-side TLS recommended inside; each token limited to one environment | [§6.2](#62-network-flows-and-ports), [LLD §12.2](03-low-level-design.md#122-agent-tokens) |
+| Secrets in error messages | `SecretRedactor` in the connector, `RedactionService` on the server | [LLD §12.9](03-low-level-design.md#129-secrets-in-what-jobs-write) |
+| Sizes | Load tests on the sizes from §14, with one server copy stopped and with every run failing | [LLD §15](03-low-level-design.md#15-testing-strategy) |
+
+</details>
+
+**Not settled yet**
+
+- **The connector can stop an app from starting.** To see a job's runs, it wraps the job's method, and Spring can't wrap every method. If the class is `final` or the method is `private`, the app no longer starts once the connector is switched on. If only the method is `final`, the job fails as soon as it uses one of the class's fields. A small test with Spring 5.3, 6.2 and 7.0 showed this. So the connector has to leave such jobs alone, and Jobplane mustn't report them as missed just because it can't see their runs. The design also relies on AspectJ, a library that a plain web app doesn't have.
+- **The instructions for Argo CD, Flux and Helm are incomplete.** In Argo CD, `ignoreDifferences` isn't enough: when something else changes in Git, the next sync still puts the old value back, unless `RespectIgnoreDifferences=true` is set too. Flux can leave single fields alone since version 2.9, but the design doesn't use that yet. For a pause, there's a simple way that works with all three: leave `suspend` out of the CronJob's file. A new schedule is harder, because the schedule is always in that file. With Helm 4, the next upgrade could even stop with a conflict.
+- **Nothing makes a connector use HTTPS.** The design doesn't stop it from using an address that starts with `http://`, and then others on the network can read its token. And for TLS on the server's port, which [§6.2](#62-network-flows-and-ports) recommends inside the cluster, the design has no setting.
+- **Scripts on the day the clocks go back.** One hour comes twice that day. Kubernetes runs a daily job from that hour twice, but the usual `cron` on Linux only once. Jobplane expects two runs in both cases, so once a year it would report a healthy script as missed.
 
 ---
 
