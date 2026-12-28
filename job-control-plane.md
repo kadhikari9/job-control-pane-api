@@ -38,7 +38,7 @@ Apps that already emit OpenTelemetry spans can be observed without any connector
 - **Capabilities (Strategy pattern):** each connector declares what it can do (watch, pause, run now, reschedule, cancel). The UI offers only the actions a job supports, so a new language plugs in without server changes.
 - **Pulled commands:** connectors fetch commands from the server, so apps need no open inbound port. Every command carries an ID, so receiving it twice has no extra effect.
 - **Interval jobs are first-class:** "missed run" means "no run within interval × tolerance", not only "cron time passed".
-- **Summaries for high-frequency jobs:** a 5-second job runs about 17,000 times a day. Keep failures, slow runs and per-minute summaries, not one row per run.
+- **Summaries for high-frequency jobs:** a 5-second job runs about 17,000 times a day. Keep per-minute summaries and a few of the failed and slow runs, not one row per run.
 - **Double-run risk is flagged before it happens:** a job with no lock, in a service running more than one copy.
 
 ## Evidence from Aurora Forge's own repos (2026-12-17)

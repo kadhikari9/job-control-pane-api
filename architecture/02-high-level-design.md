@@ -141,10 +141,10 @@ All connector endpoints live under `/connect/v1` and use `Authorization: Bearer 
 | Endpoint | Purpose | Idempotency |
 |---|---|---|
 | `POST /connect/v1/registrations` | Agent says hello: service, instance attributes (OpenTelemetry names), connector type and version, discovered jobs and their capabilities, and runs still in progress. Returns `agentId`, the desired state for its jobs, and the current state sequence | Same `instanceId` returns the same `agentId` |
-| `POST /connect/v1/event-batches` | Run events (`RUN_STARTED`, `RUN_FINISHED`, `RUN_SKIPPED`), job state reports (`JOB_STATE`), and replica hints from the Kubernetes watcher (`SERVICE_TOPOLOGY`) | Each instance numbers its batches (`batchSeq`), and each number is stored once; run rows upserted by `(runId, startedAt)` |
+| `POST /connect/v1/event-batches` | Run events (`RUN_STARTED`, `RUN_FINISHED`, `RUN_SKIPPED`), job state reports (`JOB_STATE`), and replica hints from the Kubernetes watcher (`SERVICE_TOPOLOGY`). The answer names the runs whose logs the server wants | Each instance numbers its batches (`batchSeq`), and each number is stored once; run rows upserted by `(runId, startedAt)` |
 | `POST /connect/v1/agents/{agentId}/polls` | Long-poll (30 s) for desired-state changes and claimable commands. Also the agent's heartbeat | Desired state is level-based; commands are claimed once |
 | `PUT /connect/v1/commands/{commandId}/result` | Agent reports a command's outcome | Repeating the same result is a no-op |
-| `PUT /connect/v1/runs/{runId}/log` | Uploads a redacted log excerpt (64 KB max) | Replace semantics |
+| `PUT /connect/v1/runs/{runId}/log` | Uploads a redacted log excerpt (64 KB max) that the server has asked for | Replace semantics |
 | `DELETE /connect/v1/agents/{agentId}` | Graceful shutdown: the instance signs off and is `GONE` at once | Idempotent |
 | `POST /connect/v1/check-ins` | Simplest integration: report `STARTED`, `SUCCEEDED` or `FAILED` for a job by slug | Safe to retry only with `runId`; documented as such |
 
@@ -232,9 +232,10 @@ sequenceDiagram
     Note over S,DB: all writes below share<br/>one database transaction
     S->>DB: claim batchSeq
     S->>DB: in-flight insert and<br/>delete, summary upsert,<br/>job_activity update
-    S->>DB: insert a run row only if<br/>NORMAL job, failed, slow,<br/>manual or sampled
+    S->>DB: insert a run row only if<br/>NORMAL job, manual run,<br/>or picked (see §8)
     S->>S: event-driven rules:<br/>failure, duplicate run,<br/>recovery
-    S-->>Buf: 202 accepted
+    S-->>Buf: 202 accepted,<br/>with the logs it wants
+    Buf->>S: PUT /connect/v1/<br/>runs/…/log<br/>(only those)
 ```
 
 ### 6.3 Missed run, alert and notification
@@ -403,11 +404,13 @@ Connectors send every event. The server decides what to keep ([ADR-004](../decis
 | Data | `NORMAL` jobs | `HIGH` jobs (more than once a minute) | Kept for |
 |---|---|---|---|
 | In-flight run | Yes | Yes | Until finished or lost |
-| Run row | Every run | Failed, interrupted and lost runs, slow runs, manual runs, and one success per 10-minute window | 30 days |
+| Run row | Every run | Picked runs only | 30 days |
 | Per-instance last run and counts | Yes | Yes | While the instance exists, plus 7 days after it's gone |
 | Per-minute summary (runs, failures, lost, interrupted, skips, duration histogram) | Yes | Yes | 30 days |
 | Per-hour summary | Yes | Yes | 400 days |
-| Log excerpt | Failed runs by default; all runs if the connector is set to capture all | Failed runs | 14 days |
+| Log excerpt | Picked runs only. By default, just the failed ones among them; the others too if the connector is set to capture all | The same | 14 days |
+
+**Picked runs:** out of every 10 minutes, the first 3 runs of a job that failed or were interrupted, the first 3 slow ones, and one normal one. Manual runs are always kept, and so are the ones the server ends itself, such as lost runs. So a job that keeps failing can't fill the disk: at 16 KB for each log, it adds about 100 MB at most. The totals still count every run ([LLD §10.2](03-low-level-design.md#102-sampling-decision)).
 
 A run is "slow" when it takes more than twice the learned p95. The UI draws charts from summaries, and lists runs from run rows.
 
@@ -453,17 +456,21 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 | Command delivery | p95 under 2 s from click to agent |
 | UI API latency | p95 under 300 ms for paginated lists |
 | Server footprint | 2 replicas, 1 vCPU and 1 GiB each |
+| Kubernetes agent footprint | 0.25 vCPU and 768 MiB in each cluster, for up to about 3,000 CronJobs. A standby needs the same again. For more CronJobs, 1 GiB |
 | Database | 2 vCPU, 4 GiB RAM, about 30 GB disk at the targets below |
+| Database connections | 10 per replica, plus 1 for wake-ups. Two replicas need `max_connections` of at least 36 ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)) |
 | Connector overhead | Under 10 MB heap, 2 daemon threads (plus one created on the first run-now command), under 1% CPU at 10 events/s |
 | Availability | Server 99.5% (self-hosted). Connectors fail open |
+
+**The Helm charts set these sizes** as requests and as limits, so a replica in your cluster gets what the load test has used ([LLD §15](03-low-level-design.md#15-testing-strategy)). Only the agent may use up to 1 vCPU, because Java needs more while it starts. If you change the memory, keep a limit: the image divides it among heap, threads and code, and without one it assumes 1 GiB.
 
 **Capacity estimate** (5,000 jobs, 10% `HIGH` at 5-second intervals, 2 replicas each):
 
 - **Events:** 500 `HIGH` jobs × 2 events per run ÷ 5 s ≈ 200 events/s per replica set, so about 400 events/s. `NORMAL` jobs add little. The 1,000 events/s target leaves headroom.
-- **Per-minute summaries:** 500 × 1,440 + about 4,500 × 24 ≈ 830,000 rows a day. At about 230 bytes each, index included, that's about 190 MB a day, or about 5.6 GB for 30 days.
+- **Per-minute summaries:** 500 × 1,440 + about 4,500 × 24 ≈ 830,000 rows a day. At about 230 bytes each, index included, that's about 190 MB a day, or about 5.7 GB for 30 days.
 - **Per-hour summaries:** at most 120,000 rows a day, about 11 GB for 400 days (upper bound).
 - **Run rows:** about 108,000 `NORMAL` runs + about 72,000 sampled `HIGH` runs + failures, roughly 200,000 rows a day at about 400 bytes, so about 2.4 GB for 30 days.
-- **Log excerpts:** about 5,000 a day at 16 KB average, about 1.1 GB for 14 days.
+- **Log excerpts:** about 5,000 a day at 16 KB average, about 1.1 GB for 14 days. If every job failed for a whole day, it would be about 5 GB, because only picked runs keep their log ([§8](#8-run-storage-and-sampling)).
 - **Everything else:** the audit trail, alerts, and a few rows per job and instance, under 1 GB.
 - **Total:** about 20 GB at steady state. A 30 GB disk leaves room for dead rows, the write-ahead log and growth. Row sizes are calculated from the column types, not measured.
 
@@ -475,7 +482,7 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 | Jobs | Filterable list: health, schedule, last run, next expected run, owner, paused. Removed jobs are hidden unless you filter for them |
 | Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities; where run now is switched off for a CronJob, the page says so), settings, and Remove once no live instance has the job |
 | Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days, marked as shut down or as lost. Clicking an instance filters run history to it |
-| Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt, links to the trace and to that pod's logs |
+| Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt (or why there's none), links to the trace and to that pod's logs |
 | Alerts | List with filters, acknowledge and resolve, timeline |
 | Agents | Every instance across all jobs: attributes, connector and protocol version, last seen, clock skew |
 | Admin | Tokens, channels, routes, role bindings, audit log, and signing someone out everywhere. An `AUDITOR` sees it without the buttons |

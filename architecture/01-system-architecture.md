@@ -319,7 +319,7 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 |---|---|
 | `access` | Checks every request: signs people in, verifies automation and connector tokens, and enforces each person's role in each environment |
 | `catalog` | Keeps the list of environments, services, app instances and jobs, with each job's settings; updates it whenever a connector registers; marks jobs that have disappeared as stale; removes a job when someone says it's gone for good |
-| `ingest` | Takes in registrations, run reports, check-ins and log excerpts, and stores each batch exactly once. For jobs that run more than once a minute it keeps summaries, failures and slow runs instead of every run |
+| `ingest` | Takes in registrations, run reports, check-ins and log excerpts, and stores each batch exactly once. For jobs that run more than once a minute it keeps summaries and a few single runs instead of every run |
 | `control` | Stores each job's pause and schedule settings and one-off commands such as run now, and hands them to connectors over the long-poll |
 | `detection` | Runs the rules that spot missed, failed, overrunning and double runs, double-run risk, lock settings that can't prevent double runs, and silent services |
 | `alerting` | Opens, acknowledges and resolves alerts, keeping at most one open alert per job and problem type |
@@ -508,10 +508,10 @@ Every part of the connector, the module it lives in, and the thread it runs on.
 | `JobplaneConnector` | core | Registers in the background; on stop reports in-progress runs as `INTERRUPTED`, flushes for at most 2 s, deregisters | Startup, shutdown |
 | `RunReporter` | core | Run IDs (`Uuid7`), wall-clock start, monotonic duration, run events | The job's thread, non-blocking |
 | `EventBuffer` | core | 10,000 events; `offer` never blocks; oldest dropped and counted when full | — |
-| `EventShipper` | core | Batches of up to 200 events or every second; numbers each batch and retries the same one with backoff from 1 s to 60 s; drops it only if the server refuses it or fails on it 10 times | Daemon thread `jobplane-shipper` |
+| `EventShipper` | core | Batches of up to 200 events or every second; numbers each batch and retries the same one with backoff from 1 s to 60 s; drops it only if the server refuses it or fails on it 10 times. Then uploads the logs that the server asked for | Daemon thread `jobplane-shipper` |
 | `ControlLoop` | core | Long-polls, applies desired state, runs commands, reports results, re-registers on request | Daemon thread `jobplane-control` |
 | `DesiredStateStore` | core | Desired state per job key and the applied sequence; lock-free `isPaused` | — |
-| `RunLogBuffers`, `SecretRedactor` | core | First 100 and last 400 lines per run (64 KB), at most 50 buffers; secrets removed from logs, error messages and the results of commands | Job threads, shipper |
+| `RunLogBuffers`, `SecretRedactor` | core | First 100 and last 400 lines per run (64 KB), at most 50 buffers; a finished log waits there until the server has said whether it wants it; secrets removed from logs, error messages and the results of commands | Job threads, shipper |
 | `ConnectorStats`, `ConnectorMetrics` | core | Count events waiting, events dropped and failed sends; show them as metrics if the app has Micrometer | — |
 | `InstanceAttributes` | core | Instance ID, host, process ID, version, pod, node, namespace (Downward API), merged with `OTEL_RESOURCE_ATTRIBUTES` | Startup |
 | `JobplaneHttpClient`, `ProtocolJson` | core | JDK `HttpClient` (2 s connect, 10 s request); vendored Gson streaming JSON | Shipper, control loop |
@@ -562,7 +562,8 @@ sequenceDiagram
         S->>B: drain up to<br/>200 events
         S->>P: POST event-batches<br/>(batchSeq)
         alt accepted
-            P-->>S: 202
+            P-->>S: 202, and which<br/>logs it wants
+            S->>P: send only these logs
         else 429, 5xx or no answer
             S->>S: back off 1 s to 60 s,<br/>same batch
         end
@@ -616,7 +617,7 @@ The connector starts two threads of its own, and a third only when the first run
 | Thread | Created by | Does | Never does |
 |---|---|---|---|
 | App scheduler threads (Spring `TaskScheduler`, Quartz workers) | The application | Run jobs; the aspect or Quartz listener records starts and finishes and hands events to the buffer | Make network calls or wait on Jobplane |
-| `jobplane-shipper` | Connector core, at startup | Drains the buffer, sends batches, uploads log excerpts, retries with backoff | Touch job state |
+| `jobplane-shipper` | Connector core, at startup | Drains the buffer, sends batches, uploads the log excerpts that the server asks for, retries with backoff | Touch job state |
 | `jobplane-control` | Connector core, at startup | Holds the long-poll, applies desired state, dispatches commands, reports results, registers again when the job list changes | Run job code itself |
 | `jobplane-manual-trigger` | Starter, on the first run-now command | Runs one manual run at a time through the bean proxy (queue of 10) | Start a manual run while the same run-once job is running in this JVM |
 
@@ -745,7 +746,8 @@ sequenceDiagram
     else Job condition Failed
         K-->>A: Failed<br/>(BackoffLimitExceeded,<br/>DeadlineExceeded)
         A->>K: read last 400 lines<br/>of the failed pod
-        A->>S: RUN_FINISHED FAILED<br/>(end reason, exit code)<br/>+ log
+        A->>S: RUN_FINISHED FAILED<br/>(end reason, exit code)
+        A->>S: the log, if the<br/>server wants it
     end
 ```
 
@@ -886,13 +888,13 @@ Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
 
 | Chart | Object | What it's for |
 |---|---|---|
-| Server | Deployment | Runs two or more server copies, and gives a new one 10 minutes to update the database (startup probe) |
+| Server | Deployment | Runs two or more server copies in the size from [§14](#14-capacity--sizing-assumptions), and gives a new one 10 minutes to update the database (startup probe) |
 | Server | Service, Ingress | The Service exposes 8080 (application) and 8081 (management); the Ingress routes only 8080 |
 | Server | PodDisruptionBudget | `minAvailable: 1`, so draining nodes never takes every copy |
 | Server | Secret or ExternalSecret | Database credentials, OIDC client secret, encryption keys, first admins |
 | Server | NetworkPolicies | Block everything by default, then allow only what [§6.3](#63-kubernetes-network-policies-and-permissions) lists |
 | Server | ServiceMonitor (optional) | Lets Prometheus collect metrics from 8081 |
-| Agent | Deployment, ServiceAccount | Runs one copy, or two for a warm standby, under its own identity |
+| Agent | Deployment, ServiceAccount | Runs one copy, or two for a warm standby, in the size from [§14](#14-capacity--sizing-assumptions) and under its own identity |
 | Agent | Secret | The agent token it uses to call the server |
 | Agent | NetworkPolicies | Let the agent reach only DNS, the Kubernetes API and the server, and let only your monitoring reach the agent (`agent-egress` and `agent-ingress` in [§6.3](#63-kubernetes-network-policies-and-permissions)) |
 | Agent | PodMonitor (optional) | Lets Prometheus collect the agent's metrics from 8081 |
@@ -943,7 +945,7 @@ Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
 **Set these up**
 
 - **Required settings.** The server refuses to start without its database, OIDC client, public URL, an encryption key and the first admins.
-- **Database connections.** Each server copy uses its connection pool plus one extra connection that listens for wake-ups (`LISTEN`). Set PostgreSQL's `max_connections` high enough for all copies.
+- **Database connections.** Each server copy uses up to 10, plus one that listens for wake-ups (`LISTEN`). With the reserve for an upgrade, two copies need 36. PostgreSQL allows 100 by default, which is enough for seven copies. Connect directly, not through a pooler such as PgBouncer ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)).
 - **Argo CD and Flux.** Both put a CronJob back to what Git says (Argo CD does when self-heal is on), which undoes a pause. In Argo CD, use `ignoreDifferences` to leave `/spec/suspend` alone, and `/spec/schedule` too if you use reschedule. The design has no Flux equivalent yet, but Jobplane does show when a change was put back ([HLD §13](02-high-level-design.md#13-gitops-interplay)).
 - **Pod and node names.** Give your app Deployments `POD_NAME`, `NODE_NAME` and `POD_NAMESPACE` through the Kubernetes Downward API, so Jobplane can show which pod and node ran a job.
 
@@ -1034,7 +1036,7 @@ Read it top to bottom. Each numbered box is a zone, and each arrow is allowed tr
 
 | From → to | Port | Credential | Good to know |
 |---|---|---|---|
-| Server → PostgreSQL | 5432, TLS (`verify-full`) | Database credentials | A connection pool, plus one `LISTEN` connection per server copy |
+| Server → PostgreSQL | 5432, TLS (`verify-full`) | Database credentials | Up to 10 connections per server copy, plus one for `LISTEN` |
 | Kubernetes agent → Kubernetes API | 443, HTTPS | Service account token | Watches and changes only the namespaces it was given |
 | Prometheus and kubelet → server, Kubernetes agent | 8081, HTTP | None; limited by network policy | Metrics and health checks. The load balancer never sends requests from outside to this port |
 | Server → trace viewer (optional) | 4318, HTTP | None; limited by network policy | Only if you set its address ([§11](#11-observability)). One outside the cluster is called on 443, usually with a key |
@@ -1370,7 +1372,7 @@ Read it from the top: while a job is running, it has a row in `run_in_flight`. W
 | `job_activity` | The latest state of one job, such as its last run and when to check it next. It's separate from `job` so that frequent runs don't keep rewriting the bigger row |
 | `run_in_flight` | One run that's happening right now |
 | `run` | One run: when it started, which instance ran it, and how it ended |
-| `run_log` | The log excerpt of one run, by default only for failed runs |
+| `run_log` | The log excerpt of one run. By default, only failed runs have one, and if a job fails again and again, only a few of them |
 | `run_rollup_minute`, `run_rollup_hour` | One job's totals for a minute or an hour: runs, failures, lost runs and how long they took |
 | `ingest_batch` | The number of the last batch of events received from one instance, so a resend isn't counted twice |
 
@@ -1485,7 +1487,8 @@ flowchart LR
 Read it left to right. The times show how long each thing is kept.
 
 - **One batch, one transaction.** If saving fails halfway, nothing is kept, and the connector can safely send the batch again. Log excerpts arrive separately.
-- **Every run is counted, but not every run gets a row.** Jobs that run more than once a minute (`HIGH`) would fill the database. For those, only failed, interrupted, lost, slow and manual runs are kept, plus one success every 10 minutes. All other jobs (`NORMAL`) keep every run.
+- **Every run is counted, but not every run gets a row.** Jobs that run more than once a minute (`HIGH`) would fill the database. For those, the server keeps a few runs out of every 10 minutes: the first 3 that failed, the first 3 that were slow, and one normal one. Manual and lost runs are always kept. All other jobs (`NORMAL`) keep every run.
+- **Logs have the same limit, for every job.** So a job that fails again and again can't fill the disk.
 - **Late reports still count.** Every hour, the last 48 hours of hour totals are added up again from the minute totals, and every night the last 8 days.
 - **The UI uses both.** Lists of runs come from the run rows, and charts come from the totals.
 - **Old history is dropped in whole pieces.** An hourly task drops expired daily or monthly partitions, which is far cheaper than deleting rows one by one.
@@ -1517,7 +1520,7 @@ Runs, log excerpts and totals are split by start time. Settings, such as environ
 |---|---|---|
 | `job` | **What the job is:** its key, schedule and settings | `catalog` |
 | `job` | **What people asked for:** paused, schedule override and sequence number | `control` |
-| `job_activity` | **What happened:** last start, finish and outcome; last scheduled activity; consecutive counters; observed runs; last sampled; reported next fire time | `ingest` |
+| `job_activity` | **What happened:** last start, finish and outcome; last scheduled activity; consecutive counters; observed runs; how many runs of the current 10 minutes were kept; reported next fire time | `ingest` |
 | `job_activity` | **What to check:** next check, last expected check, active findings, duplicate and single windows | `detection` |
 | `job_activity` | **How long it usually takes:** learned p95 | `maintenance` |
 | `agent_job_state` | **What the instance can do:** the row itself and its capabilities | `catalog` |
@@ -1663,7 +1666,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | **Report** | Runs that started, finished or were skipped, and the actual state of each job | `POST /event-batches` | The copy is ignored |
 | **Ask** | Waits up to 30 seconds for a changed setting or a command | `POST /agents/{id}/polls` | No harm: settings can be read again, and each command is handed out only once |
 | **Answer** | How a command went | `PUT /commands/{id}/result` | The same answer again changes nothing |
-| **Log** | The log excerpt of a run, with secrets removed | `PUT /runs/{id}/log` | The new copy replaces the old one |
+| **Log** | The log excerpt of a run, with secrets removed. Sent only if the answer to a report asks for it | `PUT /runs/{id}/log` | The new copy replaces the old one |
 | **Sign off** | The instance is shutting down | `DELETE /agents/{id}` | Nothing more happens |
 | **Check in** | For scripts without a connector: started, succeeded or failed | `POST /check-ins` | Safe with a run ID. Without one, each copy counts as a run of its own |
 
@@ -1920,19 +1923,19 @@ The estimate assumes that one job in ten runs every 5 seconds. Those jobs cause 
 flowchart LR
     JOB["One job,<br/>every 5 seconds"] -->|"17,280 runs<br/>a day"| SRV["Server<br/>counts every run"]
     SRV --> MIN["Minute totals<br/>1,440 rows"]
-    SRV --> OK1["One success per<br/>10 minutes<br/>144 rows"]
-    SRV --> BAD["Failed, slow or<br/>cut-short runs<br/>one row each"]
+    SRV --> OK1["One normal run<br/>per 10 minutes<br/>144 rows"]
+    SRV --> BAD["At most 3 failed<br/>and 3 slow ones<br/>per 10 minutes"]
     MIN -->|"added up"| HRS["Hour totals<br/>24 rows"]
 ```
 
-Read it left to right: 17,280 runs become about 1,600 rows, plus the failed, slow and cut-short ones. The counts stay exact, because every run is in the totals.
+Read it left to right: 17,280 runs become about 1,600 rows. If every run failed, it would be about 1,900. The counts stay exact, because every run is in the totals.
 
 **How each kind of work stays fast**
 
 | Work | How it stays fast |
 |---|---|
 | **Saving run reports** | A connector sends its events as soon as it has 200, or after a second. The server adds up each job's totals first and writes them once per batch, not once per run |
-| **Jobs that run every few seconds** | Every run is counted. Only failed, interrupted, lost, slow and manual runs get a row, plus one success every 10 minutes |
+| **Jobs that run every few seconds** | Every run is counted, but only a few out of every 10 minutes get a row. That's true for failed runs and their logs too, so a job that always fails can't fill the disk |
 | **Checking for missed runs** | Each job has a time for its next check, so the server reads only the jobs that are due. The copies split them up, and each works for at most 2 seconds per round |
 | **Connectors waiting for instructions** | Each connector keeps one request open. A waiting request doesn't hold a thread, so 1,000 of them cost little |
 | **Lists and charts** | Lists load one page at a time, at most 200 rows. Charts read the totals, never the single runs |
@@ -1944,7 +1947,7 @@ Read it left to right: 17,280 runs become about 1,600 rows, plus the failed, slo
 | Work | Mechanism | Spec |
 |---|---|---|
 | Saving run reports | One transaction per batch, which locks its jobs in a fixed order first, so two batches can't block each other. `RollupAccumulator` adds up each job's minute and `InstanceAccumulator` each instance's counters; both are written once per batch | [LLD §10.1](03-low-level-design.md#101-event-batch-ingest), [§10.14](03-low-level-design.md#1014-lock-order-and-deadlocks) |
-| Frequent jobs | `SamplingPolicy`. A job is `HIGH` when its schedule's period is under 60 s | [LLD §10.2](03-low-level-design.md#102-sampling-decision) |
+| Frequent jobs | `SamplingPolicy`, with a counter per job for each kind of run. A job is `HIGH` when its schedule's period is under 60 s | [LLD §10.2](03-low-level-design.md#102-sampling-decision) |
 | Checks | Index on `job_activity.next_check_at`; `FOR UPDATE SKIP LOCKED` in batches of 200; one tick every 5 s, capped at 2 s | [LLD §10.4](03-low-level-design.md#104-evaluator-loop) |
 | Waiting connectors | `LongPollRegistry` with servlet async support (`DeferredResult`) and virtual threads | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify), [ADR-006](../decisions/ADR-006-long-poll-with-postgres-notify.md) |
 | Lists and charts | Paginated queries backed by indexes such as `run_job_started_idx`; charts read `run_rollup_minute` and `run_rollup_hour` | [LLD §7](03-low-level-design.md#7-management-api-contract) |
@@ -1973,7 +1976,7 @@ Start at the top left, and take only the steps you need. The words on each arrow
 
 | Step | You'd notice | What to do |
 |---|---|---|
-| **More server copies** | The servers' CPU stays high | Raise the number of copies in the Helm values. Each copy opens more database connections, so check `max_connections` ([§5.6](#56-operational-notes)). The chart has no autoscaler |
+| **More server copies** | The servers' CPU stays high | Raise the number of copies in the Helm values. For more than seven, PostgreSQL has to allow more connections ([§5.6](#56-operational-notes)). The chart has no autoscaler |
 | **Bigger database** | The database's CPU or disk stays busy, or the alerts for late reports and slow checks fire ([§11](#11-observability)) | Give PostgreSQL more CPU, memory and faster disk. One database should handle several thousand events a second ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)) |
 | **Read replica for history** (later) | Charts and run lists slow down everything else | Let `history` read from a second, read-only copy of the database. It never writes, so it can move on its own |
 | **Own service for run reports** (later) | More than about 10,000 events a second | Split `ingest` out along its module boundary ([ADR-003](../decisions/ADR-003-modular-monolith-server.md)). The database is the limit by then, so the PostgreSQL-only choice ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)) is reviewed at the same time |
@@ -2317,7 +2320,7 @@ Read it top to bottom. Each row has to pass before the next one starts.
 | **Whole system** | Main branch and every release | Parts that work alone but not together. Each flow is tested when it works and when it fails |
 | **Upgrade and back** | Main branch and every release | An upgrade that loses reports, sends false alerts or can't be undone |
 | **Agent in a real cluster** | Every night and every release | Surprises from Kubernetes itself, because the other tests only imitate it |
-| **Load tests** | Every release | A version that misses the targets in [§9](#9-scalability--performance) |
+| **Load tests** | Every release | A version that misses the targets in [§9](#9-scalability--performance), or needs more than the sizes in [§14](#14-capacity--sizing-assumptions) |
 
 **What a release contains**
 
@@ -2417,9 +2420,9 @@ Read it left to right. The boxes with a thick border run the new version. At eve
 | Whole system and UI | Every business flow on the Docker Compose stack: the happy path and the main failure path. Playwright drives the UI | [LLD §15](03-low-level-design.md#15-testing-strategy) |
 | Kubernetes agent | On pull requests against fabric8's mock server, and every night on `kind`, a small real cluster | [LLD §15](03-low-level-design.md#15-testing-strategy) |
 | Upgrade and back | The newest release on the Docker Compose stack, upgraded while reports keep coming in, and then taken back. Before a release, with a database of about 20 GB | [LLD §15](03-low-level-design.md#15-testing-strategy) |
-| Load tests | Gatling | [LLD §15](03-low-level-design.md#15-testing-strategy) |
+| Load tests | Gatling, with 1,000 simulated app instances on the sizes from [§14](#14-capacity--sizing-assumptions). In one step a server copy stops, and in another every run fails. This test and the upgrade test need a bigger machine than GitHub's free ones | [LLD §15](03-low-level-design.md#15-testing-strategy) |
 | Publishing | A GitHub Actions workflow with a protected environment. Artifact attestations for images and charts, a GPG signature for Maven Central, and immutable releases | [LLD §16.4](03-low-level-design.md#164-publishing-a-release) |
-| Images | Spring Boot's buildpacks | [LLD §2](03-low-level-design.md#2-maven-modules-and-dependencies) |
+| Images | Spring Boot's buildpacks, told to keep memory free for 50 threads instead of 250 | [LLD §2](03-low-level-design.md#2-maven-modules-and-dependencies) |
 
 </details>
 
@@ -2532,13 +2535,14 @@ Read it from the top, and each row left to right. The first check is your firewa
 
 ## 14. Capacity & Sizing Assumptions
 
-> **In short:** Two small server copies and one small database with a 30 GB disk should be enough for 5,000 jobs on 1,000 app instances. The connector inside your apps takes almost nothing. The disk is calculated from a few assumptions about your jobs. CPU and memory are estimates, which load tests have to confirm ([§12](#12-cicd--provisioning)).
+> **In short:** Two small server copies and one small database with a 30 GB disk should be enough for 5,000 jobs on 1,000 app instances. The connector inside your apps takes almost nothing. The disk is calculated from a few assumptions about your jobs. CPU and memory are estimates, until the load test before the first release has confirmed them ([§12](#12-cicd--provisioning)).
 
 **Key points**
 
 - **Frequent jobs decide the CPU.** Jobs that run every few seconds cause almost all of the events.
 - **The number of jobs, and how long you keep their history, decide the disk.** More than half of it holds the hour totals, which stay for 400 days.
 - **The disk fills slowly.** After a month it holds about 10 GB, and every month after that adds a little less than 1 GB. After 400 days it stays at about 20 GB, because old data leaves as fast as new data arrives.
+- **A job that keeps failing can't fill it.** Every run is counted, but only a few of the failed ones keep their log.
 - **In production, run two server copies,** even if you have few jobs. The second one is there for when the first one fails ([§10.1](#101-high-availability)), not for speed.
 - **Compare these sizes with your real usage after a few weeks.** They're a starting point. If you outgrow them, add server copies first, then a bigger database ([§9](#9-scalability--performance)).
 
@@ -2546,11 +2550,13 @@ Read it from the top, and each row left to right. The first check is your firewa
 
 | Part | Size | Good to know |
 |---|---|---|
-| **Server** (`jobplane-server`) | 2 copies, each with 1 vCPU and 1 GiB of memory | Both work at the same time. If one stops, the other has to manage alone |
-| **PostgreSQL** | 2 vCPU, 4 GiB of memory, 30 GB disk | The standby is just as big, and backups need space of their own. On AWS, `db.t4g.medium` has this size, but it's made for short peaks. For a steady full load, `db.m7g.large` with 8 GiB is the safer choice |
-| **Kubernetes agent** | One small pod per cluster, or two with a standby | The Helm chart sets its size |
+| **Server** (`jobplane-server`) | 2 copies, each with 1 vCPU and 1 GiB of memory | Both work at the same time. If one stops, the other has to manage alone, and the load test checks that it can |
+| **PostgreSQL** | 2 vCPU, 4 GiB of memory, 30 GB disk | The standby is just as big, and backups need space of their own. On AWS, `db.t4g.medium` has this size, but it's made for short peaks. For a steady full load, `db.m7g.large` with 8 GiB is the safer choice. Two server copies need 36 connections, and PostgreSQL allows 100 by default |
+| **Kubernetes agent** | 0.25 vCPU and 768 MiB of memory in each cluster | Enough for about 3,000 CronJobs in one cluster. For more, give it 1 GiB. A standby needs the same again |
 | **In-app connector** | Under 10 MB of memory, and under 1% of a CPU at 10 events a second | It runs inside your app, so there's nothing to plan |
 | **Load balancer** | Nothing to size | Set its idle timeout to 60 s, because connectors hold a request open for up to 30 s |
+
+**The Helm charts already set the sizes of the server and the agent.** If you change the memory, don't leave out the limit: each copy reads it at the start, and divides its memory accordingly.
 
 **What decides the sizes**
 
@@ -2573,7 +2579,7 @@ Read it left to right. On the left is what the estimate assumes about your jobs,
 |---|---|
 | **Frequent jobs:** one job in ten runs every 5 seconds, on two instances | 100 more of them add 80 events a second and 1.4 GB. The sizes are meant for up to 1,000 events a second |
 | **All other jobs:** they run about once an hour, on one instance at a time | Use the next table. 500 jobs that run every minute instead of every hour need 13 GB more |
-| **Failed runs:** one per job and day, with a log of 16 KB | By default, only the logs of failed runs are kept. If your apps keep the logs of all runs, plan about 24 GB more |
+| **Failed runs:** one per job and day, with a log of 16 KB | A job that fails again and again adds about 100 MB at most, because only the first 3 failed runs of every 10 minutes keep their log. If your apps also send the logs of runs that went well, plan about 40 GB more |
 | **History:** kept for the default times ([§7.3](#73-data-lifecycle)) | Shorter times save space. If you keep the hour totals for 90 days instead of 400, you save almost 9 GB |
 
 **What one job takes on the disk**
@@ -2605,17 +2611,14 @@ A job that runs every few seconds takes less than one that runs every minute, be
 - **The reserve** of 10 GB is for dead rows, the write-ahead log and growth.
 - **Events:** 500 jobs × 2 instances × 2 events per run ÷ 5 seconds = 400 a second.
 - **Several instances at once:** jobs that run once a minute or less often keep a row for every run, on every instance. An every-minute job on two instances takes about 47 MB.
+- **When everything fails:** if every run of all 5,000 jobs failed for a whole day, that would add about 5 GB of logs. The reserve has room for it ([LLD §10.2](03-low-level-design.md#102-sampling-decision)).
+- **The server's memory:** of the 1 GiB, about 570 MB are for its data (the heap). The rest is for its code and its threads ([LLD §2](03-low-level-design.md#2-maven-modules-and-dependencies)).
+- **The agent's memory:** it remembers only what it needs. A CronJob with its last runs takes about 35 KB, measured with typical objects, so 3,000 of them take about 100 MB ([LLD §11.3](03-low-level-design.md#113-kubernetes-agent)).
+- **Database connections:** 10 are enough even for one server copy alone, because each save takes only about 15 ms ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)).
 
 The whole estimate is in [HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity).
 
 </details>
-
-**Not settled yet**
-
-- **A job that keeps failing could fill the disk.** Jobplane keeps the log of every failed run, and nothing limits that. One job that runs every 5 seconds on two instances and always fails would store about 8 GB of logs in two weeks. A few of them could fill the disk, and then Jobplane stops.
-- **The Kubernetes agent has no size yet,** and a pod that's too small won't even start. By default, the images set aside about 600 MB for threads, classes and compiled code before the app gets any memory. That's also why only about 400 MB of the server's 1 GiB is left for its data (the heap).
-- **The load tests aren't tied to these sizes yet.** The design doesn't say which sizes they run on, and no test checks that one server copy can manage alone.
-- **The number of database connections isn't set.** Spring Boot's default is 10 per server copy. That fits into the 100 that PostgreSQL allows by default, but it hasn't been checked whether 10 are enough at full load.
 
 ---
 
