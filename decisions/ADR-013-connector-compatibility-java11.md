@@ -11,11 +11,12 @@ The connector libraries run inside other teams' applications, and a library comp
 
 ## Decision
 - `jobplane-protocol`, `jobplane-connector-core` and `jobplane-spring-boot-starter` compile with `--release 11`. `jobplane-server`, `jobplane-agent-kubernetes` and `jobctl` target Java 25.
+- **The server and the Kubernetes agent use Spring Boot 4.2.** It gets free updates until the end of 2027, while those for 4.0 end on 2026-12-31.
 - **One starter for Spring Boot 2.7, 3.x and 4.x.** It uses only Spring APIs that are the same across Spring Framework 5.3 to 7, and no `javax.*` or `jakarta.*` API at all. Where Spring Boot moved a class (the health indicator), two small configurations exist and are selected by class name. Auto-configuration is registered in both `META-INF/spring.factories` (Boot 2.7) and `AutoConfiguration.imports` (Boot 2.7 to 4).
 - **No third-party runtime dependencies in the connector.** JSON uses a vendored copy of Gson's streaming `JsonReader` and `JsonWriter` (Apache 2.0, relocated to `io.jobplane.connector.internal.json`, license notice included), the same approach the Sentry Java SDK takes. Apps pinned to old Jackson versions can't conflict with it. The `JsonCodec` abstraction from ADR-007 is removed.
 - **Value types in Java 11 modules are immutable classes** with Lombok `@Value` and `@Builder`, because records need Java 16.
 - **Starter properties are a JavaBean validated in code at startup** (fail fast with a clear message), because Bean Validation moved from `javax` to `jakarta` between Boot 2 and 3.
-- **CI matrix:** Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5 on Java 17, 21 and 25; Spring Boot 4.0 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25.
+- **CI matrix:** Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25. Of Spring Boot 4, it tests the first and the newest version, because 4.2 removed what 4.0 had only deprecated.
 
 ## Alternatives Considered
 
