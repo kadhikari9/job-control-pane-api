@@ -16,7 +16,7 @@ This document breaks the system into modules, defines the domain model, outlines
 |---|---|
 | Environment | A deployment stage, such as `dev`, `sit` or `prod`. Top-level grouping; tokens and permissions are scoped to it |
 | Service | A deployable application within an environment, such as `billing-api` in `prod` |
-| Connector | A kind of integration: check-in API, `jobctl`, Kubernetes watcher, Spring starter |
+| Connector | A kind of integration, such as the Spring starter, the Kubernetes watcher, the check-in API or `jobctl`. One for another language or platform needs no change to the server ([§4](#4-connector-protocol)) |
 | Agent (instance) | One running connector instance, such as one pod of `billing-api` with the starter, or one Kubernetes watcher. Identified by an instance ID plus OpenTelemetry-style attributes: host, pod, node, process ID, service version |
 | Job | A scheduled unit of work, identified by `(service, jobKey)` |
 | Run | One execution of a job, recording the instance that ran it, a status (`RUNNING`, `SUCCEEDED`, `FAILED`, `INTERRUPTED`, `LOST`, `SKIPPED`) and an end reason ([§6.7](#67-an-instance-crashes-mid-run)) |
@@ -41,6 +41,7 @@ A job is identified by its service and a key that the connector derives:
 | Quartz | `<job group>.<job name>` | `reports.nightly-ledger` |
 | Kubernetes CronJob | `<namespace>/<cronjob name>` | `billing/ledger-export` |
 | Check-in API, `jobctl` | A slug chosen by the user (`[a-z0-9._-]{1,128}`) | `nightly-report` |
+| A connector for another platform | A name of its choice that stays the same, such as the ID of an APScheduler job in Python | `sync-invoices` |
 
 Renaming a class or method changes the key and creates a new job. The old one goes `STALE`, and is still checked until someone removes it ([§6.1](#61-registration-and-discovery)). `@JobplaneJob(key = …)` keeps identity across renames. Better rename handling is an open question for the specs.
 
@@ -140,7 +141,7 @@ All connector endpoints live under `/connect/v1` and use `Authorization: Bearer 
 
 | Endpoint | Purpose | Idempotency |
 |---|---|---|
-| `POST /connect/v1/registrations` | Agent says hello: service, instance attributes (OpenTelemetry names), connector type and version, discovered jobs and their capabilities, and runs still in progress. Returns `agentId`, the desired state for its jobs, and the current state sequence | Same `instanceId` returns the same `agentId` |
+| `POST /connect/v1/registrations` | Agent says hello: service, instance attributes (OpenTelemetry names), connector type and version, whether its runs go on without it, discovered jobs and their capabilities, and runs still in progress. Returns `agentId`, the desired state for its jobs, and the current state sequence | Same `instanceId` returns the same `agentId` |
 | `POST /connect/v1/event-batches` | Run events (`RUN_STARTED`, `RUN_FINISHED`, `RUN_SKIPPED`), job state reports (`JOB_STATE`), and replica hints from the Kubernetes watcher (`SERVICE_TOPOLOGY`). The answer names the runs whose logs the server wants | Each instance numbers its batches (`batchSeq`), and each number is stored once; run rows upserted by `(runId, startedAt)` |
 | `POST /connect/v1/agents/{agentId}/polls` | Long-poll (30 s) for desired-state changes and claimable commands. Also the agent's heartbeat | Desired state is level-based; commands are claimed once |
 | `PUT /connect/v1/commands/{commandId}/result` | Agent reports a command's outcome | Repeating the same result is a no-op |
@@ -151,6 +152,7 @@ All connector endpoints live under `/connect/v1` and use `Authorization: Bearer 
 Protocol rules:
 
 - Every request carries `Jobplane-Protocol-Version`. Registration returns the versions the server supports.
+- Connectors choose the names for their own type and for the kinds of jobs they find. The server has no list of them. What it has to know about a job, such as what people can do with it, is in fields of its own. So a connector for another language or platform works without a new version of the server ([LLD §6](03-low-level-design.md#6-connector-protocol-contract)).
 - Changes within v1 are additive. Connectors ignore unknown fields, and the server rejects unknown event types per event without failing the batch.
 - Every connector that speaks v1 works with every server that offers v1, however old it is. A v2 would run next to v1 for at least two years ([LLD §16.1](03-low-level-design.md#161-versions)).
 - Connectors generate run IDs (UUIDv7) so that every event for one run carries the same ID and start time.
@@ -168,10 +170,10 @@ The last column names the role that's needed in the environment concerned. An `O
 | Resource | Operations | Role |
 |---|---|---|
 | `/me` | `GET` who the caller is for Jobplane, and their roles | None, but signed in or with a valid JWT |
-| `/environments` | `GET` list, `POST` create | View: `VIEWER`; create: `ADMIN` for all environments |
+| `/environments` | `GET` list, `POST` create, `PATCH` display name and whether it's production, `DELETE` one that nothing has ever belonged to | View: `VIEWER`; change: `ADMIN` for all environments |
 | `/services` | `GET` list with health roll-up | `VIEWER` |
 | `/jobs`, `/jobs/{id}` | `GET` list with filters, `GET` detail, `PATCH` settings (owner, grace, max duration, concurrency, work key, mute), `DELETE` to remove a job that's gone for good | View: `VIEWER`; settings and removal: `OPERATOR` |
-| `/jobs/{id}/desired-state` | `GET` with per-instance convergence, `PUT` pause or schedule override (requires `If-Match`) | `OPERATOR` |
+| `/jobs/{id}/desired-state` | `GET` with per-instance convergence, `PUT` pause or schedule override (requires `If-Match`) | View: `VIEWER`; change: `OPERATOR` |
 | `/jobs/{id}/commands` | `POST` run now (optionally on a chosen instance) or cancel (requires `Idempotency-Key`) | `OPERATOR` |
 | `/jobs/{id}/instances` | `GET` every instance reporting the job: what it's running now, its last run and outcome, its counts, and gone instances from the last 7 days | `VIEWER` |
 | `/commands/{id}` | `GET` status | `VIEWER` |
@@ -179,10 +181,11 @@ The last column names the role that's needed in the environment concerned. An `O
 | `/runs/{id}/log` | `GET` log excerpt | `VIEWER`, or `OPERATOR` in production environments |
 | `/jobs/{id}/stats` | `GET` time series (minute or hour steps) | `VIEWER` |
 | `/alerts`, `/alerts/{id}` | `GET` list and detail, `PATCH` acknowledge or resolve (requires `If-Match`) | View: `VIEWER`; change: `OPERATOR` |
+| `/alerts/{id}/deliveries` | `GET` the messages about an alert, with their status and last error | `VIEWER` |
 | `/agents` | `GET` connected instances, versions, last seen, clock skew | `VIEWER` |
 | `/agent-tokens` | `GET`, `POST` (token shown once), `DELETE` (revoke) | View: `AUDITOR`; change: `ADMIN` |
-| `/notification-routes` | CRUD | View: `AUDITOR`; change: `ADMIN` |
-| `/notification-channels` | CRUD, plus `POST …/{id}/test-deliveries`. The settings of a channel are never returned | View: `AUDITOR`; change: `ADMIN` for all environments |
+| `/notification-routes` | `GET`, `POST`, `DELETE`. To change a route, add a new one and delete the old one | View: `AUDITOR`; change: `ADMIN` where the route counts |
+| `/notification-channels` | `GET`, `POST`, `PATCH`, `DELETE` (only while no route names it), plus `POST …/{id}/test-deliveries`. The settings of a channel are never returned | View: `AUDITOR`; change: `ADMIN` for all environments |
 | `/role-bindings` | `GET`, `POST`, `DELETE` | View: `AUDITOR`; change: `ADMIN` where the role counts |
 | `/sign-outs` | `POST` ends all sign-ins of one person | `ADMIN` for all environments |
 | `/audit-events` | `GET` with filters | `AUDITOR` |
@@ -321,7 +324,7 @@ The operator can also pin "run now" to one instance from the Instances tab. Only
 
 ### 6.6 A service goes silent
 
-A service can have two groups of agents: the copies of its app, and the Kubernetes agents that watch its CronJobs. They fail independently, so each group is looked at on its own. When every agent of a group stops polling for 90 s (crash, network loss, or all pods gone), Jobplane raises one `SERVICE_SILENT` alert for the service and stops checking that group's jobs for missed runs. The other group's jobs are still checked. When an agent of the group reports again, the alert resolves and missed-run checks resume from the current time, so the gap doesn't produce a burst of stale alerts. Graceful shutdown (`DELETE /agents/{id}`) during a rolling deploy doesn't count as silence until 2 minutes have passed with no replacement. Until then, jobs that no live instance has aren't checked for missed runs either, so restarting a service's only instance raises no alert. The exception is a cron job that was due in that gap: nothing ran it, so it counts as missed.
+A service can have two groups of agents: the copies of its app, and agents that watch jobs from outside, such as the Kubernetes agents for its CronJobs. They fail independently, so each group is looked at on its own. When every agent of a group stops polling for 90 s (crash, network loss, or all pods gone), Jobplane raises one `SERVICE_SILENT` alert for the service and stops checking that group's jobs for missed runs. The other group's jobs are still checked. When an agent of the group reports again, the alert resolves and missed-run checks resume from the current time, so the gap doesn't produce a burst of stale alerts. Graceful shutdown (`DELETE /agents/{id}`) during a rolling deploy doesn't count as silence until 2 minutes have passed with no replacement. Until then, jobs that no live instance has aren't checked for missed runs either, so restarting a service's only instance raises no alert. The exception is a cron job that was due in that gap: nothing ran it, so it counts as missed.
 
 ### 6.7 An instance crashes mid-run
 
@@ -354,7 +357,7 @@ How each ending is told apart:
 | A check-in started and never finished | `LOST` | `NO_REPORT` | Time limit (24 hours, or 10 × maximum duration) |
 | The report of a run's end was lost (dropped by the connector, or gone in a database restore) | `LOST` | `NO_REPORT` | The instance registers again and doesn't list the run as in progress |
 
-`FAILED_RUN` counts `FAILED` and `LOST` runs. `INTERRUPTED` runs never raise alerts, so routine deploys stay quiet. Runs observed by the Kubernetes watcher are not marked lost when the watcher itself goes silent, because their pods keep running; the watcher reports their real outcome when it returns.
+`FAILED_RUN` counts `FAILED` and `LOST` runs. `INTERRUPTED` runs never raise alerts, so routine deploys stay quiet. Runs that an agent only watches from outside aren't marked lost when it goes silent, because they go on without it. The Kubernetes watcher is such an agent: the pods keep running, and it reports their real outcome when it returns.
 
 ## 7. Detection rules
 
@@ -366,13 +369,13 @@ How each ending is told apart:
 | `DUPLICATE_RUN` | Run event | A `SINGLE_EXPECTED` job started on more than one agent within the window, or two jobs of one work group both started. Cron: one occurrence. Interval: 3 windows in a row | 3 single-agent windows in a row | Critical |
 | `DUPLICATE_RISK` | Registration and time | A `SINGLE_EXPECTED` job has no single-run guard, and either two or more live agents report it, or the Kubernetes watcher sees its Deployment allows more than one replica. Also when two or more jobs of one work group are active and they don't share one ShedLock lock name | A guard is detected, the job is marked `ALLOWED`, or only one copy (or one job of the group) remains | Warning |
 | `GUARD_MISCONFIGURED` | Registration and nightly | A ShedLock lock is set up so it can still let a double run through: `lockAtLeastFor` is shorter than the clock gap between the job's copies plus 1 s, or `lockAtMostFor` is shorter than how long the job runs (configured maximum, else learned p95) | Settings fixed, or skew and duration back within the limits | Warning |
-| `SERVICE_SILENT` | Time | Every copy of a service's app has been silent for 90 s, or every Kubernetes agent that watches its CronJobs | An agent of each silent group reports again, or the group's last job is removed | Critical |
+| `SERVICE_SILENT` | Time | Every copy of a service's app has been silent for 90 s, or every agent that watches its jobs from outside, such as the Kubernetes agents | An agent of each silent group reports again, or the group's last job is removed | Critical |
 
 Defaults:
 
 - **Grace:** cron jobs use 10% of the period, clamped between 60 s and 15 minutes. Interval jobs use the larger of 3 intervals and 30 s. Configurable per job.
 - **Maximum duration:** the configured value, or else the larger of 3 × learned p95 and 60 s, once at least 20 runs have been seen.
-- **Expected start:** when the connector reports the framework's own next fire time (Spring's `CronExpression`, Quartz's `getNextFireTime()`), that wins over Jobplane's calculation. This matches the scheduler's real daylight-saving behaviour. Check-ins report no such time. When the clocks go back, one hour comes twice, and one run in it is enough for them ([LLD §10.5](03-low-level-design.md#105-missed-runs)).
+- **Expected start:** when the connector reports the framework's own next fire time (Spring's `CronExpression`, Quartz's `getNextFireTime()`), that wins over Jobplane's calculation. This matches the scheduler's real daylight-saving behaviour. Check-ins report no such time. When the clocks go back, one hour comes twice, and one run in it is enough for them, as it is for kinds of jobs that the server doesn't know ([LLD §10.5](03-low-level-design.md#105-missed-runs)).
 - **Fresh start:** the checks begin anew when a pause ends, when a job gets another schedule, and when a silent group of agents is back. Nothing that was due before then counts as missed.
 - **Single-run guards** detected automatically: ShedLock's `@SchedulerLock` (with its lock name, `lockAtMostFor` and `lockAtLeastFor`), clustered Quartz, `@DisallowConcurrentExecution`, and the CronJob controller. Jobs designed to run on every replica (for example, outbox relays using `SKIP LOCKED`) are marked `concurrency = ALLOWED`.
 - **Clock skew:** each agent's clock offset is measured on every poll. The gap between copies is the largest offset minus the smallest.
@@ -445,7 +448,9 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 
 - A role binding gives a role to a user (email), an IdP group or a script (the `sub` of its JWT), for one environment or for all of them. Several roles add up.
 - A role for one environment covers only what belongs to it. Channels, environments, and anything that counts for all environments need a role for all of them. So an admin of one environment can't give anyone a role in another ([LLD §12.3](03-low-level-design.md#123-authorization)).
-- With no binding, access is denied. The first admins come from required configuration, and stay admins for as long as they're listed there.
+- With no role at all, everything except `/me` gives `403`. Whatever belongs to an environment where the caller has no role gives `404`, as if it didn't exist.
+- Every endpoint names the permission it needs. If one doesn't, the server doesn't start, so nobody can forget the check unnoticed ([LLD §12.3](03-low-level-design.md#123-authorization)).
+- The first admins come from required configuration, and stay admins for as long as they're listed there.
 - A sign-in ends after 8 hours at the latest, or when an admin ends it ([LLD §12.8](03-low-level-design.md#128-how-long-a-sign-in-lasts)). A script's JWT has to be made for Jobplane ([LLD §12.1](03-low-level-design.md#121-filter-chains)).
 - Agent tokens are environment-scoped with the scopes `INGEST` (registration, events, check-ins) and `CONTROL` (polls, command results). An agent can't see or affect another environment. The starter and the Kubernetes agent send them only over HTTPS, unless someone allows plain HTTP for a network that encrypts by itself ([LLD §12.2](03-low-level-design.md#122-agent-tokens)).
 
@@ -486,9 +491,9 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 | Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities; where run now is switched off for a CronJob, or the connector can't see into a job, the page says why), settings, and Remove once no live instance has the job |
 | Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days, marked as shut down or as lost. Clicking an instance filters run history to it |
 | Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt (or why there's none), links to the trace and to that pod's logs |
-| Alerts | List with filters, acknowledge and resolve, timeline |
+| Alerts | List with filters, acknowledge and resolve, timeline with the messages sent |
 | Agents | Every instance across all jobs: attributes, connector and protocol version, last seen, clock skew |
-| Admin | Tokens, channels, routes, role bindings, audit log, and signing someone out everywhere. An `AUDITOR` sees it without the buttons |
+| Admin | Environments, tokens, channels, routes, role bindings, audit log, and signing someone out everywhere. An `AUDITOR` sees it without the buttons |
 
 Job health is derived from active findings and desired state: `HEALTHY`, `FAILING`, `LATE`, `RUNNING_LONG`, `DUPLICATED`, `AT_RISK` (double-run risk or a misconfigured lock), `SILENT`, `PAUSED`, or `UNKNOWN` when there is no history yet, or the job's runs can't be seen.
 

@@ -15,6 +15,7 @@ Until now, the design promised only that a server works with the connectors of t
 - **One version number,** `MAJOR.MINOR.PATCH`, for the server, the UI, the Kubernetes agent, the charts and the libraries. One Git tag releases all of them.
 - **A patch** contains only fixes and changes nothing in the database, the protocol or the settings. **A minor version** adds something and may change the database. **A major version** takes away something people rely on.
 - **Every connector that speaks protocol v1 works with every server that offers v1.** A protocol v2 would run next to v1 for at least two years, and dropping v1 would be a new major version. The same holds for the management API.
+- **Connectors choose the names** for their own type and for the kinds of jobs they find. The server stores these names and has no list of them. Whatever it has to know about a job is in fields of its own. So a connector for another language or platform works without a new version of the server.
 - **The server is upgraded one minor version at a time, and can go back one.** Whatever two versions share is changed in two steps: add first, remove one release later. That covers tables, status values, stored events, protocol messages and API answers.
 - **Only the newest release gets fixes.**
 - The promises start with version 1.0.
@@ -45,6 +46,7 @@ The rules in detail are in [LLD §16](../architecture/03-low-level-design.md#16-
 
 ## Consequences
 - Removing something takes two releases, and so does a new status value.
+- The server can do nothing special for a kind of job it doesn't know. If a platform needs a new rule, that needs a new field in the protocol, or a new version of the server.
 - Whoever is several minor versions behind has to install them one after another. A server that notices a skipped version stops before it changes the database.
 - The messages of every released connector are kept as test data, and every build checks them.
 - A mistake in protocol v1 stays for years, so the protocol needs a careful review before 1.0.

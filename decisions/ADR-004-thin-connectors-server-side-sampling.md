@@ -37,6 +37,6 @@ Connectors report every run event, batched (up to 200 events or every second). T
 ## Consequences
 - Ingest handles about 400 events per second at the targets, within PostgreSQL's reach with batching.
 - Sampling rules change in one place, without connector releases.
-- A new language connector needs only HTTP and JSON: register, send events, long-poll, and upload the logs it's asked for.
+- A new language connector needs only HTTP and JSON: register, send events, long-poll, and upload the logs it's asked for. It needs no new version of the server either, because the server has no list of connectors or kinds of jobs ([ADR-014](ADR-014-one-version-number-and-compatibility.md)).
 - Run history for frequent jobs is a selection, also of their failed runs. The UI must make that clear.
 - However often a job fails, it adds about 100 MB of logs at most, at 16 KB each.
