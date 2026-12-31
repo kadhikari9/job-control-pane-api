@@ -41,11 +41,10 @@ Apps that already emit OpenTelemetry spans can be observed without any connector
 - **Summaries for high-frequency jobs:** a 5-second job runs about 17,000 times a day. Keep per-minute summaries and a few of the failed and slow runs, not one row per run.
 - **Double-run risk is flagged before it happens:** a job with no lock, in a service running more than one copy.
 
-## Evidence from Aurora Forge's own repos (2026-12-17)
+## Evidence from three real services (2026-12-17)
 
-- 20 scheduled jobs across 3 Java services (`af-helix-engine` 16, `af-helix-notification` 3, `af-helix-ats` 1), plus 1 scheduled GitHub Actions workflow. No Kubernetes CronJobs.
-- 19 of the 20 are interval jobs (outbox relays every 5 s, session expiry every 60 s, retention sweeps). Only one is a nightly cron (`0 0 2 * * *`).
-- None uses a lock such as ShedLock, and every service runs one replica. Scaling any of them to two replicas would run each job twice, unless the code locks rows itself (not checked).
+- They have 20 scheduled jobs, all written in Java. None of them is a Kubernetes CronJob.
+- 19 of the 20 run at intervals, some of them every 5 seconds. Only one is a nightly cron job.
 
 ## Stress test
 
@@ -67,7 +66,7 @@ Apps that already emit OpenTelemetry spans can be observed without any connector
 **In**
 
 - Server: Spring Boot, PostgreSQL, React UI, OIDC login (Keycloak), audit log.
-- Connectors: check-in API, Java adapter (dogfooded on Helix's 20 jobs), Kubernetes agent.
+- Connectors: check-in API, Java adapter (tried out first on 20 real jobs), Kubernetes agent.
 - Detection: missed, failed, overrunning, double runs, double-run risk (raised minutes after the copies start), lock settings that can't prevent double runs, and work groups that link jobs doing the same work across services.
 - Alerts: Slack, Discord or email webhooks.
 
