@@ -1629,7 +1629,7 @@ Linux cron's reading is the stricter one, so it's the safer one for a scheduler 
 
 For the last row, `RepeatedHourCalculator` wraps the cron calculator (Decorator). It leaves out the first of the two times, so the run is expected at the second one, and `countsFrom` makes any run since the first one count. The price: once a year, a missing run in that hour is noticed up to an hour later. In spring, when an hour is missing, a time in it is never expected from these jobs. Linux cron runs such a job right after the change, which does no harm.
 
-`RecoveryRule` clears `MISSED_RUN` on the next scheduled `RUN_STARTED`.
+`RecoveryRule` clears `MISSED_RUN` on the next scheduled `RUN_STARTED`. That can also be the missing run itself, if its report comes late. A late report about an earlier run doesn't clear it: for a cron job, the start has to count for `last_expected_checked_at`, as in the calculation above. For an interval job, it has to be later than `last_scheduled_activity_at`.
 
 Stale jobs are checked like any other. When no live instance has the job any more, the finding says so, so the alert can suggest removing the job ([§9.6](#96-job)).
 
