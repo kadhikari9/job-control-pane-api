@@ -2,7 +2,7 @@
 
 _Working name "Jobplane", CLI "jobctl". Rename before publishing._
 
-These documents describe the finished product. What's being built right now is in [`openspec/changes/`](../openspec/changes/), and both APIs are in [`contracts/openapi/`](../contracts/openapi/).
+These documents describe the finished product. What's being built right now is in [`openspec/changes/`](../openspec/changes/), the [roadmap](roadmap.md) says in which order, and both APIs are in [`contracts/openapi/`](../contracts/openapi/).
 
 Read in this order:
 

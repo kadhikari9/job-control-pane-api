@@ -2,7 +2,7 @@
 
 Jobplane shows and controls the scheduled jobs of other apps: Spring `@Scheduled`, Quartz, Kubernetes CronJobs and scripts. It never runs a job itself.
 
-There's no code yet. The first change, `show-jobs-and-runs`, is ready to be built. The second one, `add-sign-in`, starts when the first is archived.
+There's no code yet. The first change, `show-jobs-and-runs`, is ready to be built. [`docs/roadmap.md`](docs/roadmap.md) lists all 14 changes up to the first release. They're built in that order, and the next one starts when the one before is archived.
 
 ## Where things are
 
@@ -14,6 +14,7 @@ There's no code yet. The first change, `show-jobs-and-runs`, is ready to be buil
 | `docs/architecture.md`, `docs/low-level-design.md` | The high-level and low-level design (HLD, LLD) of the finished product |
 | `docs/system-architecture.md` | Deployment, network, security, operations |
 | `docs/adr/` | Decisions, and why |
+| `docs/roadmap.md` | All changes up to the first release, and their order |
 | `backend/`, `frontend/` | The code |
 
 If they disagree, the contract decides about requests and answers, the change's specs about behaviour, and the change's `design.md` about everything else. The design documents come last, because they describe what's planned for later. Point out the contradiction, and correct the document in the same pull request.
