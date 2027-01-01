@@ -1,0 +1,558 @@
+openapi: 3.1.1
+info:
+  title: Jobplane management API
+  version: 0.1.0
+  summary: How people, through the UI or a script, see their jobs and runs.
+  description: |
+    The UI uses this API too, so a script can do everything that the UI does.
+
+    **There's no sign-in yet.** Until there is, the server can be reached only from the computer it runs on.
+
+    - JSON in UTF-8. Times are in UTC, as in `2026-12-18T07:00:00.012Z`.
+    - Lists come in pages. The first one has the number 0.
+    - Ignore fields you don't know, because more will be added.
+  license:
+    name: Apache 2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: http://localhost:8080
+    description: A server on your own computer
+
+security: []
+
+tags:
+  - name: Setup
+    description: What you need before the first app can connect
+  - name: Jobs
+    description: Jobs, and how their runs went
+
+paths:
+  /api/v1/environments:
+    post:
+      operationId: createEnvironment
+      tags: [Setup]
+      summary: Create an environment
+      description: An environment keeps apps apart, for example `staging` from `production`. Its name can't be changed later.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnvironmentRequest'
+            examples:
+              production:
+                summary: An environment for production
+                value:
+                  name: production
+      responses:
+        '201':
+          description: The environment exists now.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Environment'
+              examples:
+                production:
+                  summary: The new environment
+                  value:
+                    id: 0193f2c0-1a2b-7c3d-8e4f-5a6b7c8d9e0f
+                    name: production
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: '`ALREADY_EXISTS`: there''s already an environment with this name.'
+          content:
+            application/problem+json:
+              schema:
+                $ref: common.yaml#/components/schemas/Problem
+              examples:
+                nameTaken:
+                  summary: The name is taken
+                  value:
+                    type: urn:jobplane:problem:already-exists
+                    title: Already exists
+                    status: 409
+                    code: ALREADY_EXISTS
+                    detail: There's already an environment called production.
+                    traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+        '503':
+          $ref: common.yaml#/components/responses/Unavailable
+        default:
+          $ref: common.yaml#/components/responses/OtherError
+
+  /api/v1/agent-tokens:
+    post:
+      operationId: createAgentToken
+      tags: [Setup]
+      summary: Create a token for connectors
+      description: >-
+        With this token, apps can report their jobs and runs to one environment. The answer is the only place where you see it, because the server keeps only a hash.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentTokenRequest'
+            examples:
+              billing:
+                summary: A token for one app
+                value:
+                  environment: production
+                  name: billing-api
+      responses:
+        '201':
+          description: The token works from now on. Keep it in a safe place.
+          headers:
+            Cache-Control:
+              description: Always `no-store`, so no copy of the token stays behind.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedAgentToken'
+              examples:
+                billing:
+                  summary: The new token
+                  value:
+                    id: 0193f2c1-2b3c-7d4e-8f5a-6b7c8d9e0f1a
+                    environment: production
+                    name: billing-api
+                    token: jp_agt_EXAMPLE
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: common.yaml#/components/responses/Unavailable
+        default:
+          $ref: common.yaml#/components/responses/OtherError
+
+  /api/v1/jobs:
+    get:
+      operationId: listJobs
+      tags: [Jobs]
+      summary: List all jobs, each with its latest run
+      description: Sorted by environment, then by service, then by display name.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: One page of jobs. If the page lies behind the last one, `data` is empty.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobPage'
+              examples:
+                twoJobs:
+                  summary: Two jobs
+                  value:
+                    data:
+                      - id: 0193f2c6-1111-7000-8000-00000000000a
+                        environment: production
+                        service: billing-api
+                        jobKey: com.example.billing.InvoiceJob#closeDay
+                        displayName: InvoiceJob.closeDay
+                        sourceType: SPRING_SCHEDULED
+                        schedule:
+                          kind: CRON
+                          expression: 0 0 2 * * *
+                          dialect: SPRING
+                          timeZone: America/New_York
+                        untrackedReason: null
+                        lastRun:
+                          status: FAILED
+                          startedAt: 2026-12-18T07:00:00.012Z
+                          finishedAt: 2026-12-18T07:03:10.500Z
+                      - id: 0193f2c6-2222-7000-8000-00000000000b
+                        environment: production
+                        service: billing-api
+                        jobKey: com.example.billing.LegacyExport#run
+                        displayName: LegacyExport.run
+                        sourceType: SPRING_SCHEDULED
+                        schedule:
+                          kind: FIXED_RATE
+                          intervalMs: 3600000
+                        untrackedReason: CLASS_CLOSED
+                        lastRun: null
+                    page:
+                      number: 0
+                      size: 50
+                      totalElements: 2
+                      totalPages: 1
+                noJobsYet:
+                  summary: No app has registered yet
+                  value:
+                    data: []
+                    page:
+                      number: 0
+                      size: 50
+                      totalElements: 0
+                      totalPages: 0
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: common.yaml#/components/responses/Unavailable
+        default:
+          $ref: common.yaml#/components/responses/OtherError
+
+  /api/v1/jobs/{jobId}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      operationId: getJob
+      tags: [Jobs]
+      summary: Get one job
+      responses:
+        '200':
+          description: The job.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+              examples:
+                running:
+                  summary: A job that's running right now
+                  value:
+                    id: 0193f2c6-3333-7000-8000-00000000000c
+                    environment: production
+                    service: billing-api
+                    jobKey: com.example.billing.OutboxRelay#sweep
+                    displayName: OutboxRelay.sweep
+                    sourceType: SPRING_SCHEDULED
+                    schedule:
+                      kind: FIXED_DELAY
+                      intervalMs: 5000
+                    untrackedReason: null
+                    lastRun:
+                      status: RUNNING
+                      startedAt: 2026-12-18T07:03:05.001Z
+                      finishedAt: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: common.yaml#/components/responses/Unavailable
+        default:
+          $ref: common.yaml#/components/responses/OtherError
+
+  /api/v1/jobs/{jobId}/runs:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      operationId: listRuns
+      tags: [Jobs]
+      summary: List the runs of a job
+      description: The run that started last comes first.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: One page of runs. If the page lies behind the last one, `data` is empty.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunPage'
+              examples:
+                threeRuns:
+                  summary: One run is going, one failed and one succeeded
+                  value:
+                    data:
+                      - id: 0193f7ec-3333-7000-8000-000000000003
+                        status: RUNNING
+                        startedAt: 2026-12-19T07:00:00.008Z
+                        finishedAt: null
+                        durationMs: null
+                        host: billing-api-7f9c-x2k4p
+                        error: null
+                      - id: 0193f2c5-1111-7000-8000-000000000001
+                        status: FAILED
+                        startedAt: 2026-12-18T07:00:00.012Z
+                        finishedAt: 2026-12-18T07:03:10.500Z
+                        durationMs: 190488
+                        host: billing-api-7f9c-x2k4p
+                        error:
+                          type: org.springframework.dao.QueryTimeoutException
+                          message: statement timeout
+                      - id: 0193ed9f-2222-7000-8000-000000000002
+                        status: SUCCEEDED
+                        startedAt: 2026-12-17T07:00:00.010Z
+                        finishedAt: 2026-12-17T07:01:02.250Z
+                        durationMs: 62240
+                        host: billing-api-6d8b-p9q1r
+                        error: null
+                    page:
+                      number: 0
+                      size: 50
+                      totalElements: 3
+                      totalPages: 1
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: common.yaml#/components/responses/Unavailable
+        default:
+          $ref: common.yaml#/components/responses/OtherError
+
+components:
+  parameters:
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      description: The job's ID, from the list of jobs.
+      schema:
+        type: string
+        format: uuid
+
+    Page:
+      name: page
+      in: query
+      description: Which page, counted from 0.
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+        default: 0
+
+    Size:
+      name: size
+      in: query
+      description: How many entries a page has.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 200
+        default: 50
+
+  schemas:
+    EnvironmentRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          $ref: common.yaml#/components/schemas/EnvironmentName
+
+    Environment:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The environment's ID.
+        name:
+          $ref: common.yaml#/components/schemas/EnvironmentName
+
+    AgentTokenRequest:
+      type: object
+      required: [environment, name]
+      properties:
+        environment:
+          $ref: common.yaml#/components/schemas/EnvironmentName
+        name:
+          $ref: '#/components/schemas/AgentTokenName'
+
+    CreatedAgentToken:
+      type: object
+      required: [id, environment, name, token]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The token's ID. It isn't secret.
+        environment:
+          $ref: common.yaml#/components/schemas/EnvironmentName
+        name:
+          $ref: '#/components/schemas/AgentTokenName'
+        token:
+          type: string
+          pattern: '^jp_agt_[A-Za-z0-9_-]+$'
+          description: The token itself. Whoever has it can report jobs and runs, so treat it like a password.
+
+    AgentTokenName:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: Says what the token is for, so you recognise it later. It isn't secret.
+      examples:
+        - billing-api
+
+    Job:
+      type: object
+      required: [id, environment, service, jobKey, displayName, sourceType, schedule, untrackedReason, lastRun]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The job's ID.
+        environment:
+          $ref: common.yaml#/components/schemas/EnvironmentName
+        service:
+          type: string
+          description: The app that the job belongs to.
+        jobKey:
+          $ref: common.yaml#/components/schemas/JobKey
+        displayName:
+          type: string
+          description: The name that people see.
+        sourceType:
+          $ref: common.yaml#/components/schemas/SourceType
+        schedule:
+          $ref: common.yaml#/components/schemas/Schedule
+        untrackedReason:
+          $ref: common.yaml#/components/schemas/UntrackedReason
+        lastRun:
+          description: The run that started last, or `null` if there's none yet.
+          oneOf:
+            - $ref: '#/components/schemas/LastRun'
+            - type: 'null'
+
+    LastRun:
+      type: object
+      required: [status, startedAt, finishedAt]
+      properties:
+        status:
+          $ref: '#/components/schemas/RunStatus'
+        startedAt:
+          type: string
+          format: date-time
+          description: When it started.
+        finishedAt:
+          type: [string, 'null']
+          format: date-time
+          description: When it ended, or `null` while it's going.
+
+    Run:
+      type: object
+      required: [id, status, startedAt, finishedAt, durationMs, host, error]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The run's ID.
+        status:
+          $ref: '#/components/schemas/RunStatus'
+        startedAt:
+          type: string
+          format: date-time
+          description: When it started.
+        finishedAt:
+          type: [string, 'null']
+          format: date-time
+          description: When it ended, or `null` while it's going.
+        durationMs:
+          type: [integer, 'null']
+          format: int64
+          minimum: 0
+          description: How long it took in milliseconds, or `null` while it's going.
+        host:
+          type: string
+          description: The computer, container or pod that ran it.
+        error:
+          description: What went wrong, or `null` if nothing did.
+          oneOf:
+            - $ref: common.yaml#/components/schemas/RunError
+            - type: 'null'
+
+    RunStatus:
+      type: string
+      enum: [RUNNING, SUCCEEDED, FAILED, INTERRUPTED]
+      description: |
+        - `RUNNING`: it has started, and its end hasn't been reported.
+        - `SUCCEEDED`: it ended without an error.
+        - `FAILED`: the job itself failed.
+        - `INTERRUPTED`: the job was fine, but the app shut down.
+
+    JobPage:
+      type: object
+      required: [data, page]
+      properties:
+        data:
+          type: array
+          description: The jobs on this page.
+          items:
+            $ref: '#/components/schemas/Job'
+        page:
+          $ref: '#/components/schemas/PageInfo'
+
+    RunPage:
+      type: object
+      required: [data, page]
+      properties:
+        data:
+          type: array
+          description: The runs on this page.
+          items:
+            $ref: '#/components/schemas/Run'
+        page:
+          $ref: '#/components/schemas/PageInfo'
+
+    PageInfo:
+      type: object
+      required: [number, size, totalElements, totalPages]
+      description: Where this page is in the whole list.
+      properties:
+        number:
+          type: integer
+          format: int32
+          minimum: 0
+          description: The number of this page, counted from 0.
+        size:
+          type: integer
+          format: int32
+          minimum: 1
+          description: How many entries a page can have.
+        totalElements:
+          type: integer
+          format: int64
+          minimum: 0
+          description: How many entries the whole list has.
+        totalPages:
+          type: integer
+          format: int32
+          minimum: 0
+          description: How many pages the whole list has.
+
+  responses:
+    BadRequest:
+      description: Something in the request isn't valid. Nothing was changed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: common.yaml#/components/schemas/Problem
+          examples:
+            invalid:
+              summary: A field isn't valid
+              value:
+                type: urn:jobplane:problem:validation-failed
+                title: The request isn't valid
+                status: 400
+                code: VALIDATION_FAILED
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+                errors:
+                  - field: name
+                    message: can have only small letters, digits and hyphens
+
+    NotFound:
+      description: '`NOT_FOUND`: what the request names doesn''t exist.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: common.yaml#/components/schemas/Problem
+          examples:
+            notFound:
+              summary: It doesn't exist
+              value:
+                type: urn:jobplane:problem:not-found
+                title: Not found
+                status: 404
+                code: NOT_FOUND
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
