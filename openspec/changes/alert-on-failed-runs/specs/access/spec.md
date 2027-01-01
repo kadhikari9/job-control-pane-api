@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Roles decide who may do what
-Without a role, nobody SHALL see or change anything. A `VIEWER` SHALL only see jobs, runs and alerts. An `OPERATOR` can also take care of alerts and change the settings of jobs. An `AUDITOR` can also see the audit trail, the roles and the tokens, and an `ADMIN` can see and change everything. A role counts only in the environments it was given for, and several roles of a person add up.
+Without a role, nobody SHALL see or change anything. A `VIEWER` SHALL only see jobs and what happens with them. An `OPERATOR` can also take care of alerts and jobs. An `AUDITOR` can also see the audit trail and how Jobplane is set up, such as roles and tokens. An `ADMIN` can see and change everything. A role counts only in the environments it was given for, and several roles of a person add up.
 
 #### Scenario: No role yet
 - **GIVEN** someone is signed in and has no role
