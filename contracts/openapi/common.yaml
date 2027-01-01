@@ -1,0 +1,224 @@
+openapi: 3.1.1
+info:
+  title: Jobplane, shared parts
+  version: 0.1.0
+  summary: What both APIs have in common.
+  description: This file has no endpoints. The other two files refer to it.
+  license:
+    name: Apache 2.0
+    identifier: Apache-2.0
+
+components:
+  schemas:
+    EnvironmentName:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+      description: Small letters, digits and hyphens, at most 63 characters.
+      examples:
+        - production
+
+    JobKey:
+      type: string
+      minLength: 1
+      maxLength: 512
+      description: >-
+        Names a job within its service. It has to stay the same from one release of the app to the next, because the job's history belongs to it.
+      examples:
+        - com.example.billing.InvoiceJob#closeDay
+
+    SourceType:
+      type: string
+      pattern: '^[A-Z][A-Z0-9_]{0,31}$'
+      description: >-
+        The kind of job. The connector chooses the name, and the server has no list of them, so a connector for another platform needs no change to the server.
+      examples:
+        - SPRING_SCHEDULED
+        - PYTHON_APSCHEDULER
+
+    Schedule:
+      description: When the job runs, in the words of its own scheduler.
+      oneOf:
+        - $ref: '#/components/schemas/CronSchedule'
+        - $ref: '#/components/schemas/IntervalSchedule'
+        - $ref: '#/components/schemas/NoSchedule'
+      discriminator:
+        propertyName: kind
+        mapping:
+          CRON: '#/components/schemas/CronSchedule'
+          FIXED_DELAY: '#/components/schemas/IntervalSchedule'
+          FIXED_RATE: '#/components/schemas/IntervalSchedule'
+          NONE: '#/components/schemas/NoSchedule'
+
+    CronSchedule:
+      type: object
+      required: [kind, expression, dialect, timeZone]
+      properties:
+        kind:
+          type: string
+          const: CRON
+        expression:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: The cron expression, exactly as the scheduler knows it.
+          examples:
+            - 0 0 2 * * *
+        dialect:
+          type: string
+          enum: [SPRING, QUARTZ, UNIX]
+          description: |
+            Whose rules the expression follows, because every scheduler reads some parts in its own way.
+
+            - `SPRING` has six fields and starts with the seconds.
+            - `QUARTZ` has six or seven fields. Its weekdays count from 1, which is Sunday.
+            - `UNIX` has five fields, as in Linux cron and in Kubernetes.
+        timeZone:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: The IANA name of the time zone in which the expression counts.
+          examples:
+            - America/New_York
+
+    IntervalSchedule:
+      type: object
+      required: [kind, intervalMs]
+      properties:
+        kind:
+          type: string
+          enum: [FIXED_DELAY, FIXED_RATE]
+          description: >-
+            `FIXED_DELAY` counts from the end of one run to the start of the next, `FIXED_RATE` from start to start.
+        intervalMs:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The interval in milliseconds.
+          examples:
+            - 5000
+
+    NoSchedule:
+      type: object
+      required: [kind]
+      description: The job has no schedule, or one that Jobplane can't show.
+      properties:
+        kind:
+          type: string
+          const: NONE
+
+    UntrackedReason:
+      type: [string, 'null']
+      enum: [METHOD_CLOSED, CLASS_CLOSED, REACTIVE, OTHER, null]
+      description: |
+        Why nobody can see the runs of this job, although it runs as usual. `null` means that they can be seen.
+
+        - `METHOD_CLOSED`: the method is `private`, `final` or `static`.
+        - `CLASS_CLOSED`: the class can't be extended, for example because it's `final`.
+        - `REACTIVE`: the method returns a reactive type, such as `Mono`.
+        - `OTHER`: anything else.
+
+    RunError:
+      type: object
+      required: [type]
+      description: Why a run didn't succeed.
+      properties:
+        type:
+          type: string
+          minLength: 1
+          description: The kind of error, usually the name of the exception. The server keeps the first 256 characters.
+          examples:
+            - org.springframework.dao.QueryTimeoutException
+        message:
+          type: [string, 'null']
+          description: >-
+            What the error said. Secrets in it are replaced with `[REDACTED]`, first by the connector and then again by the server. The server keeps the first 2,048 characters.
+          examples:
+            - statement timeout
+
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      description: Every error looks like this (RFC 9457). It never contains a stack trace or anything else from inside the server.
+      properties:
+        type:
+          type: string
+          format: uri
+          description: The code again, as a URN.
+        title:
+          type: string
+          description: The kind of problem in a few words.
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+          description: The same number as the HTTP status.
+        code:
+          type: string
+          description: Tells a program what went wrong. Codes stay the same, but the texts may change.
+          examples:
+            - VALIDATION_FAILED
+        detail:
+          type: string
+          description: What exactly is wrong with this request, for a person to read.
+        traceId:
+          type: string
+          description: Finds the request in the server's log.
+        errors:
+          type: array
+          description: The fields that aren't valid, if `code` is `VALIDATION_FAILED`.
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field:
+                type: string
+                description: Where the field is, for example `service.name`.
+              message:
+                type: string
+                description: What's wrong with it.
+        supportedProtocolVersions:
+          type: array
+          description: The versions this server speaks, if `code` is `UNSUPPORTED_PROTOCOL_VERSION`.
+          items:
+            type: integer
+
+  responses:
+    Unavailable:
+      description: >-
+        The database can't be reached or is too slow. Nothing was stored. Send the same request again after the time in `Retry-After`.
+      headers:
+        Retry-After:
+          description: How many seconds to wait.
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            databaseDown:
+              summary: The database can't be reached
+              value:
+                type: urn:jobplane:problem:service-unavailable
+                title: Service unavailable
+                status: 503
+                code: SERVICE_UNAVAILABLE
+                detail: The server can't store or read anything right now.
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    OtherError:
+      description: Any other error, such as `500` for a mistake in the server.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            internalError:
+              summary: A mistake in the server
+              value:
+                type: urn:jobplane:problem:internal-error
+                title: Internal error
+                status: 500
+                code: INTERNAL_ERROR
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736

@@ -1,0 +1,598 @@
+openapi: 3.1.1
+info:
+  title: Jobplane connector API
+  version: 0.1.0
+  summary: How an app tells Jobplane about its scheduled jobs and their runs.
+  description: |
+    A connector is a small part that runs inside your app. It does two things:
+
+    1. **It registers** when the app has started: this is me, and these are my jobs.
+    2. **It reports every run:** when it started, and how it ended.
+
+    Anyone can write one, in any language. This file is all you need.
+
+    **For every request**
+
+    - Use HTTPS. Plain HTTP is only meant for a server on the same computer.
+    - Send a token: `Authorization: Bearer jp_agt_…`. It belongs to one environment, and everything you send goes there.
+    - Send the version of this API: `Jobplane-Protocol-Version: 1`.
+    - Send JSON in UTF-8, at most 1 MB. Times are in UTC, as in `2026-12-18T07:00:00.012Z`.
+
+    **What the other side doesn't know**
+
+    A connector can be newer than its server, or years older. So both sides ignore fields they don't know. If the server meets a value it doesn't know, it leaves out as little as possible: one job or one event, never the whole request.
+  license:
+    name: Apache 2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: http://localhost:8080
+    description: A server on your own computer
+
+security:
+  - agentToken: []
+
+tags:
+  - name: Registration
+    description: Who you are, and which jobs you have
+  - name: Runs
+    description: What your jobs are doing
+
+paths:
+  /connect/v1/registrations:
+    post:
+      operationId: registerInstance
+      tags: [Registration]
+      summary: Register a running app and its jobs
+      description: |
+        Send this once the app has started, and again when the server asks for it.
+
+        Every running copy of an app is an instance with an `instanceId` of its own. Copies that name the same service share its jobs. If the same instance registers again, it gets the same `agentId`, and what it sends replaces what it sent before. A job that's no longer in the list stays in Jobplane, with its history.
+      parameters:
+        - $ref: '#/components/parameters/ProtocolVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Registration'
+            examples:
+              springApp:
+                summary: A Spring Boot app with three jobs
+                value:
+                  instanceId: 0193f2c4-8f0e-7c2a-9d1e-5b7a1c2e3f40
+                  connector:
+                    type: SPRING_STARTER
+                    version: 0.1.0
+                  service:
+                    name: billing-api
+                  instance:
+                    attributes:
+                      host.name: billing-api-7f9c-x2k4p
+                      service.version: 2.4.1
+                  jobs:
+                    - key: com.example.billing.InvoiceJob#closeDay
+                      displayName: InvoiceJob.closeDay
+                      sourceType: SPRING_SCHEDULED
+                      schedule:
+                        kind: CRON
+                        expression: 0 0 2 * * *
+                        dialect: SPRING
+                        timeZone: America/New_York
+                      untrackedReason: null
+                    - key: com.example.billing.OutboxRelay#sweep
+                      displayName: OutboxRelay.sweep
+                      sourceType: SPRING_SCHEDULED
+                      schedule:
+                        kind: FIXED_DELAY
+                        intervalMs: 5000
+                      untrackedReason: null
+                    - key: com.example.billing.LegacyExport#run
+                      displayName: LegacyExport.run
+                      sourceType: SPRING_SCHEDULED
+                      schedule:
+                        kind: FIXED_RATE
+                        intervalMs: 3600000
+                      untrackedReason: CLASS_CLOSED
+      responses:
+        '200':
+          description: The instance is registered. Look at `warnings`, because single jobs may have been left out.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationResult'
+              examples:
+                everythingStored:
+                  summary: Everything was stored
+                  value:
+                    agentId: 0193f2c4-9a11-7b40-8c2d-0f6e5d4c3b2a
+                    warnings: []
+                oneJobLeftOut:
+                  summary: One job was left out, and one has no schedule
+                  value:
+                    agentId: 0193f2c4-9a11-7b40-8c2d-0f6e5d4c3b2a
+                    warnings:
+                      - index: 1
+                        code: INVALID_JOB
+                        message: The display name is missing, so this job was left out.
+                      - index: 2
+                        code: UNKNOWN_SCHEDULE
+                        message: This server doesn't know the schedule kind SOLAR, so the job is shown without a schedule.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '503':
+          $ref: common.yaml#/components/responses/Unavailable
+        default:
+          $ref: common.yaml#/components/responses/OtherError
+
+  /connect/v1/event-batches:
+    post:
+      operationId: reportEvents
+      tags: [Runs]
+      summary: Report what has happened, several events at a time
+      description: |
+        **Number your batches** 1, 2, 3 and so on, and send the next one only when you're done with the last. You may skip a number, but never go back. So if you don't know whether a batch arrived, send exactly the same one again: the server stores it once.
+
+        **Each event is checked on its own.** The ones that aren't valid are listed in `rejected`, and the rest is stored. Sending a rejected event again can't help.
+      parameters:
+        - $ref: '#/components/parameters/ProtocolVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventBatch'
+            examples:
+              failedRun:
+                summary: One run has started and failed
+                value:
+                  batchSeq: 1842
+                  agentId: 0193f2c4-9a11-7b40-8c2d-0f6e5d4c3b2a
+                  events:
+                    - type: RUN_STARTED
+                      runId: 0193f2c5-1111-7000-8000-000000000001
+                      jobKey: com.example.billing.InvoiceJob#closeDay
+                      startedAt: 2026-12-18T07:00:00.012Z
+                    - type: RUN_FINISHED
+                      runId: 0193f2c5-1111-7000-8000-000000000001
+                      jobKey: com.example.billing.InvoiceJob#closeDay
+                      startedAt: 2026-12-18T07:00:00.012Z
+                      finishedAt: 2026-12-18T07:03:10.500Z
+                      durationMs: 190488
+                      status: FAILED
+                      error:
+                        type: org.springframework.dao.QueryTimeoutException
+                        message: statement timeout
+              successfulRun:
+                summary: A run that started earlier has succeeded
+                value:
+                  batchSeq: 1843
+                  agentId: 0193f2c4-9a11-7b40-8c2d-0f6e5d4c3b2a
+                  events:
+                    - type: RUN_FINISHED
+                      runId: 0193f2c5-2222-7000-8000-000000000002
+                      jobKey: com.example.billing.OutboxRelay#sweep
+                      startedAt: 2026-12-18T07:03:05.001Z
+                      finishedAt: 2026-12-18T07:03:05.043Z
+                      durationMs: 42
+                      status: SUCCEEDED
+      responses:
+        '202':
+          description: The batch is stored, except for the events in `rejected`. Go on with the next one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventBatchResult'
+              examples:
+                everythingStored:
+                  summary: Everything was stored
+                  value:
+                    accepted: 2
+                    rejected: []
+                    reRegister: false
+                unknownJob:
+                  summary: One event names a job that isn't registered
+                  value:
+                    accepted: 1
+                    rejected:
+                      - index: 1
+                        code: UNKNOWN_JOB
+                        message: This service has no job with the key com.example.billing.NewJob#run.
+                    reRegister: true
+                sentAgain:
+                  summary: The server had stored this batch before
+                  value:
+                    duplicate: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          description: >-
+            `AGENT_NOT_FOUND`: the environment of this token has no such instance. Nothing was stored. Register again, and then send the same events as a new batch with the new `agentId`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: common.yaml#/components/schemas/Problem
+              examples:
+                unknownInstance:
+                  summary: The server doesn't know this instance
+                  value:
+                    type: urn:jobplane:problem:agent-not-found
+                    title: Instance not found
+                    status: 404
+                    code: AGENT_NOT_FOUND
+                    detail: Register again.
+                    traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+        '409':
+          description: >-
+            `BATCH_OUT_OF_ORDER`: a batch with a higher number is already stored. Nothing was stored. Drop this one.
+          content:
+            application/problem+json:
+              schema:
+                $ref: common.yaml#/components/schemas/Problem
+              examples:
+                numberWentBack:
+                  summary: Batch 1842 after batch 1843
+                  value:
+                    type: urn:jobplane:problem:batch-out-of-order
+                    title: Batch out of order
+                    status: 409
+                    code: BATCH_OUT_OF_ORDER
+                    detail: Batch 1843 of this instance is already stored, so 1842 comes too late.
+                    traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          description: >-
+            `IDEMPOTENCY_KEY_REUSED`: this number was used before, for a batch with other content. Nothing was stored. Drop this one.
+          content:
+            application/problem+json:
+              schema:
+                $ref: common.yaml#/components/schemas/Problem
+              examples:
+                sameNumberOtherContent:
+                  summary: The number belongs to another batch
+                  value:
+                    type: urn:jobplane:problem:idempotency-key-reused
+                    title: Batch number used twice
+                    status: 422
+                    code: IDEMPOTENCY_KEY_REUSED
+                    detail: Batch 1842 of this instance had other content.
+                    traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+        '503':
+          $ref: common.yaml#/components/responses/Unavailable
+        default:
+          $ref: common.yaml#/components/responses/OtherError
+
+components:
+  securitySchemes:
+    agentToken:
+      type: http
+      scheme: bearer
+      description: A token for connectors. It's made for one environment, and can only report jobs and runs.
+
+  parameters:
+    ProtocolVersion:
+      name: Jobplane-Protocol-Version
+      in: header
+      required: true
+      description: The version of this API that you speak.
+      schema:
+        type: integer
+        enum: [1]
+
+  schemas:
+    Registration:
+      type: object
+      required: [instanceId, connector, service, instance, jobs]
+      properties:
+        instanceId:
+          type: string
+          format: uuid
+          description: A new UUID for every start of the app, so two running copies never share one.
+        connector:
+          type: object
+          required: [type, version]
+          description: The connector itself, not the app.
+          properties:
+            type:
+              type: string
+              pattern: '^[A-Z][A-Z0-9_]{0,31}$'
+              description: The connector's name. Whoever writes the connector chooses it.
+              examples:
+                - SPRING_STARTER
+            version:
+              type: string
+              minLength: 1
+              maxLength: 32
+              description: The connector's version.
+        service:
+          type: object
+          required: [name]
+          description: The app.
+          properties:
+            name:
+              type: string
+              minLength: 1
+              maxLength: 128
+              description: The app's name. All its copies send the same one.
+              examples:
+                - billing-api
+        instance:
+          type: object
+          required: [attributes]
+          description: This running copy of the app.
+          properties:
+            attributes:
+              type: object
+              required: [host.name]
+              maxProperties: 32
+              description: >-
+                Where it runs. The names are those of OpenTelemetry's resource attributes, and the values are texts.
+              properties:
+                host.name:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  description: The name of the computer, container or pod. It's shown next to every run.
+              additionalProperties:
+                type: string
+                maxLength: 256
+        jobs:
+          type: array
+          maxItems: 2000
+          description: All jobs of the app. The list is empty if it has none.
+          items:
+            $ref: '#/components/schemas/ReportedJob'
+
+    ReportedJob:
+      type: object
+      required: [key, displayName, sourceType, schedule]
+      properties:
+        key:
+          $ref: common.yaml#/components/schemas/JobKey
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: The name that people see.
+          examples:
+            - InvoiceJob.closeDay
+        sourceType:
+          $ref: common.yaml#/components/schemas/SourceType
+        schedule:
+          $ref: common.yaml#/components/schemas/Schedule
+        untrackedReason:
+          $ref: common.yaml#/components/schemas/UntrackedReason
+
+    RegistrationResult:
+      type: object
+      required: [agentId, warnings]
+      properties:
+        agentId:
+          type: string
+          format: uuid
+          description: The server's ID for this instance. Every batch of events names it.
+        warnings:
+          type: array
+          description: What the server couldn't use. Write it to the app's log, so someone can fix it.
+          items:
+            type: object
+            required: [index, code, message]
+            properties:
+              index:
+                type: integer
+                minimum: 0
+                description: The job's place in the list that you sent, counted from 0.
+              code:
+                type: string
+                description: |
+                  More codes can be added later.
+
+                  - `INVALID_JOB`: the job was left out, because a field is missing or wrong, or because its key was in the list before.
+                  - `UNKNOWN_SCHEDULE`: the job is stored, but without a schedule.
+              message:
+                type: string
+                description: What's wrong, for a person to read.
+
+    EventBatch:
+      type: object
+      required: [batchSeq, agentId, events]
+      properties:
+        batchSeq:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The number of this batch. Each instance counts for itself.
+        agentId:
+          type: string
+          format: uuid
+          description: What the registration returned.
+        events:
+          type: array
+          minItems: 1
+          maxItems: 500
+          description: What has happened, oldest first.
+          items:
+            $ref: '#/components/schemas/RunEvent'
+
+    RunEvent:
+      oneOf:
+        - $ref: '#/components/schemas/RunStarted'
+        - $ref: '#/components/schemas/RunFinished'
+      discriminator:
+        propertyName: type
+        mapping:
+          RUN_STARTED: '#/components/schemas/RunStarted'
+          RUN_FINISHED: '#/components/schemas/RunFinished'
+
+    RunStarted:
+      type: object
+      required: [type, runId, jobKey, startedAt]
+      properties:
+        type:
+          type: string
+          const: RUN_STARTED
+        runId:
+          $ref: '#/components/schemas/RunId'
+        jobKey:
+          $ref: common.yaml#/components/schemas/JobKey
+        startedAt:
+          $ref: '#/components/schemas/StartedAt'
+
+    RunFinished:
+      type: object
+      required: [type, runId, jobKey, startedAt, finishedAt, durationMs, status]
+      description: It repeats when the run started, so it's enough on its own if the other event got lost.
+      properties:
+        type:
+          type: string
+          const: RUN_FINISHED
+        runId:
+          $ref: '#/components/schemas/RunId'
+        jobKey:
+          $ref: common.yaml#/components/schemas/JobKey
+        startedAt:
+          $ref: '#/components/schemas/StartedAt'
+        finishedAt:
+          type: string
+          format: date-time
+          description: >-
+            When the run ended. It has to lie between 7 days ago and 5 minutes from now. Otherwise, the event is rejected as `TIMESTAMP_OUT_OF_RANGE`.
+        durationMs:
+          type: integer
+          format: int64
+          minimum: 0
+          description: >-
+            How long it took. Measure it with a clock that only goes forward, because `finishedAt` can be wrong if the computer's clock was set in between.
+        status:
+          type: string
+          enum: [SUCCEEDED, FAILED, INTERRUPTED]
+          description: |
+            - `SUCCEEDED`: it ended without an error.
+            - `FAILED`: the job itself failed.
+            - `INTERRUPTED`: the job was fine, but the app shut down.
+        error:
+          description: What went wrong. Leave it out if the run succeeded.
+          oneOf:
+            - $ref: common.yaml#/components/schemas/RunError
+            - type: 'null'
+
+    RunId:
+      type: string
+      format: uuid
+      description: A new UUID for every run. Version 7 is best, because these sort by time.
+
+    StartedAt:
+      type: string
+      format: date-time
+      description: >-
+        When the run started. In `RUN_STARTED`, it has to lie between 7 days ago and 5 minutes from now. Otherwise, the event is rejected as `TIMESTAMP_OUT_OF_RANGE`.
+
+    EventBatchResult:
+      type: object
+      description: If `duplicate` is `true`, the other fields are missing, because the server doesn't remember them.
+      properties:
+        duplicate:
+          type: boolean
+          default: false
+          description: Whether the server had stored this batch before. This time, nothing has changed.
+        accepted:
+          type: integer
+          minimum: 0
+          description: How many events were stored.
+        rejected:
+          type: array
+          description: The events that weren't stored.
+          items:
+            type: object
+            required: [index, code, message]
+            properties:
+              index:
+                type: integer
+                minimum: 0
+                description: The event's place in the batch, counted from 0.
+              code:
+                type: string
+                description: |
+                  More codes can be added later.
+
+                  - `INVALID_EVENT`: a field is missing, wrong or has a value that this server doesn't know, or the run belongs to another job.
+                  - `UNKNOWN_JOB`: the service has no job with this key.
+                  - `TIMESTAMP_OUT_OF_RANGE`: it happened too long ago, or in the future.
+              message:
+                type: string
+                description: What's wrong, for a person to read.
+        reRegister:
+          type: boolean
+          description: Whether you have to register again, because the server doesn't know one of your jobs.
+
+  responses:
+    BadRequest:
+      description: >-
+        The request as a whole isn't valid, or the server doesn't speak this version of the API. Nothing was stored. Sending the same request again can't help.
+      content:
+        application/problem+json:
+          schema:
+            $ref: common.yaml#/components/schemas/Problem
+          examples:
+            invalid:
+              summary: A field is missing
+              value:
+                type: urn:jobplane:problem:validation-failed
+                title: The request isn't valid
+                status: 400
+                code: VALIDATION_FAILED
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+                errors:
+                  - field: service.name
+                    message: is missing
+            otherVersion:
+              summary: The server doesn't speak this version
+              value:
+                type: urn:jobplane:problem:unsupported-protocol-version
+                title: Unsupported protocol version
+                status: 400
+                code: UNSUPPORTED_PROTOCOL_VERSION
+                detail: This server speaks version 1.
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+                supportedProtocolVersions: [1]
+
+    Unauthenticated:
+      description: The token is missing or not valid. Nothing was stored.
+      content:
+        application/problem+json:
+          schema:
+            $ref: common.yaml#/components/schemas/Problem
+          examples:
+            badToken:
+              summary: No valid token
+              value:
+                type: urn:jobplane:problem:unauthenticated
+                title: Not signed in
+                status: 401
+                code: UNAUTHENTICATED
+                detail: Send a valid token in the Authorization header.
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    TooLarge:
+      description: The body has more than 1 MB. Nothing was stored. Send less at once.
+      content:
+        application/problem+json:
+          schema:
+            $ref: common.yaml#/components/schemas/Problem
+          examples:
+            tooLarge:
+              summary: More than 1 MB
+              value:
+                type: urn:jobplane:problem:payload-too-large
+                title: Request too large
+                status: 413
+                code: PAYLOAD_TOO_LARGE
+                detail: A request can have at most 1 MB.
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
