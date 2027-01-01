@@ -11,10 +11,10 @@ Jobplane is built in 14 changes. After the last one, there's a first release. Ea
 | 5 | `send-alert-messages` | Alerts arrive in Slack, in Discord, by email or through a webhook |
 | 6 | `alert-on-missed-runs` | An alert when a job was due but didn't run |
 | 7 | `notice-crashed-apps` | Every running copy of an app, and an alert when all of them have gone silent |
-| 8 | `control-jobs` | Pause a job, run it now, or change its schedule |
+| 8 | `control-jobs` | Pause a job, or run it now |
 | 9 | `detect-double-runs` | An alert when two copies do the same work, and a warning before it happens |
 | 10 | `complete-run-history` | Job logs, charts and filters. Old data gets deleted |
-| 11 | `connect-quartz` | Quartz jobs |
+| 11 | `connect-quartz` | Quartz jobs, and changing the schedule of a job |
 | 12 | `connect-kubernetes` | Kubernetes CronJobs |
 | 13 | `connect-scripts` | Check-ins with `curl`, and scripts that use the API |
 | 14 | `prepare-first-release` | Container images, Helm charts, upgrades and load tests |
