@@ -318,7 +318,7 @@ sequenceDiagram
     A->>S: PUT /connect/v1/commands/{id}/result<br/>SUCCEEDED, runId
 ```
 
-Only one agent can claim the command, so only one instance runs the job. For a job with `concurrency = SINGLE_EXPECTED`, the server also refuses "run now" with `409 RUN_IN_PROGRESS` while any copy is running it (for a work group, while any job in the group is running), so a manual run never overlaps a scheduled one. The agent repeats the check locally when it receives the command, because a scheduled run may start in between.
+Only one agent can claim the command, so only one instance runs the job. For a job with `concurrency = SINGLE_EXPECTED`, the server also refuses "run now" with `409 RUN_IN_PROGRESS` while any copy is running it (for a work group, while any job in the group is running), so a manual run never overlaps a scheduled one. It also does so while another "run now" for it is waiting, so two people who click at the same moment start it only once. The agent repeats the check locally when it receives the command, because a scheduled run may start in between.
 
 The operator can also pin "run now" to one instance from the Instances tab. Only that instance can claim the command, and the run's record names it. Connectors offer this (`TARGETED_TRIGGER`) only where they can guarantee where the run executes: the Spring starter and non-clustered Quartz, but not clustered Quartz or Kubernetes, which pick the node or pod themselves.
 

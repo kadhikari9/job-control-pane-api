@@ -521,7 +521,7 @@ Every part of the connector, the module it lives in, and the thread it runs on.
 | `ScheduledJobInterceptor` | starter | Skips paused runs (`RUN_SKIPPED`), tracks the rest, rethrows the job's own exception. It's the last step before the job's method, so it's always inside a ShedLock lock | The job's thread |
 | `RunTraceId` | starter | Reads the run's trace ID, if the app has one: from the MDC, or from OpenTelemetry | The job's thread |
 | `SpringScheduledJobSource` | starter | Discovery, next fire time from Spring's `CronExpression`, pause, run now; `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` | Control loop |
-| `ManualTriggerExecutor` | starter | Run-now, through a wrapper that knows the command; queue of 10; refuses when the job is already running here, or when its lock is taken | One thread, created on the first run-now |
+| `ManualTriggerExecutor` | starter | Run-now, through a wrapper that knows the command; one at a time; refuses when the job is already running here, or when its lock is taken | One thread, created on the first run-now |
 | `QuartzJobSource`, `JobplaneQuartzListener` | starter | Quartz discovery, pause, run now, reschedule; job and misfire callbacks | Quartz threads, control loop |
 | `GuardDetector` | starter | ShedLock (with lock settings), clustered Quartz, declared guards. Quartz's `@DisallowConcurrentExecution` doesn't count, because it works only inside one copy | Startup |
 | `JobplaneLogbackAppender` | starter | Captures lines whose MDC carries the run ID | Job threads |
@@ -606,7 +606,7 @@ sequenceDiagram
     C->>P: poll (sinceSeq 42)
     P-->>C: TRIGGER closeDay<br/>(commandId)
     C->>SRC: trigger(closeDay,<br/>commandId)
-    SRC->>M: submit<br/>(queue of 10)
+    SRC->>M: start
     M->>J: invoke through its<br/>own proxy (MANUAL),<br/>even while paused
     M-->>C: runId once started
     C->>P: command result<br/>SUCCEEDED, runId
@@ -621,7 +621,7 @@ The connector starts two threads of its own, and a third only when the first run
 | App scheduler threads (Spring `TaskScheduler`, Quartz workers) | The application | Run jobs; the interceptor or Quartz listener records starts and finishes and hands events to the buffer | Make network calls or wait on Jobplane |
 | `jobplane-shipper` | Connector core, at startup | Drains the buffer, sends batches, uploads the log excerpts that the server asks for, retries with backoff | Touch job state |
 | `jobplane-control` | Connector core, at startup | Holds the long-poll, applies desired state, dispatches commands, reports results, registers again when the job list changes | Run job code itself |
-| `jobplane-manual-trigger` | Starter, on the first run-now command | Runs one manual run at a time (queue of 10) | Start a manual run while the same run-once job is running in this JVM |
+| `jobplane-manual-trigger` | Starter, on the first run-now command | Runs one manual run at a time; until it's done, this instance takes no other one | Start a manual run while the same run-once job is running in this JVM |
 
 #### Connection states
 
