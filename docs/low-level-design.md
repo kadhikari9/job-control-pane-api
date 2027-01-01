@@ -1105,7 +1105,7 @@ stateDiagram-v2
 | `LOST` | No outcome known: the instance stopped reporting mid-run (crash, out-of-memory kill, network loss), the report of the run's end was lost, or a check-in never finished | `INSTANCE_SILENT`, `NO_REPORT` |
 | `SKIPPED` | Never started: the job was paused (`PAUSED`), its previous run was still going (`OVERLAP`), or the scheduler missed its time (`MISFIRED`, which also raises `MISSED_RUN`). So far, skips are only counted, and none gets a row of its own ([§17](#17-open-items-for-the-specs)) | |
 
-A `RUN_FINISHED` that arrives before its `RUN_STARTED` creates the terminal row directly. A late `RUN_STARTED` never overwrites a terminal status. A late report on a `LOST` run replaces `LOST` with the real outcome. `FAILED_RUN` counts `FAILED` and `LOST` runs as failures; `INTERRUPTED` runs don't count, so deploys and cancels don't raise alerts.
+A `RUN_FINISHED` that arrives before its `RUN_STARTED` creates the terminal row directly. A late `RUN_STARTED` never overwrites a terminal status. A late report on a `LOST` run replaces `LOST` with the real outcome. `FAILED_RUN` counts `FAILED` and `LOST` runs as failures. An `INTERRUPTED` run is neither a failure nor a success, so a deploy or a cancel neither raises an alert nor closes one.
 
 ### 9.2 Command
 
@@ -1305,7 +1305,7 @@ Rollups count each run once: `NORMAL` runs through the run row's first terminal 
 
 - **A repeat changes nothing,** except which agent watches a run that's still going. The Kubernetes agent reports its Jobs again after a restart. Without this rule, an old failure could open its alert again, and an old start could close a `MISSED_RUN` that's real.
 - **Runs from before Jobplane knew the job** fill the history, but raise no alerts. Otherwise a new install would begin with alerts about last week. What counts is when the event happened, so a run that was already going at the install and fails afterwards does raise one.
-- **The `last_…` columns only move forward,** so a late report never hides a newer run.
+- **A late report doesn't count as the latest.** The `last_…` columns only move forward, and `FAILED_RUN` goes by the run that ended last. So a report about an earlier run neither hides a newer one, nor raises or clears anything.
 - **A run that started before the oldest day still kept** has no partition to go to, for example after running for more than 30 days (`retention.runs`). Its end gets no row, no totals and no log. It still ends the run in flight, updates the latest state, and the rules see it. If no such run is in flight, the event is ignored, because without a row the server can't tell a repeat from a new report. Each table is checked against its own retention.
 
 Run upsert:
@@ -1648,7 +1648,7 @@ if the run has no agent (a check-in) and age > (effectiveMax != null ? max(10 * 
 
 It locks the job before it touches the run, because a run report does the same. The other way round, the two could block each other ([§10.14](#1014-lock-order-and-deadlocks)).
 
-`RecoveryRule` clears `OVERRUN` when the run finishes or is ended. Runs that an agent executes itself end as soon as that agent goes silent or signs off ([§10.7](#107-agent-liveness-and-silent-services)), not after a time limit, so a crash shows up within about 90 s.
+`OVERRUN` is cleared when no run of the job is over the limit any more, because two copies can each have one that takes too long. `RecoveryRule` does it when the last of them has ended. `OverrunScanner` does it when someone has raised the limit, so it also looks at the jobs that have this finding. Runs that an agent executes itself end as soon as that agent goes silent or signs off ([§10.7](#107-agent-liveness-and-silent-services)), not after a time limit, so a crash shows up within about 90 s.
 
 `endRun(run, status, reason)` is how the server ends a run that didn't report its own end. It's the `RunCloser` interface: the scanners in `detection` call it, and `RunEndService` in `ingest` does the work, because `ingest` owns the run tables ([§3](#3-server-package-structure)). It runs in the caller's transaction, after the caller has locked the run's job. If the in-flight row is already gone, the run has reported its own end, and nothing happens. Otherwise: delete the in-flight row; upsert the run row (always kept, `kept_because = FAILURE`, and `log_wanted = false`, because a log can only come with a late report, which decides again); add it to the minute summary (`lost` or `interrupted`); update the instance's last run and counters in `agent_job_state`; update `job_activity`; call `detection.onRunFinished` so `FAILED_RUN` counts a lost run and `OVERRUN` clears. Here too, a run that started before the oldest day still kept gets no row and no totals ([§10.1](#101-event-batch-ingest)).
 
