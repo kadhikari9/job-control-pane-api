@@ -343,6 +343,8 @@ CREATE TABLE job (
     desired_paused             boolean       NOT NULL,
     desired_schedule_override  varchar(128),
     desired_state_seq          bigint        NOT NULL,  -- 0 until someone changes the job in Jobplane, see §10.8
+    desired_state_changed_by   varchar(256),            -- who did that last, so that people know whom to ask
+    desired_state_changed_at   timestamptz,
     frequency_class            varchar(8)    NOT NULL CHECK (frequency_class IN ('HIGH', 'NORMAL')),
     status                     varchar(16)   NOT NULL CHECK (status IN ('ACTIVE', 'STALE', 'REMOVED')),  -- see §9.6
     first_seen_at              timestamptz   NOT NULL,
@@ -978,7 +980,7 @@ public record LastRun(UUID runId, RunStatus status, @Nullable EndReason endReaso
 public record DesiredStateRequest(@NotNull Boolean paused, @Size(max = 128) @Nullable String scheduleOverride) { }
 
 public record DesiredStateResponse(UUID jobId, boolean paused, @Nullable String scheduleOverride, long seq,
-        Convergence convergence) {
+        @Nullable String changedBy, @Nullable Instant changedAt, Convergence convergence) {
     public record Convergence(int instances, int applied, List<InstanceState> notApplied) { }
     public record InstanceState(UUID agentId, String host, @Nullable Long appliedSeq, @Nullable String reason) { }
 }
@@ -1732,6 +1734,7 @@ The response's `stateSeq` is the highest number in this result, or the `sinceSeq
 SELECT pg_advisory_xact_lock(7301002);
 UPDATE job
 SET desired_paused = :paused, desired_schedule_override = :scheduleOverride,
+    desired_state_changed_by = :changedBy, desired_state_changed_at = :now,
     desired_state_seq = nextval('desired_state_seq'), version = version + 1
 WHERE id = :jobId AND desired_state_seq = :expectedSeq;   -- the number the client sent in If-Match
 ```
