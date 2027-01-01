@@ -1562,12 +1562,16 @@ if T empty:
     next_check_at = the earlier of reported and calc.nextExpectedAfter(lookback), + grace
     return NoChange
 accounted = lastScheduledActivityAt >= calc.countsFrom(T) - min(grace, 60 s)
+nobodyWasThere = T is before the earliest registered_at of the job's live agents
+comesAgainSoon = calc.nextExpectedAfter(T) <= T + 1 h
 lastExpectedCheckedAt = T
 next_check_at = calc.nextExpectedAfter(T) + grace
-return accounted ? NoChange : Raise(MISSED_RUN, expectedAt = T)
+return accounted or (nobodyWasThere and comesAgainSoon) ? NoChange : Raise(MISSED_RUN, expectedAt = T)
 ```
 
 `calc` works with the schedule that's in force: the override that a live instance last reported (`actual_schedule`), or otherwise the job's own. If the job is never due again, as with 30 February, `next_check_at` is a day from now.
+
+**If the app was down when a job was due,** that run counts as missed only if the next one comes more than an hour later. Without the exception, every deploy could raise alerts about jobs that run every few minutes. Without the rule, nobody would learn that last night's backup didn't run: the alert about the silent app closes as soon as the app is back.
 
 After Jobplane itself has been down, the checks first wait for connectors to send what they buffered ([§10.4](#104-evaluator-loop)). Then only the most recent expected start is checked, so an outage of Jobplane doesn't cause a burst of alerts.
 
@@ -1588,7 +1592,6 @@ Counting from the registration as well gives an app that has just restarted time
 **Where the checks start.** Runs that were due before the checks start never count as missed. They start when a job is first reported. They start anew, with `last_expected_checked_at` = now and `next_check_at` = now + grace, when:
 
 - a removed job comes back,
-- a silent group of instances is back ([§10.7](#107-agent-liveness-and-silent-services)),
 - a pause ends, or the job's runs can be seen again,
 - the job gets another schedule, whether someone changed it in the app, in Git or in Jobplane.
 
@@ -1678,7 +1681,7 @@ The update runs in `catalog`, which owns the `agent` table, and returns the newl
 - **Pinned commands** for an instance that's no longer active expire in `control`'s own sweep ([§10.9](#109-command-claim-and-expiry)).
 - **Gone:** an agent becomes `GONE` at once when it signs off, or after 24 hours of silence ([§9.5](#95-instance)). Gone agents (and their `agent_job_state` and `ingest_batch` rows) are deleted after `retention.gone-agents` (7 days); run rows keep their `agent_id` and `host`, so history still names the instance.
 - **Silent service:** a service can have two groups of instances, which fail independently: the copies of its app, which run their jobs themselves, and the instances that watch jobs from outside (`runsElsewhere`), such as the Kubernetes agents for its CronJobs. Each group answers for the jobs it reports (`reported_by`). It's silent when none of its instances is `ACTIVE`, the latest sign-off among them is more than 2 minutes old, and at least one of its jobs hasn't been removed ([§9.6](#96-job)). Check-in jobs belong to neither. The scanner then sets `app_silent_since` or `watchers_silent_since` in `service_activity`, and raises `SERVICE_SILENT`, in a transaction of its own. A service has one such alert at most, and its text says which group is silent.
-- **Recovery:** a silent instance becomes `ACTIVE` only by registering again ([§10.12](#1012-registering-again-outages-and-restores)). If its group was silent, `AgentSignalHandler.onAgentRegistered` ends that silence, and sets `last_expected_checked_at = now` and `next_check_at = now + grace` for the group's jobs, or 5 minutes from now if that's earlier. So the gap doesn't raise stale missed-run alerts. The finding clears when neither group is silent any more.
+- **Recovery:** a silent instance becomes `ACTIVE` only by registering again ([§10.12](#1012-registering-again-outages-and-restores)). If its group was silent, `AgentSignalHandler.onAgentRegistered` ends that silence, and sets `next_check_at = now + grace` for the group's jobs, or 5 minutes from now if that's earlier. That check looks at the time when the group was silent, too: a run that was due then counts as missed if the next one comes more than an hour later ([§10.5](#105-missed-runs)). The finding clears when neither group is silent any more.
 - **Two clusters:** if a service has CronJobs in two clusters of one environment, both Kubernetes agents belong to one group. When only one of them is down, its CronJobs raise `MISSED_RUN` instead of one `SERVICE_SILENT`. An environment for each cluster avoids that.
 - **Heartbeat writes:** polls update `last_seen_at` at most once every 15 s per agent.
 
@@ -2033,7 +2036,7 @@ Two settings matter here:
 | `401`, `403` | Keeps the batch and tries again every 5 minutes, because the token was refused | The same |
 | `404` | Keeps the events, waits until the instance has registered again, and sends them as a new batch with the new agent ID | Registers again |
 
-- **Waiting:** the wait between two tries grows from 1 s to 60 s with full jitter, and is never shorter than the server's `Retry-After`.
+- **Waiting:** the wait between two tries grows from 1 s to 60 s with full jitter, and is never shorter than the server's `Retry-After`. For a poll, it grows to 15 s at most. Otherwise, a network that's gone for half a minute could make the instance look silent: a poll that was open at that moment began up to 30 s earlier, and the 90 s count from there.
 - **Dropping a batch:** the connector logs one error with the server's answer and its trace ID, and counts the events in `jobplane.connector.events.dropped` (`batch_dropped`). Then it registers again. Runs whose end was in that batch are no longer in `openRuns`, so the server ends them as `LOST` (`NO_REPORT`). Otherwise they would look like they're still running until the app restarts, which blocks "run now" and hides missed runs. The Kubernetes agent leaves this step out, because it would only report the same runs again and fail on them again.
 - **Events the server turns down:** a `202` can list single events in `rejected`, for example because the host's clock is wrong ([§6](#6-connector-protocol-contract)). Sending them again can't help either. They count as dropped too (`turned_down`), and the connector logs a warning with the server's reason, at most once a minute. If one of them was the end of a run, it registers again, just as after a dropped batch.
 
@@ -2563,9 +2566,9 @@ End-to-end business flows:
 | A job the connector can't see into | The app starts, and the job in a `final` class runs as it does without Jobplane. Its page says why its runs can't be seen | It doesn't run: no `MISSED_RUN`, because nobody can tell. Once the class is open, the next missing run raises one |
 | Run now | Exactly one run on one of two instances | Agent dies after claim: command becomes `UNKNOWN` |
 | Run now on a chosen instance | The run executes on the chosen pod and its run row names that instance | Chosen pod silent: `409 INSTANCE_NOT_AVAILABLE`; clustered Quartz: `TARGETED_TRIGGER` not offered |
-| Instance crashes mid-run | Pod killed mid-run: the run becomes `LOST` (`INSTANCE_SILENT`) within about 90 s, counts toward `FAILED_RUN`, and shows on that instance | Network blip shorter than 90 s: the run stays `RUNNING` and finishes normally |
+| Instance crashes mid-run | Pod killed mid-run: the run becomes `LOST` (`INSTANCE_SILENT`) within about 90 s, counts toward `FAILED_RUN`, and shows on that instance | The network is gone for 30 s: the run stays `RUNNING` and finishes normally |
 | Graceful shutdown mid-run | The run becomes `INTERRUPTED` (`SHUTDOWN`), the instance goes straight to `GONE`, and there's no alert | Late report on a `LOST` run: status replaced, summary counts moved, not doubled |
-| A service's only instance restarts | Back after 60 s: no alert, not even for a job that runs every 5 s, and a waiting "run now" goes to the new instance | Not back after 2 minutes: one `SERVICE_SILENT` and no `MISSED_RUN`. A cron run that was due in the gap: `MISSED_RUN`, because nothing ran it |
+| A service's only instance restarts | Back after 60 s: no alert, not even for a job that runs every 5 s, and a waiting "run now" goes to the new instance | Not back after 2 minutes: one `SERVICE_SILENT` and no `MISSED_RUN`. A nightly run that was due in the gap: `MISSED_RUN`, because nothing ran it. One that comes every 10 minutes: no alert |
 | Instances view | Three instances listed with what each is running, its last outcome and its counts | Gone instance older than 7 days no longer listed; its runs still name it |
 | Duplicate run | Two instances without a guard raise one `DUPLICATE_RUN`: for a cron job at once, for a job that runs every 10 s after about 5 minutes | `concurrency = ALLOWED`: no alert. Neither for two instances that take turns with a lock, even if the job runs every minute |
 | Double-run risk | Two instances of a nightly job without a lock raise `DUPLICATE_RISK` about 5 minutes after they start. So do two with Quartz's `@DisallowConcurrentExecution` and its in-memory store | ShedLock or clustered Quartz detected: no warning. A rolling deploy of an app with one copy: none either |
@@ -2575,7 +2578,7 @@ End-to-end business flows:
 | Check-in API | `curl` start and finish; a daily job that doesn't check in the next day raises `MISSED_RUN`. When the clocks go back, a script that runs only once raises nothing | Finish retried without `runId`: counted twice (documented) |
 | A connector for another platform | A small client that was written only from `connector-api.yaml` registers as `PYTHON_APSCHEDULER`: its jobs show up under that name, its runs are recorded, and it gets a pause and a run now | It stops answering: its run becomes `LOST`. If it registered with `runsElsewhere`, the run stays in flight |
 | A job disappears | A job that a release no longer has still raises `MISSED_RUN` when it's due. Removing it closes the alert and keeps its history | Removing a job that a live instance still has: `409 JOB_IN_USE`. An app that keeps adding and deleting jobs: a missed run of another job is still found |
-| Silent service | One `SERVICE_SILENT`, no missed-run storm | Rolling deploy within 2 minutes: no alert |
+| Silent service | One `SERVICE_SILENT`, no missed-run storm. Once the app is back, a `MISSED_RUN` for the nightly job that was due in the meantime, and none for those that run every few minutes | Rolling deploy within 2 minutes: no alert |
 | Only one group silent | The Kubernetes agent is down while the app runs: one `SERVICE_SILENT`, no `MISSED_RUN` for CronJobs, and the app's own jobs are still checked | All copies of the app are gone while the Kubernetes agent runs: one `SERVICE_SILENT`, and the CronJobs are still checked |
 | Server outage | Down for 5 minutes with a job in progress: no alerts, and the run finishes normally. Down for a day: no job becomes `STALE` | An instance that crashed during the outage: its run becomes `LOST` once the 90 s wait is over |
 | Database stops answering | A small TCP proxy between server and database stops forwarding during a save: `503` after about 9 s, and once it forwards again, the same batch is stored once. In between, readiness answers `503` and liveness `200` | The wake-up connection dies the same way: noticed within 20 s, and a pause made in between still arrives. A lock that stays busy: `503` after three tries, and nothing is dropped |
