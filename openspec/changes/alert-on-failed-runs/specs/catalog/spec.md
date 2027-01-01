@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Change the settings of a job
-An operator SHALL be able to say who a job belongs to, and how long a run of it may take. A change SHALL touch only what the request names. Both settings belong to Jobplane, so an app MUST NOT overwrite them when it registers again.
+An operator SHALL be able to say who a job belongs to, and how long a run of it may take. A change SHALL touch only what the request names. What people have set belongs to Jobplane, so an app MUST NOT overwrite it when it registers again.
 
 #### Scenario: A longest time
 - **WHEN** an operator says that a run of a job may take 30 minutes
