@@ -1,0 +1,43 @@
+schema: spec-driven
+
+context: |
+  Jobplane shows and controls the scheduled jobs of other apps. It never runs a job itself.
+
+  Where things are:
+  - docs/architecture.md and docs/low-level-design.md describe the finished product. A change builds one part of it, so its specs say what is true after this change, not what comes later.
+  - contracts/openapi/ is the source of truth for both APIs. Nothing gets into a contract before a change needs it.
+  - docs/adr/ says why something was decided.
+
+  What always holds:
+  - The repository is public. No names of companies, customers or private projects, and no secrets, not even in examples.
+  - A connector must never stop, slow down or change the app that it runs in.
+  - Connector modules stay on Java 11 and Spring Boot 2.7 to 4, without libraries of their own. The server runs on Java 25.
+  - PostgreSQL is the only infrastructure.
+  - Write plain English in short sentences.
+
+rules:
+  proposal:
+    - Say what is left out, and what that means for people until it comes.
+    - Use one capability per module, with the module's name from docs/low-level-design.md, sections 2 and 3.
+  specs:
+    - Cover the normal case and at least the most likely failure of every behaviour.
+    - Name no classes, libraries or tables. Operations, fields and codes from contracts/openapi/ are fine.
+    - Leave field lists to the contract. Name a limit only where a scenario tests it.
+  design:
+    - Link to the section of the design documents that counts, and don't copy it. Describe what this change does differently, and why.
+    - If the design documents turn out to be wrong, correct them in the same change.
+  tasks:
+    - One group is one pull request with fewer than 20 files.
+    - Each group starts with the tests for its scenarios. Whoever writes the code doesn't change them.
+    - Every task says how to see that it works.
+
+operations:
+  apply:
+    guidance:
+      - Work on one group of tasks at a time, and stop after it, so a person can review and merge it.
+      - If a test from the specs looks wrong, say so and stop. Don't change it on your own.
+      - Show the output of the commands that prove a task is done.
+  archive:
+    guidance:
+      - Check first that docs/ and contracts/openapi/ match what was built.
+      - The change's folder moves one level down. So give every relative link in it one more ../ afterwards.
