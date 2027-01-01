@@ -1,6 +1,6 @@
 # Jobplane: System Architecture
 
-> **Runtime, deployment, network, security, data and operational architecture for Jobplane, the open-source control plane for scheduled jobs. This document realises the logical design in the [high-level design](02-high-level-design.md) as a concrete, deployable system, down to every component.**
+> **Runtime, deployment, network, security, data and operational architecture for Jobplane, the open-source control plane for scheduled jobs. This document realises the logical design in the [high-level design](architecture.md) as a concrete, deployable system, down to every component.**
 
 | Field | Value |
 |---|---|
@@ -10,8 +10,8 @@
 | Date | 2026-12-18 |
 | Audience | Architects, platform and DevOps engineers, engineering leads, security reviewers, contributors |
 | Stack | Server: Java 25, Spring Boot 4.2, Spring Modulith, React + TypeScript. Connectors: Java 11+, Spring Boot 2.7 to 4. Data: PostgreSQL 16+. Runtime: Kubernetes 1.30+ (or Docker Compose for trials) |
-| Derived from | [Idea one-pager](../job-control-plane.md), [high-level design](02-high-level-design.md), [low-level design](03-low-level-design.md) |
-| Companion docs | [Decision records ADR-001 to ADR-015](../decisions/) |
+| Derived from | [Idea one-pager](one-pager.md), [high-level design](architecture.md), [low-level design](low-level-design.md) |
+| Companion docs | [Decision records ADR-001 to ADR-016](adr/) |
 
 ---
 
@@ -57,16 +57,16 @@ Seven requirements shape the infrastructure more than any others:
 | Requirement | Infrastructure consequence |
 |---|---|
 | A connector must never hurt the application it lives in | Connectors open outbound HTTPS only, buffer in bounded memory, never block a job thread and fail open; no inbound ports, no third-party runtime dependencies |
-| One person can install and run Jobplane | PostgreSQL is the only infrastructure dependency ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)); one server image; Helm chart and Docker Compose |
-| A control plane can stop or start production work | Three separate credential planes, environment-scoped agent tokens, control limited to existing jobs ([ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md)), namespace-scoped Kubernetes permissions, full audit |
-| Connectors run behind NAT and firewalls in many networks | Pull-based protocol: connectors long-poll one HTTPS endpoint (`/connect/v1`) for instructions ([ADR-006](../decisions/ADR-006-long-poll-with-postgres-notify.md)) |
+| One person can install and run Jobplane | PostgreSQL is the only infrastructure dependency ([ADR-002](adr/ADR-002-postgresql-only-infrastructure.md)); one server image; Helm chart and Docker Compose |
+| A control plane can stop or start production work | Three separate credential planes, environment-scoped agent tokens, control limited to existing jobs ([ADR-011](adr/ADR-011-control-limited-to-defined-jobs.md)), namespace-scoped Kubernetes permissions, full audit |
+| Connectors run behind NAT and firewalls in many networks | Pull-based protocol: connectors long-poll one HTTPS endpoint (`/connect/v1`) for instructions ([ADR-006](adr/ADR-006-long-poll-with-postgres-notify.md)) |
 | Missed-run alerts within grace + 15 s, with several server replicas | Replicas share work through PostgreSQL (`SKIP LOCKED`, advisory locks) and wake each other with `LISTEN/NOTIFY`; no leader election |
-| Jobs that run every few seconds (about 17,000 runs a day each) | Server-side sampling, time-partitioned tables, hot state kept apart from definitions ([ADR-004](../decisions/ADR-004-thin-connectors-server-side-sampling.md)) |
-| Legacy applications on Java 11 and Spring Boot 2.7 | Connector libraries on a separate Java 11 baseline; server on Java 25 ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)) |
+| Jobs that run every few seconds (about 17,000 runs a day each) | Server-side sampling, time-partitioned tables, hot state kept apart from definitions ([ADR-004](adr/ADR-004-thin-connectors-server-side-sampling.md)) |
+| Legacy applications on Java 11 and Spring Boot 2.7 | Connector libraries on a separate Java 11 baseline; server on Java 25 ([ADR-013](adr/ADR-013-connector-compatibility-java11.md)) |
 
 ### 1.4 Goals and quality attributes
 
-**Goals (first release):** discover scheduled jobs automatically (Spring `@Scheduled`, Quartz, Kubernetes CronJobs) and accept any language through a check-in API; detect missed, failed, overrunning and double runs, double-run risk and lock settings that can't prevent double runs ([ADR-012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md)); show every instance running each job and tell errors from crashes and interruptions; pause, resume, run now and reschedule without code changes. **Non-goals:** scheduling or running jobs ([ADR-001](../decisions/ADR-001-control-plane-not-scheduler.md)), job workflows, SDKs for every language at launch, multi-tenant SaaS ([ADR-009](../decisions/ADR-009-single-tenant-per-install.md)).
+**Goals (first release):** discover scheduled jobs automatically (Spring `@Scheduled`, Quartz, Kubernetes CronJobs) and accept any language through a check-in API; detect missed, failed, overrunning and double runs, double-run risk and lock settings that can't prevent double runs ([ADR-012](adr/ADR-012-detect-double-runs-app-owns-locking.md)); show every instance running each job and tell errors from crashes and interruptions; pause, resume, run now and reschedule without code changes. **Non-goals:** scheduling or running jobs ([ADR-001](adr/ADR-001-control-plane-not-scheduler.md)), job workflows, SDKs for every language at launch, multi-tenant SaaS ([ADR-009](adr/ADR-009-single-tenant-per-install.md)).
 
 | Rank | Quality attribute | Main tactics |
 |---|---|---|
@@ -214,7 +214,7 @@ flowchart LR
 
 Read it left to right, like §2: callers on the left, the two containers you run in the middle, outside services on the right. §4 opens up each container.
 
-**Why one application, not microservices.** One person must be able to install and run Jobplane, so the backend is a single deployable with strict internal modules, a "modular monolith" ([ADR-003](../decisions/ADR-003-modular-monolith-server.md)). Spring Modulith checks the module boundaries on every build, so the code stays as cleanly separated as microservices without the cost of running a distributed system. If run reports ever outgrow one application, the `ingest` module is the first to split out.
+**Why one application, not microservices.** One person must be able to install and run Jobplane, so the backend is a single deployable with strict internal modules, a "modular monolith" ([ADR-003](adr/ADR-003-modular-monolith-server.md)). Spring Modulith checks the module boundaries on every build, so the code stays as cleanly separated as microservices without the cost of running a distributed system. If run reports ever outgrow one application, the `ingest` module is the first to split out.
 
 **The containers**
 
@@ -269,7 +269,7 @@ Everything reaches the server through a load balancer that handles TLS, a WAF an
 
 **Key points**
 
-- **Boundaries are checked on every build.** Each box below is a Spring Modulith module, and `ApplicationModules.verify()` fails the build on a cycle or on access to another module's internals. Package root: `io.jobplane.server`; layout in [LLD §3](03-low-level-design.md#3-server-package-structure).
+- **Boundaries are checked on every build.** Each box below is a Spring Modulith module, and `ApplicationModules.verify()` fails the build on a cycle or on access to another module's internals. Package root: `io.jobplane.server`; layout in [LLD §3](low-level-design.md#3-server-package-structure).
 - **Direct calls for what must happen now, events for the rest.** Storing a run report and checking it for failures and double runs happen in one transaction; alerts and notifications follow as stored events.
 - **Each module writes only its own tables**, except three shared ones, in which every column has exactly one writer ([§7.4](#74-ownership-and-shared-hot-tables)).
 - **Every server copy runs the same background work**, and PostgreSQL makes sure each piece is done once.
@@ -334,17 +334,17 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 
 | Component | Responsibilities | Key classes | Primary tables | Spec |
 |---|---|---|---|---|
-| `access` | Three filter chains (connectors; UI and API; everything else, where only health checks and metrics are allowed); OIDC login as backend-for-frontend with sessions in PostgreSQL; a limit on how long a sign-in lasts, and ending sign-ins; JWT resource server with an audience check; agent tokens (issue, hash, verify, revoke); role bindings; per-environment permission checks, and a check at startup that no endpoint lacks one | `SecurityConfig`, `SessionMaxAgeFilter`, `SignOutService`, `IdentityProviderClient`, `AgentTokenAuthenticationFilter`, `AgentTokenCodec`, `AgentPrincipal`, `CallerSubjects`, `RoleBindingService`, `JobplanePermissionEvaluator`, `EndpointPermissionCheck` | `agent_token`, `role_binding`, Spring Session tables | [LLD §12](03-low-level-design.md#12-security-implementation) |
-| `catalog` | Environments, services, instances, jobs; reconciles each registration; job settings; marks jobs `STALE`, and `REMOVED` on request | `CatalogService`, `DiscoveryReconciler` | `environment`, `service`, `agent`, `agent_service`, `job` | [HLD §6.1](02-high-level-design.md#61-registration-and-discovery), [LLD §9.6](03-low-level-design.md#96-job) |
-| `ingest` | Registrations, event batches, check-ins, run logs; claims each batch once; sampling; writes in-flight runs, runs, summaries, hot state, per-instance counters; second redaction pass | `EventBatchService`, `CheckInService`, `SamplingPolicy`, `RedactionService`, `InstanceAccumulator` | `ingest_batch`, `run_in_flight`, `run`, `run_log`, `run_rollup_minute` | [LLD §10.1](03-low-level-design.md#101-event-batch-ingest) |
-| `control` | Desired state with one global sequence; commands with idempotency keys, `RUN_IN_PROGRESS` check and pinned instances; long-poll; cross-replica wake-ups; lease and expiry sweep | `DesiredStateService`, `CommandService`, `InstructionService`, `LongPollRegistry`, `ControlNotifier`, `ControlNotificationListener` | `command`, `job` desired-state columns | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify) |
-| `detection` | Evaluator; time-driven rules (missed run, double-run risk, lock settings); event-driven rules (failure, double run, recovery); overrun and liveness scanners; change-only finding events | `JobEvaluator`, `MissedRunRule`, `DuplicateRiskRule`, `GuardSettingsRule`, `FailureRule`, `DuplicateRunRule`, `RecoveryRule`, `OverrunScanner`, `AgentLivenessScanner`, `FindingTransitionService` | `service_activity` | [HLD §7](02-high-level-design.md#7-detection-rules) |
-| `alerting` | Alert lifecycle; one active alert per job and type; acknowledge and resolve with `If-Match` | `AlertService` | `alert` | [LLD §9.3](03-low-level-design.md#93-alert) |
-| `notification` | Channels and routes; stores each message, then sends it (*Transactional Outbox*), with timeouts, retries for 24 hours and a circuit breaker per channel; SSRF guard; encrypted settings, with keys that can be changed; signed webhooks | `NotificationDispatcher`, `DeliverySender`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher`, `ChannelKeyRotation` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§12.6](03-low-level-design.md#126-outbound-calls) |
-| `history` | Read side: lists of services and jobs with their health, run history by instance, logs, time series, Instances tab | Query services | Reads only | [HLD §12](02-high-level-design.md#12-user-interface) |
-| `audit` | Append-only audit trail from the domain events of every module in which people can change something | `AuditEventListener` | `audit_event` | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
-| `maintenance` | Creates missing partitions and drops expired ones; retention; hourly check for stale jobs; minute-to-hour downsampling; learned p95; purges; tries internal events again that weren't handled | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner`, `EventRepublisher` | `run_rollup_hour` | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§10.17](03-low-level-design.md#1017-internal-events-that-arent-handled) |
-| `shared` | RFC 9457 errors, pagination, ETags, `Clock`, schedule calculators, `Uuid7`, tracing helpers, the event for changed settings, the lock order for saves, the database's time limits | `GlobalExceptionHandler`, `ScheduleCalculatorFactory`, `ConfigurationChanged`, `JobLocks`, `DatabaseLimits` | — | [LLD §8](03-low-level-design.md#8-error-handling), [§10.5](03-low-level-design.md#105-missed-runs), [§10.15](03-low-level-design.md#1015-database-time-limits) |
+| `access` | Three filter chains (connectors; UI and API; everything else, where only health checks and metrics are allowed); OIDC login as backend-for-frontend with sessions in PostgreSQL; a limit on how long a sign-in lasts, and ending sign-ins; JWT resource server with an audience check; agent tokens (issue, hash, verify, revoke); role bindings; per-environment permission checks, and a check at startup that no endpoint lacks one | `SecurityConfig`, `SessionMaxAgeFilter`, `SignOutService`, `IdentityProviderClient`, `AgentTokenAuthenticationFilter`, `AgentTokenCodec`, `AgentPrincipal`, `CallerSubjects`, `RoleBindingService`, `JobplanePermissionEvaluator`, `EndpointPermissionCheck` | `agent_token`, `role_binding`, Spring Session tables | [LLD §12](low-level-design.md#12-security-implementation) |
+| `catalog` | Environments, services, instances, jobs; reconciles each registration; job settings; marks jobs `STALE`, and `REMOVED` on request | `CatalogService`, `DiscoveryReconciler` | `environment`, `service`, `agent`, `agent_service`, `job` | [HLD §6.1](architecture.md#61-registration-and-discovery), [LLD §9.6](low-level-design.md#96-job) |
+| `ingest` | Registrations, event batches, check-ins, run logs; claims each batch once; sampling; writes in-flight runs, runs, summaries, hot state, per-instance counters; second redaction pass | `EventBatchService`, `CheckInService`, `SamplingPolicy`, `RedactionService`, `InstanceAccumulator` | `ingest_batch`, `run_in_flight`, `run`, `run_log`, `run_rollup_minute` | [LLD §10.1](low-level-design.md#101-event-batch-ingest) |
+| `control` | Desired state with one global sequence; commands with idempotency keys, `RUN_IN_PROGRESS` check and pinned instances; long-poll; cross-replica wake-ups; lease and expiry sweep | `DesiredStateService`, `CommandService`, `InstructionService`, `LongPollRegistry`, `ControlNotifier`, `ControlNotificationListener` | `command`, `job` desired-state columns | [LLD §10.8](low-level-design.md#108-long-poll-and-listennotify) |
+| `detection` | Evaluator; time-driven rules (missed run, double-run risk, lock settings); event-driven rules (failure, double run, recovery); overrun and liveness scanners; change-only finding events | `JobEvaluator`, `MissedRunRule`, `DuplicateRiskRule`, `GuardSettingsRule`, `FailureRule`, `DuplicateRunRule`, `RecoveryRule`, `OverrunScanner`, `AgentLivenessScanner`, `FindingTransitionService` | `service_activity` | [HLD §7](architecture.md#7-detection-rules) |
+| `alerting` | Alert lifecycle; one active alert per job and type; acknowledge and resolve with `If-Match` | `AlertService` | `alert` | [LLD §9.3](low-level-design.md#93-alert) |
+| `notification` | Channels and routes; stores each message, then sends it (*Transactional Outbox*), with timeouts, retries for 24 hours and a circuit breaker per channel; SSRF guard; encrypted settings, with keys that can be changed; signed webhooks | `NotificationDispatcher`, `DeliverySender`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher`, `ChannelKeyRotation` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §10.16](low-level-design.md#1016-sending-notifications), [§12.6](low-level-design.md#126-outbound-calls) |
+| `history` | Read side: lists of services and jobs with their health, run history by instance, logs, time series, Instances tab | Query services | Reads only | [HLD §12](architecture.md#12-user-interface) |
+| `audit` | Append-only audit trail from the domain events of every module in which people can change something | `AuditEventListener` | `audit_event` | [LLD §10.13](low-level-design.md#1013-audit-trail) |
+| `maintenance` | Creates missing partitions and drops expired ones; retention; hourly check for stale jobs; minute-to-hour downsampling; learned p95; purges; tries internal events again that weren't handled | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner`, `EventRepublisher` | `run_rollup_hour` | [LLD §10.11](low-level-design.md#1011-partitions-retention-and-downsampling), [§10.17](low-level-design.md#1017-internal-events-that-arent-handled) |
+| `shared` | RFC 9457 errors, pagination, ETags, `Clock`, schedule calculators, `Uuid7`, tracing helpers, the event for changed settings, the lock order for saves, the database's time limits | `GlobalExceptionHandler`, `ScheduleCalculatorFactory`, `ConfigurationChanged`, `JobLocks`, `DatabaseLimits` | — | [LLD §8](low-level-design.md#8-error-handling), [§10.5](low-level-design.md#105-missed-runs), [§10.15](low-level-design.md#1015-database-time-limits) |
 
 </details>
 
@@ -423,7 +423,7 @@ flowchart TB
 - **Wake-ups:** a change such as a pause calls `pg_notify` inside its own transaction. After the commit, every replica's `LISTEN` connection receives it and answers the long-polls it holds for the affected connectors. Each long-poll checks once more right after it's registered, so a change committed just before is never missed.
 - **Sessions and the event log** are in PostgreSQL too, so any request or event can be handled by any replica.
 
-**When two replicas save reports for the same jobs,** one waits a few milliseconds for the other. Every save locks its jobs in the same order before it writes, so two of them can't block each other ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)).
+**When two replicas save reports for the same jobs,** one waits a few milliseconds for the other. Every save locks its jobs in the same order before it writes, so two of them can't block each other ([LLD §10.14](low-level-design.md#1014-lock-order-and-deadlocks)).
 
 ### 4.2 In-app connector
 
@@ -435,9 +435,9 @@ flowchart TB
 - **The app keeps working as before.** Only Spring's scheduler calls a job through Jobplane's wrapper; the rest of the app keeps its own beans. A job that can't be wrapped, for example in a `final` class, still runs. Jobplane then can't see its runs, and the job's page says why.
 - **The job's thread never waits on Jobplane.** It makes one in-memory pause check and two hand-offs to a buffer that never block; everything else happens on the connector's own threads.
 - **Bounded and fail-open.** It holds at most 10,000 events and 50 log buffers of 64 KB. If the server stays unreachable long enough to fill the buffer, the oldest events are dropped, and jobs keep running throughout.
-- **One artifact for old and new apps:** Java 11 to 25 and Spring Boot 2.7 to 4, with no third-party libraries that could clash with the app's own ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)).
+- **One artifact for old and new apps:** Java 11 to 25 and Spring Boot 2.7 to 4, with no third-party libraries that could clash with the app's own ([ADR-013](adr/ADR-013-connector-compatibility-java11.md)).
 
-Detail: [LLD §11.1](03-low-level-design.md#111-connector-core) (core) and [LLD §11.2](03-low-level-design.md#112-spring-boot-starter) (starter).
+Detail: [LLD §11.1](low-level-design.md#111-connector-core) (core) and [LLD §11.2](low-level-design.md#112-spring-boot-starter) (starter).
 
 #### Structure
 
@@ -649,7 +649,7 @@ stateDiagram-v2
     Stopping --> [*]: report INTERRUPTED, flush up to 2 s, deregister
 ```
 
-**Events are dropped in only three cases:** the buffer is full, the server refuses a batch as invalid or fails on it 10 times, or it turns down a single event, for example because the host's clock is wrong. Without the second rule, one bad batch would hold up every report behind it. Every drop is logged and counted. If the end of a run may have been lost this way, the connector registers again, so the server learns which runs are still going ([LLD §11.1](03-low-level-design.md#111-connector-core)).
+**Events are dropped in only three cases:** the buffer is full, the server refuses a batch as invalid or fails on it 10 times, or it turns down a single event, for example because the host's clock is wrong. Without the second rule, one bad batch would hold up every report behind it. Every drop is logged and counted. If the end of a run may have been lost this way, the connector registers again, so the server learns which runs are still going ([LLD §11.1](low-level-design.md#111-connector-core)).
 
 #### Host-app safety contract
 
@@ -666,7 +666,7 @@ The rules that make the connector safe to put in any app, and how each one is en
 | Fail open | Server unreachable: jobs run; restart while unreachable: jobs run until desired state arrives |
 | Few threads | Two daemon threads, plus one created only for run-now |
 | No dependency conflicts | No third-party runtime dependency; JSON vendored and relocated |
-| One artifact for Java 11–25 and Spring Boot 2.7, 3.x, 4.x | Only APIs that didn't change; no `javax.*` or `jakarta.*` ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)) |
+| One artifact for Java 11–25 and Spring Boot 2.7, 3.x, 4.x | Only APIs that didn't change; no `javax.*` or `jakarta.*` ([ADR-013](adr/ADR-013-connector-compatibility-java11.md)) |
 
 **One thing does keep an app from starting: wrong settings.** That's the case if the connector is switched on without a server address or a token, or with an address that starts with `http://` ([§6.2](#62-network-flows-and-ports)). The message says what to change, so you notice it at the first deployment, not weeks later.
 
@@ -682,7 +682,7 @@ The rules that make the connector safe to put in any app, and how each one is en
 - **Only the namespaces it's given.** It watches and changes nothing outside them; its permissions are in [§6.3](#63-kubernetes-network-policies-and-permissions).
 - **Restarts and handovers are safe.** Each run's ID is its Job's UID, so a restarted agent or a standby never creates duplicate runs. Runs in progress stay open until their real outcome is known.
 
-Detail: [LLD §11.3](03-low-level-design.md#113-kubernetes-agent).
+Detail: [LLD §11.3](low-level-design.md#113-kubernetes-agent).
 
 Read the diagram top to bottom. The Kubernetes API appears twice: at the top is what the agent reads, at the bottom what it changes. The pod runs `jobplane-agent-kubernetes`.
 
@@ -762,15 +762,15 @@ sequenceDiagram
 
 **Key points**
 
-- **The protocol library is the contract.** The server and every connector use the same message classes and JSON Schemas. Within v1, changes only add things; a breaking change would mean a new `/connect/v2` running alongside v1.
+- **One file is the contract:** `contracts/openapi/connector-api.yaml`, written by hand ([ADR-016](adr/ADR-016-api-contracts-written-by-hand.md)). The server and the Java connectors share the classes for its messages, and tests compare them with the file. Within v1, changes only add things; a breaking change would mean a new `/connect/v2` running alongside v1.
 - **The check-in API is the simplest way in:** one HTTP call per run, from any language. It only reports; it can't pause or trigger anything.
 - **The web UI shows only the actions a job supports**, based on what its connector declared.
 
 | Component | What it is | Key rules |
 |---|---|---|
-| **`jobplane-protocol`** | Java 11 library with every protocol message (Lombok `@Value` classes), its enums, `Uuid7` IDs and the JSON Schemas (`schemas/v1`), which describe every message for connectors in other languages | Contracts only, no logic; no runtime dependencies; within v1, changes only add things; a breaking change means `/connect/v2` alongside v1 |
-| **Check-in API** | `POST /connect/v1/check-ins`, handled by the `ingest` module. Fields: `job`, `service`, `status` (`STARTED`, `SUCCEEDED`, `FAILED`), `runId`, and optionally `schedule`, `exitCode`, `log` ([LLD §6.5](03-low-level-design.md#65-check-ins)) | A job name it hasn't seen before creates the job; sending a `runId` makes retries safe; report only, no control; a run that never reports its end is marked `LOST` (`NO_REPORT`) after 24 hours, or after 10 times its maximum duration if that's longer |
-| **React UI** | The screens: overview, jobs, job detail with the Instances tab, run detail, alerts, agents and admin ([HLD §12](02-high-level-design.md#12-user-interface)) | Session cookie plus a CSRF header; shows only the actions a job's connector supports; shows logs as plain text; shows trace and log links only when URL templates are configured |
+| **`jobplane-protocol`** | Java 11 library with every protocol message (Lombok `@Value` classes), its enums and `Uuid7` IDs. Connectors in other languages are written from the contract, `contracts/openapi/connector-api.yaml` | Messages only, no logic; no runtime dependencies; within v1, changes only add things; a breaking change means `/connect/v2` alongside v1 |
+| **Check-in API** | `POST /connect/v1/check-ins`, handled by the `ingest` module. Fields: `job`, `service`, `status` (`STARTED`, `SUCCEEDED`, `FAILED`), `runId`, and optionally `schedule`, `exitCode`, `log` ([LLD §6.5](low-level-design.md#65-check-ins)) | A job name it hasn't seen before creates the job; sending a `runId` makes retries safe; report only, no control; a run that never reports its end is marked `LOST` (`NO_REPORT`) after 24 hours, or after 10 times its maximum duration if that's longer |
+| **React UI** | The screens: overview, jobs, job detail with the Instances tab, run detail, alerts, agents and admin ([HLD §12](architecture.md#12-user-interface)) | Session cookie plus a CSRF header; shows only the actions a job's connector supports; shows logs as plain text; shows trace and log links only when URL templates are configured |
 | **`jobctl`** (next release) | `jobctl run <job> -- <command>`: a native binary (Java 25, built with GraalVM) | Reports the run; skips it while the job is paused; refuses to start an overlapping run; never schedules anything |
 | **MCP server** (next release) | Read-only tools for AI agents, in the `history` module | Acts with the signed-in user's permissions; no tool can change anything |
 
@@ -953,14 +953,14 @@ Solid arrows mean "uses" or "sends traffic to"; dotted arrows mean "protects".
 **Set these up**
 
 - **Required settings.** The server refuses to start without its database, OIDC client, public URL, an encryption key and the first admins.
-- **Database connections.** Each server copy uses up to 10, plus one that listens for wake-ups (`LISTEN`). With the reserve for an upgrade, two copies need 36. PostgreSQL allows 100 by default, which is enough for seven copies. Connect directly, not through a pooler such as PgBouncer ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)).
+- **Database connections.** Each server copy uses up to 10, plus one that listens for wake-ups (`LISTEN`). With the reserve for an upgrade, two copies need 36. PostgreSQL allows 100 by default, which is enough for seven copies. Connect directly, not through a pooler such as PgBouncer ([LLD §10.15](low-level-design.md#1015-database-time-limits)).
 - **An HTTPS address for connectors.** They don't send their token over plain HTTP. If they use the load balancer, there's nothing to do. If they should call the server directly, [§6.2](#62-network-flows-and-ports) shows how.
-- **Argo CD, Flux and Helm.** They put a CronJob back to what its file says, and that can end a pause. So leave `suspend` out of the file. If it has to stay in, [HLD §13](02-high-level-design.md#13-gitops-interplay) has the right setting for each tool. Change schedules in Git, not in Jobplane. If a tool does undo a change, the job's page says so.
+- **Argo CD, Flux and Helm.** They put a CronJob back to what its file says, and that can end a pause. So leave `suspend` out of the file. If it has to stay in, [HLD §13](architecture.md#13-gitops-interplay) has the right setting for each tool. Change schedules in Git, not in Jobplane. If a tool does undo a change, the job's page says so.
 - **Pod and node names.** Give your app Deployments `POD_NAME`, `NODE_NAME` and `POD_NAMESPACE` through the Kubernetes Downward API, so Jobplane can show which pod and node ran a job.
 
 **Already handled**
 
-- **Health checks** use the management port (8081 by chart default), which the load balancer doesn't expose. A new copy first has 10 minutes to update the database ([§12](#12-cicd--provisioning)). It isn't marked ready until every database partition exists, up to 7 days ahead, and it gets no requests while it can't reach the database. Kubernetes doesn't restart it for that, because a restart wouldn't bring the database back ([LLD §14](03-low-level-design.md#14-observability)).
+- **Health checks** use the management port (8081 by chart default), which the load balancer doesn't expose. A new copy first has 10 minutes to update the database ([§12](#12-cicd--provisioning)). It isn't marked ready until every database partition exists, up to 7 days ahead, and it gets no requests while it can't reach the database. Kubernetes doesn't restart it for that, because a restart wouldn't bring the database back ([LLD §14](low-level-design.md#14-observability)).
 - **No sticky sessions.** Sign-in sessions live in PostgreSQL, so any copy can serve any request.
 - **Clean shutdown.** A copy that's stopping answers its open long-polls with `204` (nothing new), and the connectors reconnect to another copy.
 
@@ -1109,7 +1109,7 @@ Read it top to bottom. Each numbered box is a zone, and each arrow is allowed tr
 | By default | Also pause, reschedule and cancel CronJobs |
 | In a namespace with run now | Also run any container, and with it read the secrets there. That's why this list should be short |
 
-The exact rules are in [LLD §11.3](03-low-level-design.md#113-kubernetes-agent).
+The exact rules are in [LLD §11.3](low-level-design.md#113-kubernetes-agent).
 
 ### 6.4 Controls by layer
 
@@ -1128,13 +1128,13 @@ The exact rules are in [LLD §11.3](03-low-level-design.md#113-kubernetes-agent)
 
 | Layer | Controls |
 |---|---|
-| **Edge** | TLS 1.2+ with HSTS; plain HTTP redirected for browsers, refused under `/connect/v1`; WAF managed rules; rate-based rules on `/login` and `/connect/v1`; request size cap; optional IP allow-list for the UI and `/api/v1` while `/connect/v1` stays reachable for connectors |
+| **Edge** | TLS 1.2+ with HSTS; plain HTTP redirected for browsers, refused under `/connect/v1`; WAF managed rules; rate-based rules on `/oauth2` (each sign-in that's started is a row in the database), `/login` and `/connect/v1`; request size cap; optional IP allow-list for the UI and `/api/v1` while `/connect/v1` stays reachable for connectors |
 | **Application** | Three filter chains, which refuse every path that isn't listed; a permission check on every endpoint, without which the server doesn't start; roles per environment; CSRF on browser changes; `__Host-` session cookie (HttpOnly, Secure, SameSite=Lax); a sign-in ends after 30 minutes without a request, and after 8 hours at the latest; a JWT has to name Jobplane as its audience; body limits before parsing (1 MB connector, 256 KB management); JSON depth and string limits; rate limits per token and per instance; security headers (CSP `default-src 'self'` plus the hashes of the UI's own script and styles, `frame-ancestors 'none'`); RFC 9457 errors without internals; audit of every change |
 | **Data** | Private subnet, reachable only from the server (security group or NetworkPolicy); TLS `verify-full`; encryption at rest including backups and snapshots; least-privilege database role that owns only the Jobplane schema |
 | **Secrets** | Secret store, never images or config files; agent tokens stored as SHA-256 hashes; channel settings in AES-256-GCM, with numbered keys so that they can be changed; database credential rotation through the secret store; logs, error messages and command results cleaned in the connector and again on the server |
 | **Egress** | SSRF guard (HTTPS only; no private, loopback, link-local or metadata addresses, which the HTTP client checks again while it connects; no redirects); optional network allow-list as a second line |
 
-Implementation details are in [LLD §12](03-low-level-design.md#12-security-implementation).
+Implementation details are in [LLD §12](low-level-design.md#12-security-implementation).
 
 </details>
 
@@ -1166,11 +1166,11 @@ Read it left to right: who calls, with which credential, and which door it opens
 | **Automation** (scripts, CI, infrastructure as code) | JWT from the same identity provider, made for Jobplane | `/api/v1`, as far as its role allows | When it expires, after a short time |
 | **Connectors** (starter, agent, check-in scripts, and `jobctl` in the next release) | Agent token (`jp_agt_…`) for one environment, allowed to report (`INGEST`), take instructions (`CONTROL`) or both | `/connect/v1`, in that environment only | As soon as it's revoked, or when it expires |
 
-**Why three kinds.** People need single sign-on without tokens in the browser, where a malicious script could steal them. So the server completes the sign-in and keeps the tokens (a "backend-for-frontend"). Automation needs a credential that works with nobody present. Connectors are machines spread over many hosts, so each token must reach one environment only and be revocable on its own ([ADR-008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md)).
+**Why three kinds.** People need single sign-on without tokens in the browser, where a malicious script could steal them. So the server completes the sign-in and keeps the tokens (a "backend-for-frontend"). Automation needs a credential that works with nobody present. Connectors are machines spread over many hosts, so each token must reach one environment only and be revocable on its own ([ADR-008](adr/ADR-008-authentication-bff-and-agent-tokens.md)).
 
-**When someone leaves,** close their account at the identity provider. They can't sign in again, and their last sign-in ends within 8 hours. An admin can also end it at once. Groups are read at every sign-in, so a change there counts after 8 hours at the latest ([LLD §12.8](03-low-level-design.md#128-how-long-a-sign-in-lasts)).
+**When someone leaves,** close their account at the identity provider. They can't sign in again, and their last sign-in ends within 8 hours. An admin can also end it at once. Groups are read at every sign-in, so a change there counts after 8 hours at the latest ([LLD §12.8](low-level-design.md#128-how-long-a-sign-in-lasts)).
 
-**A script needs a token that was made for Jobplane.** One for another app doesn't work here, so that app can't use it to act as you. A script gets a role of its own, and the audit trail names it ([LLD §12.1](03-low-level-design.md#121-filter-chains)).
+**A script needs a token that was made for Jobplane.** One for another app doesn't work here, so that app can't use it to act as you. A script gets a role of its own, and the audit trail names it ([LLD §12.1](low-level-design.md#121-filter-chains)).
 
 ### 6.6 Authorization
 
@@ -1190,7 +1190,7 @@ Read it left to right: who calls, with which credential, and which door it opens
 - **Nobody can forget a check.** Every endpoint says which permission it needs. If one doesn't, the server doesn't start.
 - **The first admins come from the server's settings.** They're admins everywhere, for as long as they're listed there.
 
-Detail: [HLD §10](02-high-level-design.md#10-access-model), [LLD §12.3](03-low-level-design.md#123-authorization).
+Detail: [HLD §10](architecture.md#10-access-model), [LLD §12.3](low-level-design.md#123-authorization).
 
 ### 6.7 Most exposed surfaces
 
@@ -1210,11 +1210,11 @@ Detail: [HLD §10](02-high-level-design.md#10-access-model), [LLD §12.3](03-low
 
 > **In short:** If part of Jobplane is compromised, these limits decide how far the damage can spread.
 
-- **No new code.** Jobplane can only pause, resume, run now, reschedule or cancel jobs that already exist. Nobody can send it a command, script or container image to run ([ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md)).
+- **No new code.** Jobplane can only pause, resume, run now, reschedule or cancel jobs that already exist. Nobody can send it a command, script or container image to run ([ADR-011](adr/ADR-011-control-limited-to-defined-jobs.md)).
 - **Connectors set the limits.** Each connector declares which actions its jobs allow, and the server can't grant itself more.
 - **Environments are separate.** An agent token works in one environment, and people have their roles per environment. For anything in another, the server answers `404`, as if it didn't exist. An admin of one environment can't give anyone access to another.
 - **Kubernetes permissions are narrow.** They cover only the namespaces you list. A policy keeps the agent from changing what a CronJob runs, and run now is off until you switch it on. What someone could still do who took over the agent is in [§6.3](#63-kubernetes-network-policies-and-permissions).
-- **Everything is recorded.** The audit trail keeps every control action, configuration change, token change and registration, with who made it. Secrets such as webhook addresses and tokens never appear in it ([LLD §10.13](03-low-level-design.md#1013-audit-trail)).
+- **Everything is recorded.** The audit trail keeps every control action, configuration change, token change and registration, with who made it. Secrets such as webhook addresses and tokens never appear in it ([LLD §10.13](low-level-design.md#1013-audit-trail)).
 
 ---
 
@@ -1252,7 +1252,7 @@ Detail: [HLD §10](02-high-level-design.md#10-access-model), [LLD §12.3](03-low
 | A cheap way to clear out old runs | Tables split by time (partitions), so a whole day can be dropped at once |
 | Server copies that share work and wake each other | `SKIP LOCKED`, advisory locks and `LISTEN/NOTIFY` |
 
-The server talks to the database in two ways ([ADR-010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md)): JPA for data that changes rarely, such as jobs and alerts, and hand-written SQL through `JdbcClient` for busy paths, such as saving runs. The reasons for choosing only PostgreSQL are in [ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md).
+The server talks to the database in two ways ([ADR-010](adr/ADR-010-hybrid-persistence-jpa-and-jdbc.md)): JPA for data that changes rarely, such as jobs and alerts, and hand-written SQL through `JdbcClient` for busy paths, such as saving runs. The reasons for choosing only PostgreSQL are in [ADR-002](adr/ADR-002-postgresql-only-infrastructure.md).
 
 ### 7.2 Logical data model
 
@@ -1274,7 +1274,7 @@ flowchart LR
 
 Read it left to right: in production, the `billing-api` service has a job that closes the day at 02:00. One of its instances ran it today. Someone can ask for another run, and a missed run raises an alert.
 
-**The same model as tables,** in four groups. The diagrams show only the main columns; [LLD §5](03-low-level-design.md#5-database-schema) has the full schema. On the lines, a fork means *many*, a circle means *possibly none*, and a double bar means *exactly one*.
+**The same model as tables,** in four groups. The diagrams show only the main columns; [LLD §5](low-level-design.md#5-database-schema) has the full schema. On the lines, a fork means *many*, a circle means *possibly none*, and a double bar means *exactly one*.
 
 **1 · What exists**
 
@@ -1550,7 +1550,7 @@ The one general exception is clean-up: `maintenance` removes expired rows from o
 
 ### 7.5 Isolation model
 
-> **In short:** One installation serves one organization ([ADR-009](../decisions/ADR-009-single-tenant-per-install.md)). Inside it, the **environment** is the boundary: a connector can touch only its own environment, and people get their roles per environment.
+> **In short:** One installation serves one organization ([ADR-009](adr/ADR-009-single-tenant-per-install.md)). Inside it, the **environment** is the boundary: a connector can touch only its own environment, and people get their roles per environment.
 
 - **Connectors:** every agent token belongs to one environment, and every connector query filters by it. Anything in another environment answers `404`, as if it didn't exist.
 - **People:** a role is given for one environment, or for all of them. The same person can be an `OPERATOR` in staging and a `VIEWER` in production. Lists show only environments where they have a role, and anything else answers `404` for them too. An admin of staging can't give anyone access to production.
@@ -1566,12 +1566,12 @@ The one general exception is clean-up: `maintenance` removes expired rows from o
 
 - **How:** daily automated backups with point-in-time recovery, encrypted at rest. A managed database does this for you. If you host PostgreSQL yourself, archive its change log (WAL) to object storage.
 - **What matters most:** the settings, which are small but critical: environments, tokens, role bindings, channels, routes, job settings and pauses. Run history is much larger, and Jobplane can work without it.
-- **The encryption key:** keep a copy in your secret store, apart from the database backup. A backup can't reveal channel settings without the key. That's intended, but it also means that losing the key loses those settings. If you change the key, keep the old one for as long as you keep backups from its time ([LLD §12.5](03-low-level-design.md#125-secrets-at-rest)).
+- **The encryption key:** keep a copy in your secret store, apart from the database backup. A backup can't reveal channel settings without the key. That's intended, but it also means that losing the key loses those settings. If you change the key, keep the old one for as long as you keep backups from its time ([LLD §12.5](low-level-design.md#125-secrets-at-rest)).
 - **Targets:** how much could be lost and how long a restore takes are in [§10.2](#102-backup-and-disaster-recovery).
 
 **After a restore**
 
-- **Every instance registers again by itself.** A registration runs out after 90 seconds without contact, so in a restored database they have all run out. The instance then swaps the settings it holds for the restored ones ([LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores)).
+- **Every instance registers again by itself.** A registration runs out after 90 seconds without contact, so in a restored database they have all run out. The instance then swaps the settings it holds for the restored ones ([LLD §10.12](low-level-design.md#1012-registering-again-outages-and-restores)).
 - **Changes made after the backup point are gone.** A pause from that time ends, a new token stops working, and a revoked token works again. Check pauses, tokens and roles first.
 - **Checks wait 90 seconds.** That gives connectors time to reconnect and send what they buffered, so healthy instances don't look silent. A few jobs can still show one false alert, because run reports received after the backup point are gone too.
 - **Commands** that were in progress when the database failed may end as `UNKNOWN`.
@@ -1607,7 +1607,7 @@ The one general exception is clean-up: `maintenance` removes expired rows from o
 4. **Let the database stop duplicates.** One statement checks and stores an instance's batch number. Unique constraints do the rest: on idempotency keys, on one active alert per job and type, and on one delivery per alert, channel and event.
 5. **No plaintext secrets.**
 6. **Parameterized SQL only.** Values are never pasted into a query's text.
-7. **Add first, remove one release later.** Old and new server copies share the database during an upgrade. So a change adds only what the old ones can ignore, it's done completely or not at all, and it takes less than a minute ([LLD §16.3](03-low-level-design.md#163-updating-the-database)).
+7. **Add first, remove one release later.** Old and new server copies share the database during an upgrade. So a change adds only what the old ones can ignore, it's done completely or not at all, and it takes less than a minute ([LLD §16.3](low-level-design.md#163-updating-the-database)).
 
 ---
 
@@ -1671,14 +1671,14 @@ Read it top to bottom. The two loops run at the same time.
 - **Nothing is counted twice.** Each instance numbers its batches, and the number is saved together with the events. If a connector isn't sure a batch arrived, it sends the same one again, and the server ignores the copy.
 - **Nothing gets lost without a trace.** While the server is busy or down, the connector sends the same batch again, for as long as it takes. It gives up only if the server refuses the batch as invalid or fails on it 10 times, so one bad batch can't hold up the reports behind it. The server can also turn down a single report, for example because the host's clock is wrong. Both are logged and counted, and a run whose end is lost this way shows as `LOST`.
 - **The app never waits.** While the server is slow or down, the connector keeps up to 10,000 events in memory, and jobs run as usual.
-- **Asking for instructions also shows the instance is alive.** After 90 seconds without contact, it's marked `SILENT`, and the runs it was executing end as `LOST`. When it comes back, it has to register again ([LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores)).
+- **Asking for instructions also shows the instance is alive.** After 90 seconds without contact, it's marked `SILENT`, and the runs it was executing end as `LOST`. When it comes back, it has to register again ([LLD §10.12](low-level-design.md#1012-registering-again-outages-and-restores)).
 - **"Run now" is never repeated.** If nobody can tell whether the job ran, the command ends as `UNKNOWN` instead of being tried again.
 
 How this looks from inside the connector is in [Connection states](#connection-states) (§4.2).
 
 ### 8.2 Connector protocol
 
-> **In short:** Seven messages cover everything a connector and the server say to each other. The exact contract is in [LLD §6](03-low-level-design.md#6-connector-protocol-contract).
+> **In short:** Seven messages cover everything a connector and the server say to each other. The exact contract is in [LLD §6](low-level-design.md#6-connector-protocol-contract).
 
 | Message | What it's for | Endpoint, under `/connect/v1` | If it's sent twice |
 |---|---|---|---|
@@ -1727,7 +1727,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 
 **Run reports don't travel this way.** There are far too many, so `ingest` calls `detection` directly, in the same transaction that saves the runs. The stored events are Spring Modulith's persisted events, and each one is deleted once it has been handled.
 
-**If handling an event fails,** the server tries again after 1, 5 and 15 minutes, then every hour, for 24 hours. After that, the event is set aside in the database, so it isn't lost, and a new version of the server tries it once more. The alert for a stuck step ([§11](#11-observability)) tells you after 10 minutes ([LLD §10.17](03-low-level-design.md#1017-internal-events-that-arent-handled)).
+**If handling an event fails,** the server tries again after 1, 5 and 15 minutes, then every hour, for 24 hours. After that, the event is set aside in the database, so it isn't lost, and a new version of the server tries it once more. The alert for a stuck step ([§11](#11-observability)) tells you after 10 minutes ([LLD §10.17](low-level-design.md#1017-internal-events-that-arent-handled)).
 
 ### 8.4 External integrations
 
@@ -1735,10 +1735,10 @@ How this looks from inside the connector is in [Connection states](#connection-s
 
 | System | Called by | Time limits and retries | While it's down |
 |---|---|---|---|
-| **Identity provider** | Server (`access`) | 2 seconds to connect and 5 for the answer. The server keeps the provider's signing keys, and uses them for up to 24 hours if it can't load them again ([LLD §12.7](03-low-level-design.md#127-when-the-identity-provider-is-down)) | Nobody can sign in. People who are signed in carry on until their sign-in ends, after 8 hours at the latest, and automation until its token runs out |
-| **Slack, Discord, webhooks, email** | Server (`notification`) | 5 seconds per call. After a failure, Jobplane tries again after 1, 5 and 15 minutes, then every hour, for 24 hours ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)). A channel that keeps failing is left alone for a while (a *circuit breaker*) | Messages arrive late. After 24 hours, or at once if trying again can't help, they're marked `FAILED`. The alert still shows in the UI |
+| **Identity provider** | Server (`access`) | 2 seconds to connect and 5 for the answer. The server keeps the provider's signing keys, and uses them for up to 24 hours if it can't load them again ([LLD §12.7](low-level-design.md#127-when-the-identity-provider-is-down)) | Nobody can sign in. People who are signed in carry on until their sign-in ends, after 8 hours at the latest, and automation until its token runs out |
+| **Slack, Discord, webhooks, email** | Server (`notification`) | 5 seconds per call. After a failure, Jobplane tries again after 1, 5 and 15 minutes, then every hour, for 24 hours ([LLD §10.16](low-level-design.md#1016-sending-notifications)). A channel that keeps failing is left alone for a while (a *circuit breaker*) | Messages arrive late. After 24 hours, or at once if trying again can't help, they're marked `FAILED`. The alert still shows in the UI |
 | **Kubernetes API** | Kubernetes agent | The defaults of its client library (fabric8), which reconnects and catches up by itself | CronJobs can't be watched or controlled, and their services raise `SERVICE_SILENT`. Kubernetes can't start new runs either, but pods that are already running carry on |
-| **PostgreSQL** | Server | Every step has a limit: 2 seconds to get a connection, 5 for a whole save, 7 for an answer ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)) | The UI and alerts stop. Connectors keep their reports and try again |
+| **PostgreSQL** | Server | Every step has a limit: 2 seconds to get a connection, 5 for a whole save, 7 for an answer ([LLD §10.15](low-level-design.md#1015-database-time-limits)) | The UI and alerts stop. Connectors keep their reports and try again |
 
 ### 8.5 The flows that matter
 
@@ -1747,14 +1747,14 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | # | Flow, linked to its details | What happens | What must always hold |
 |---|---|---|---|
 | 1 | [Sign-in and UI requests](#86-sign-in-and-every-ui-request) | Someone signs in through the identity provider, then works in the UI | Without a session or the right role, nothing is shown or changed. A sign-in ends after 8 hours at the latest |
-| 2 | [Connector startup](02-high-level-design.md#61-registration-and-discovery) | The connector registers its jobs and gets its settings back | The app's startup never waits. A paused job is paused again as soon as the settings arrive, and runs normally until then |
-| 3 | [Run reporting](02-high-level-design.md#62-run-reporting-and-sampling) | Each run is noted in memory, then sent in batches | A job never waits for Jobplane, and a batch that arrives twice counts once |
-| 4 | [Missed run to notification](02-high-level-design.md#63-missed-run-alert-and-notification) | A run doesn't start, so an alert opens and people are told | The alert comes within grace + 15 seconds. A job has only one open alert per problem |
-| 5 | [Pause across instances](02-high-level-design.md#64-pause-across-several-instances-desired-state) | One click pauses the job on every instance | Instances that start later are paused too. Two people can't overwrite each other's change. If a GitOps tool undoes the pause, the UI says so |
-| 6 | [Run now](02-high-level-design.md#65-run-now-one-shot-command) | One click runs the job once, on one instance | Only one instance takes the command, and it's never repeated. Choosing the instance is offered only where it can be guaranteed. For CronJobs, run now is offered only where you've switched it on |
-| 7 | [Instance crash mid-run](02-high-level-design.md#67-an-instance-crashes-mid-run) | The instance goes quiet, so its run is marked `LOST` and an alert opens | It shows within about 90 seconds. Runs that the Kubernetes agent only watches are never marked lost because the agent went quiet |
-| 8 | [Double run](02-high-level-design.md#71-double-runs) | Two instances run a job that should run once, and an alert opens | The risk is flagged about 5 minutes after the instances start. For a nightly job, that's long before the first double run. An instance that didn't get the lock reports nothing |
-| 9 | [Silent service](02-high-level-design.md#66-a-service-goes-silent) | Every copy of a service's app is gone, or every Kubernetes agent that watches its CronJobs | One alert, instead of one for each missed run. A deploy or a clean restart raises none if a new instance is up within 2 minutes |
+| 2 | [Connector startup](architecture.md#61-registration-and-discovery) | The connector registers its jobs and gets its settings back | The app's startup never waits. A paused job is paused again as soon as the settings arrive, and runs normally until then |
+| 3 | [Run reporting](architecture.md#62-run-reporting-and-sampling) | Each run is noted in memory, then sent in batches | A job never waits for Jobplane, and a batch that arrives twice counts once |
+| 4 | [Missed run to notification](architecture.md#63-missed-run-alert-and-notification) | A run doesn't start, so an alert opens and people are told | The alert comes within grace + 15 seconds. A job has only one open alert per problem |
+| 5 | [Pause across instances](architecture.md#64-pause-across-several-instances-desired-state) | One click pauses the job on every instance | Instances that start later are paused too. Two people can't overwrite each other's change. If a GitOps tool undoes the pause, the UI says so |
+| 6 | [Run now](architecture.md#65-run-now-one-shot-command) | One click runs the job once, on one instance | Only one instance takes the command, and it's never repeated. Choosing the instance is offered only where it can be guaranteed. For CronJobs, run now is offered only where you've switched it on |
+| 7 | [Instance crash mid-run](architecture.md#67-an-instance-crashes-mid-run) | The instance goes quiet, so its run is marked `LOST` and an alert opens | It shows within about 90 seconds. Runs that the Kubernetes agent only watches are never marked lost because the agent went quiet |
+| 8 | [Double run](architecture.md#71-double-runs) | Two instances run a job that should run once, and an alert opens | The risk is flagged about 5 minutes after the instances start. For a nightly job, that's long before the first double run. An instance that didn't get the lock reports nothing |
+| 9 | [Silent service](architecture.md#66-a-service-goes-silent) | Every copy of a service's app is gone, or every Kubernetes agent that watches its CronJobs | One alert, instead of one for each missed run. A deploy or a clean restart raises none if a new instance is up within 2 minutes |
 
 <details>
 <summary>Developer detail: the components each flow crosses, and its contract points</summary>
@@ -1814,9 +1814,10 @@ sequenceDiagram
 | Is there a session? | `GET /api/v1/me` answers `401` without one |
 | Start signing in | `GET /oauth2/authorization/jobplane` redirects to the identity provider (authorization code flow) |
 | Come back with the code | `GET /login/oauth2/code/jobplane`. The server exchanges the code for tokens and stores the session (Spring Session JDBC) |
-| Cookies set | Session cookie (HttpOnly, Secure, SameSite=Lax) and CSRF cookie |
+| Cookies set | Session cookie `__Host-JOBPLANE_SESSION` (HttpOnly, Secure, SameSite=Lax) and CSRF cookie `__Host-XSRF-TOKEN`. On `http://localhost`, they have plain names and no `Secure` ([LLD §12.1](low-level-design.md#121-filter-chains)) |
 | Make a change | `PUT /api/v1/jobs/{id}/desired-state` with the session cookie, the CSRF header and `If-Match` |
 | Role check | The user's email address and groups give their roles in this job's environment, cached for 60 s |
+| Sign out | `POST /logout` with the CSRF header. The answer names the address where the browser signs out at the identity provider too |
 
 </details>
 
@@ -1826,18 +1827,18 @@ sequenceDiagram
 
 | What | Usual path | Other outcomes | What changes it | Spec |
 |---|---|---|---|---|
-| **Run** | `RUNNING` → `SUCCEEDED` | `FAILED`: it went wrong. `INTERRUPTED`: shut down or cancelled. `LOST`: nobody reported how it ended. `SKIPPED`: it never started, for example because the job was paused | The connector's reports, or the server when an instance goes silent. A late report replaces `LOST` | [LLD §9.1](03-low-level-design.md#91-run) |
-| **Command** | `PENDING` → `CLAIMED` → `SUCCEEDED` | `REJECTED`: the instance couldn't do it. `FAILED`: it tried and got an error. `EXPIRED`: nobody took it within 10 minutes. `UNKNOWN`: taken, but no answer within 60 seconds | The instance that took it. If the run shows up after all, `UNKNOWN` becomes `SUCCEEDED` | [LLD §9.2](03-low-level-design.md#92-command) |
-| **Alert** | `OPEN` → `ACKNOWLEDGED` → `RESOLVED` | Straight from `OPEN` to `RESOLVED` | The problem going away, or an operator | [LLD §9.3](03-low-level-design.md#93-alert) |
-| **Setting on one instance** | Not applied → applied | Reverted by another controller, such as Argo CD | The instance's state reports | [LLD §9.4](03-low-level-design.md#94-desired-state-convergence) |
-| **Instance** | `ACTIVE` while it stays in contact → `GONE` as soon as it signs off | If it just goes quiet: `SILENT` after 90 seconds, `GONE` after 24 hours. Either way, deleted 7 days later | Registering, polling, going silent or signing off | [LLD §9.5](03-low-level-design.md#95-instance) |
-| **Job** | `ACTIVE` while an instance has it, or a script checks in for it | `STALE`: no instance has had it for 24 hours. It's still checked. `REMOVED`: someone said it's gone for good. It's no longer checked, but its history stays | Registrations, check-ins, the `maintenance` module, or an operator | [LLD §9.6](03-low-level-design.md#96-job) |
+| **Run** | `RUNNING` → `SUCCEEDED` | `FAILED`: it went wrong. `INTERRUPTED`: shut down or cancelled. `LOST`: nobody reported how it ended. `SKIPPED`: it never started, for example because the job was paused | The connector's reports, or the server when an instance goes silent. A late report replaces `LOST` | [LLD §9.1](low-level-design.md#91-run) |
+| **Command** | `PENDING` → `CLAIMED` → `SUCCEEDED` | `REJECTED`: the instance couldn't do it. `FAILED`: it tried and got an error. `EXPIRED`: nobody took it within 10 minutes. `UNKNOWN`: taken, but no answer within 60 seconds | The instance that took it. If the run shows up after all, `UNKNOWN` becomes `SUCCEEDED` | [LLD §9.2](low-level-design.md#92-command) |
+| **Alert** | `OPEN` → `ACKNOWLEDGED` → `RESOLVED` | Straight from `OPEN` to `RESOLVED` | The problem going away, or an operator | [LLD §9.3](low-level-design.md#93-alert) |
+| **Setting on one instance** | Not applied → applied | Reverted by another controller, such as Argo CD | The instance's state reports | [LLD §9.4](low-level-design.md#94-desired-state-convergence) |
+| **Instance** | `ACTIVE` while it stays in contact → `GONE` as soon as it signs off | If it just goes quiet: `SILENT` after 90 seconds, `GONE` after 24 hours. Either way, deleted 7 days later | Registering, polling, going silent or signing off | [LLD §9.5](low-level-design.md#95-instance) |
+| **Job** | `ACTIVE` while an instance has it, or a script checks in for it | `STALE`: no instance has had it for 24 hours. It's still checked. `REMOVED`: someone said it's gone for good. It's no longer checked, but its history stays | Registrations, check-ins, the `maintenance` module, or an operator | [LLD §9.6](low-level-design.md#96-job) |
 
 For "run now", `SUCCEEDED` means that the job was *started*. How the job went is the status of its run.
 
 ### 8.8 Desired state versus one-shot commands
 
-> **In short:** People can ask for two kinds of things. A *setting*, such as a pause, must hold on every instance until someone changes it. A *command*, such as "run now", must happen once. Mixing them up would mean a pause that some instances never hear about, or a job that runs twice ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)).
+> **In short:** People can ask for two kinds of things. A *setting*, such as a pause, must hold on every instance until someone changes it. A *command*, such as "run now", must happen once. Mixing them up would mean a pause that some instances never hear about, or a job that runs twice ([ADR-005](adr/ADR-005-desired-state-and-one-shot-commands.md)).
 
 ```mermaid
 flowchart TB
@@ -1907,7 +1908,7 @@ Read it left to right. A start counts from 1 minute before the expected time. Gr
 - **Quartz can report a miss itself.** When it does (Quartz calls it a *misfire*), the alert opens at once, without waiting for the grace.
 - **An outage of Jobplane doesn't set off a burst of alerts.** Checks first wait 90 seconds for late reports, then look only at the latest expected run.
 
-The exact algorithm is in [LLD §10.5](03-low-level-design.md#105-missed-runs).
+The exact algorithm is in [LLD §10.5](low-level-design.md#105-missed-runs).
 
 ---
 
@@ -1936,7 +1937,7 @@ The exact algorithm is in [LLD §10.5](03-low-level-design.md#105-missed-runs).
 | Lists in the UI | 95% within 300 ms |
 | Cost to your app | Under 10 MB of memory, and under 1% of a CPU at 10 events a second |
 
-The estimate behind these targets is in [HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity), and the server and database sizes are in [§14](#14-capacity--sizing-assumptions).
+The estimate behind these targets is in [HLD §11](architecture.md#11-non-functional-requirements-and-capacity), and the server and database sizes are in [§14](#14-capacity--sizing-assumptions).
 
 **What a frequent job leaves behind**
 
@@ -1969,12 +1970,12 @@ Read it left to right: 17,280 runs become about 1,600 rows. If every run failed,
 
 | Work | Mechanism | Spec |
 |---|---|---|
-| Saving run reports | One transaction per batch, which locks its jobs in a fixed order first, so two batches can't block each other. `RollupAccumulator` adds up each job's minute and `InstanceAccumulator` each instance's counters; both are written once per batch | [LLD §10.1](03-low-level-design.md#101-event-batch-ingest), [§10.14](03-low-level-design.md#1014-lock-order-and-deadlocks) |
-| Frequent jobs | `SamplingPolicy`, with a counter per job for each kind of run. A job is `HIGH` when its schedule's period is under 60 s | [LLD §10.2](03-low-level-design.md#102-sampling-decision) |
-| Checks | Index on `job_activity.next_check_at`; `FOR UPDATE SKIP LOCKED` in batches of 200; one tick every 5 s, capped at 2 s | [LLD §10.4](03-low-level-design.md#104-evaluator-loop) |
-| Waiting connectors | `LongPollRegistry` with servlet async support (`DeferredResult`) and virtual threads | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify), [ADR-006](../decisions/ADR-006-long-poll-with-postgres-notify.md) |
-| Lists and charts | Paginated queries backed by indexes such as `run_job_started_idx`; charts read `run_rollup_minute` and `run_rollup_hour` | [LLD §7](03-low-level-design.md#7-management-api-contract) |
-| Old history | Daily or monthly partitions by start time | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
+| Saving run reports | One transaction per batch, which locks its jobs in a fixed order first, so two batches can't block each other. `RollupAccumulator` adds up each job's minute and `InstanceAccumulator` each instance's counters; both are written once per batch | [LLD §10.1](low-level-design.md#101-event-batch-ingest), [§10.14](low-level-design.md#1014-lock-order-and-deadlocks) |
+| Frequent jobs | `SamplingPolicy`, with a counter per job for each kind of run. A job is `HIGH` when its schedule's period is under 60 s | [LLD §10.2](low-level-design.md#102-sampling-decision) |
+| Checks | Index on `job_activity.next_check_at`; `FOR UPDATE SKIP LOCKED` in batches of 200; one tick every 5 s, capped at 2 s | [LLD §10.4](low-level-design.md#104-evaluator-loop) |
+| Waiting connectors | `LongPollRegistry` with servlet async support (`DeferredResult`) and virtual threads | [LLD §10.8](low-level-design.md#108-long-poll-and-listennotify), [ADR-006](adr/ADR-006-long-poll-with-postgres-notify.md) |
+| Lists and charts | Paginated queries backed by indexes such as `run_job_started_idx`; charts read `run_rollup_minute` and `run_rollup_hour` | [LLD §7](low-level-design.md#7-management-api-contract) |
+| Old history | Daily or monthly partitions by start time | [LLD §10.11](low-level-design.md#1011-partitions-retention-and-downsampling) |
 | Server copies | Stateless. Spring Session JDBC holds the sessions; `LISTEN/NOTIFY` wakes the long-polls held by other copies | [§4.1](#how-replicas-cooperate) |
 
 </details>
@@ -2000,9 +2001,9 @@ Start at the top left, and take only the steps you need. The words on each arrow
 | Step | You'd notice | What to do |
 |---|---|---|
 | **More server copies** | The servers' CPU stays high | Raise the number of copies in the Helm values. For more than seven, PostgreSQL has to allow more connections ([§5.6](#56-operational-notes)). The chart has no autoscaler |
-| **Bigger database** | The database's CPU or disk stays busy, or the alerts for late reports and slow checks fire ([§11](#11-observability)) | Give PostgreSQL more CPU, memory and faster disk. One database should handle several thousand events a second ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)) |
+| **Bigger database** | The database's CPU or disk stays busy, or the alerts for late reports and slow checks fire ([§11](#11-observability)) | Give PostgreSQL more CPU, memory and faster disk. One database should handle several thousand events a second ([ADR-002](adr/ADR-002-postgresql-only-infrastructure.md)) |
 | **Read replica for history** (later) | Charts and run lists slow down everything else | Let `history` read from a second, read-only copy of the database. It never writes, so it can move on its own |
-| **Own service for run reports** (later) | More than about 10,000 events a second | Split `ingest` out along its module boundary ([ADR-003](../decisions/ADR-003-modular-monolith-server.md)). The database is the limit by then, so the PostgreSQL-only choice ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)) is reviewed at the same time |
+| **Own service for run reports** (later) | More than about 10,000 events a second | Split `ingest` out along its module boundary ([ADR-003](adr/ADR-003-modular-monolith-server.md)). The database is the limit by then, so the PostgreSQL-only choice ([ADR-002](adr/ADR-002-postgresql-only-infrastructure.md)) is reviewed at the same time |
 
 ---
 
@@ -2026,7 +2027,7 @@ Start at the top left, and take only the steps you need. The words on each arrow
 
 ### 10.1 High availability
 
-> **In short:** The parts that must always work have a second one ready. If one fails, the other takes over: within seconds for the server, and within a minute or two for the database. The target for the server is 99.5%, which leaves room for about 3.6 hours of downtime a month ([HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity)).
+> **In short:** The parts that must always work have a second one ready. If one fails, the other takes over: within seconds for the server, and within a minute or two for the database. The target for the server is 99.5%, which leaves room for about 3.6 hours of downtime a month ([HLD §11](architecture.md#11-non-functional-requirements-and-capacity)).
 
 **What takes over**
 
@@ -2071,11 +2072,11 @@ Read it top to bottom. The job never notices the outage.
 | Part | Mechanism | Spec |
 |---|---|---|
 | Server | Topology spread across zones; PodDisruptionBudget (`minAvailable: 1`); a copy gets traffic only once it's ready; a copy that shuts down answers its open long-polls with `204`. There's no leader to replace: `SKIP LOCKED` and advisory locks share out the work | [§5.1](#51-topology-aws-reference), [§4.1](#how-replicas-cooperate) |
-| PostgreSQL | Multi-AZ standby with automatic failover. Time limits make sure that dead connections are noticed within seconds. Then the connection pool reconnects, and so does the `LISTEN` connection, which wakes every waiting connector | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify), [§10.15](03-low-level-design.md#1015-database-time-limits) |
-| Kubernetes agent | Leader election with a Lease (15 s). The new leader reads all Jobs from the Kubernetes API again | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent) |
+| PostgreSQL | Multi-AZ standby with automatic failover. Time limits make sure that dead connections are noticed within seconds. Then the connection pool reconnects, and so does the `LISTEN` connection, which wakes every waiting connector | [LLD §10.8](low-level-design.md#108-long-poll-and-listennotify), [§10.15](low-level-design.md#1015-database-time-limits) |
+| Kubernetes agent | Leader election with a Lease (15 s). The new leader reads all Jobs from the Kubernetes API again | [LLD §11.3](low-level-design.md#113-kubernetes-agent) |
 | Load balancer | Managed and Multi-AZ | [§5.1](#51-topology-aws-reference) |
-| Connector | `EventBuffer` for 10,000 events; the wait between two tries grows from 1 s to 60 s, with jitter; fails open | [LLD §11.1](03-low-level-design.md#111-connector-core) |
-| Checks after an outage | A copy starts them once it has reached the database for 90 s without a failure (`agent-silent-after`) | [LLD §10.4](03-low-level-design.md#104-evaluator-loop), [§10.5](03-low-level-design.md#105-missed-runs) |
+| Connector | `EventBuffer` for 10,000 events; the wait between two tries grows from 1 s to 60 s, with jitter; fails open | [LLD §11.1](low-level-design.md#111-connector-core) |
+| Checks after an outage | A copy starts them once it has reached the database for 90 s without a failure (`agent-silent-after`) | [LLD §10.4](low-level-design.md#104-evaluator-loop), [§10.5](low-level-design.md#105-missed-runs) |
 
 </details>
 
@@ -2144,22 +2145,22 @@ Read it left to right. Recovery plans call the first gap the *recovery-point obj
 
 | What fails | Mechanism | Spec |
 |---|---|---|
-| One server copy | Its long-polls end, and the connectors poll again. PostgreSQL releases the locks of a connection that has ended, so another copy picks up the work. If the copy vanished without closing its connections, that takes 15 s at most | [LLD §10.4](03-low-level-design.md#104-evaluator-loop), [§10.8](03-low-level-design.md#108-long-poll-and-listennotify), [§10.15](03-low-level-design.md#1015-database-time-limits) |
-| All server copies, PostgreSQL | Connectors get no answer, or `503` with `Retry-After`, and send the same batch again for as long as it takes. Without PostgreSQL, no copy is ready, so the load balancer answers in their place. After 90 s without a poll, a registration runs out, and the connector registers again | [LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores), [§11.1](03-low-level-design.md#111-connector-core) |
-| Wake-up connection | It uses `LISTEN` and `NOTIFY`. When it has been quiet for 10 s, the server tests it with `SELECT 1`. Until it's back, a connector finds changes with its next poll, so after 30 s at most | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify) |
-| One batch | The server answered `500` ten times, over about 2 minutes. The connector then registers again, and the server ends the missing runs as `LOST` (`NO_REPORT`). `jobplane.connector.events.dropped` counts the events | [LLD §11.1](03-low-level-design.md#111-connector-core) |
-| A step inside the server | Its event stays in `event_publication`. `EventRepublisher` tries it again after 1, 5 and 15 minutes, then every hour, for 24 hours, and once more after each start. `jobplane.events.oldest_unfinished` shows its age | [LLD §10.17](03-low-level-design.md#1017-internal-events-that-arent-handled) |
-| Daily history tables | `PartitionMaintenance` runs hourly and when a copy starts. It creates every missing partition, from the oldest day still kept to 7 days ahead. So runs from before the install have a place too | [LLD §10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling) |
-| Identity provider | Sessions are in PostgreSQL, and still end when their time is up. JWTs are checked with the provider's signing keys. The server loads them again after 5 minutes, and if it can't, it uses the old ones for up to 24 hours. It asks for the provider's settings on first use, so a copy can start during the outage. Such a copy has no keys yet and answers automation with `503`. Connectors use tokens that Jobplane issues itself | [§6.5](#65-credential-planes), [LLD §12.7](03-low-level-design.md#127-when-the-identity-provider-is-down) |
-| Channels | Each message is a stored row. `DeliverySender` tries it again after 1, 5 and 15 minutes, then every hour. A circuit breaker for each channel keeps a dead one from slowing down the others. If the server stops before it has written that row, another copy does it within about 2 minutes | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§10.17](03-low-level-design.md#1017-internal-events-that-arent-handled) |
-| Kubernetes API | The agent can't renew its Lease, so it signs off and restarts until the API answers. Then it reads all Jobs again | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent) |
-| Crash, lost network | `AgentLivenessScanner` marks the instance `SILENT` and ends its runs as `LOST` (`INSTANCE_SILENT`) | [LLD §10.7](03-low-level-design.md#107-agent-liveness-and-silent-services) |
-| Shutdown | The connector reports `INTERRUPTED` (`SHUTDOWN`), then signs off | [LLD §11.1](03-low-level-design.md#111-connector-core) |
-| Restart without Jobplane | Failing open is a design choice ([ADR-005](../decisions/ADR-005-desired-state-and-one-shot-commands.md)). A pause on a CronJob stays, because it's stored in the cluster | [LLD §10.12](03-low-level-design.md#1012-registering-again-outages-and-restores) |
-| Full memory | `EventBuffer` drops its oldest event for each new one, and counts it in the same metric | [LLD §11.1](03-low-level-design.md#111-connector-core) |
-| Token | On `401` or `403`, the connector keeps its batch and tries again every 5 minutes | [LLD §11.1](03-low-level-design.md#111-connector-core) |
-| Kubernetes agent | Its runs stay in flight while it's silent. After a restart, it reports the Jobs it can see, up to 7 days back. Reports the server already has change nothing | [LLD §10.7](03-low-level-design.md#107-agent-liveness-and-silent-services), [§11.3](03-low-level-design.md#113-kubernetes-agent) |
-| Clock | Every poll carries the instance's time. The warning is raised when ShedLock's `lockAtLeastFor` is shorter than the gap between two copies plus 1 s | [LLD §10.3](03-low-level-design.md#103-double-runs) |
+| One server copy | Its long-polls end, and the connectors poll again. PostgreSQL releases the locks of a connection that has ended, so another copy picks up the work. If the copy vanished without closing its connections, that takes 15 s at most | [LLD §10.4](low-level-design.md#104-evaluator-loop), [§10.8](low-level-design.md#108-long-poll-and-listennotify), [§10.15](low-level-design.md#1015-database-time-limits) |
+| All server copies, PostgreSQL | Connectors get no answer, or `503` with `Retry-After`, and send the same batch again for as long as it takes. Without PostgreSQL, no copy is ready, so the load balancer answers in their place. After 90 s without a poll, a registration runs out, and the connector registers again | [LLD §10.12](low-level-design.md#1012-registering-again-outages-and-restores), [§11.1](low-level-design.md#111-connector-core) |
+| Wake-up connection | It uses `LISTEN` and `NOTIFY`. When it has been quiet for 10 s, the server tests it with `SELECT 1`. Until it's back, a connector finds changes with its next poll, so after 30 s at most | [LLD §10.8](low-level-design.md#108-long-poll-and-listennotify) |
+| One batch | The server answered `500` ten times, over about 2 minutes. The connector then registers again, and the server ends the missing runs as `LOST` (`NO_REPORT`). `jobplane.connector.events.dropped` counts the events | [LLD §11.1](low-level-design.md#111-connector-core) |
+| A step inside the server | Its event stays in `event_publication`. `EventRepublisher` tries it again after 1, 5 and 15 minutes, then every hour, for 24 hours, and once more after each start. `jobplane.events.oldest_unfinished` shows its age | [LLD §10.17](low-level-design.md#1017-internal-events-that-arent-handled) |
+| Daily history tables | `PartitionMaintenance` runs hourly and when a copy starts. It creates every missing partition, from the oldest day still kept to 7 days ahead. So runs from before the install have a place too | [LLD §10.11](low-level-design.md#1011-partitions-retention-and-downsampling) |
+| Identity provider | Sessions are in PostgreSQL, and still end when their time is up. JWTs are checked with the provider's signing keys. The server loads them again after 5 minutes, and if it can't, it uses the old ones for up to 24 hours. It asks for the provider's settings on first use, so a copy can start during the outage. Such a copy has no keys yet and answers automation with `503`. Connectors use tokens that Jobplane issues itself | [§6.5](#65-credential-planes), [LLD §12.7](low-level-design.md#127-when-the-identity-provider-is-down) |
+| Channels | Each message is a stored row. `DeliverySender` tries it again after 1, 5 and 15 minutes, then every hour. A circuit breaker for each channel keeps a dead one from slowing down the others. If the server stops before it has written that row, another copy does it within about 2 minutes | [LLD §10.16](low-level-design.md#1016-sending-notifications), [§10.17](low-level-design.md#1017-internal-events-that-arent-handled) |
+| Kubernetes API | The agent can't renew its Lease, so it signs off and restarts until the API answers. Then it reads all Jobs again | [LLD §11.3](low-level-design.md#113-kubernetes-agent) |
+| Crash, lost network | `AgentLivenessScanner` marks the instance `SILENT` and ends its runs as `LOST` (`INSTANCE_SILENT`) | [LLD §10.7](low-level-design.md#107-agent-liveness-and-silent-services) |
+| Shutdown | The connector reports `INTERRUPTED` (`SHUTDOWN`), then signs off | [LLD §11.1](low-level-design.md#111-connector-core) |
+| Restart without Jobplane | Failing open is a design choice ([ADR-005](adr/ADR-005-desired-state-and-one-shot-commands.md)). A pause on a CronJob stays, because it's stored in the cluster | [LLD §10.12](low-level-design.md#1012-registering-again-outages-and-restores) |
+| Full memory | `EventBuffer` drops its oldest event for each new one, and counts it in the same metric | [LLD §11.1](low-level-design.md#111-connector-core) |
+| Token | On `401` or `403`, the connector keeps its batch and tries again every 5 minutes | [LLD §11.1](low-level-design.md#111-connector-core) |
+| Kubernetes agent | Its runs stay in flight while it's silent. After a restart, it reports the Jobs it can see, up to 7 days back. Reports the server already has change nothing | [LLD §10.7](low-level-design.md#107-agent-liveness-and-silent-services), [§11.3](low-level-design.md#113-kubernetes-agent) |
+| Clock | Every poll carries the instance's time. The warning is raised when ShedLock's `lockAtLeastFor` is shorter than the gap between two copies plus 1 s | [LLD §10.3](low-level-design.md#103-double-runs) |
 
 </details>
 
@@ -2258,19 +2259,19 @@ If an app team reports a problem, start with the logs: when a connector gives up
 |---|---|---|
 | No server copy answers | `up`, which Prometheus sets for everything it collects from | `absent(up{job="jobplane-server"} == 1)` for 2 minutes, with the job name from your setup. It also fires when there's no copy left to ask |
 | The checks have stopped | `jobplane.evaluator.last_success` | `time() - max(jobplane_evaluator_last_success_seconds) > 300`. The newest time of all copies counts |
-| Slow checks | `jobplane.evaluator.tick.duration` | Average above 2 s for 10 minutes. A round that's behind uses up its 2 s ([LLD §10.4](03-low-level-design.md#104-evaluator-loop)) |
+| Slow checks | `jobplane.evaluator.tick.duration` | Average above 2 s for 10 minutes. A round that's behind uses up its 2 s ([LLD §10.4](low-level-design.md#104-evaluator-loop)) |
 | Late reports | `jobplane.ingest.lag` | The share that took over 30 s, added up over all copies: `1 - sum(rate(jobplane_ingest_lag_seconds_bucket{le="30.0"}[10m])) / sum(rate(jobplane_ingest_lag_seconds_count[10m])) > 0.05` |
 | Turned-down reports | `jobplane.ingest.events` | `outcome="rejected"` above 1% of all events for 10 minutes. The tag `code` says why, for example `TIMESTAMP_OUT_OF_RANGE` |
-| Undelivered messages | `jobplane.notifications.oldest_waiting`, `jobplane.notifications.deliveries` | The first one above 900 (seconds), or any `outcome="failed"` in the second ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)) |
+| Undelivered messages | `jobplane.notifications.oldest_waiting`, `jobplane.notifications.deliveries` | The first one above 900 (seconds), or any `outcome="failed"` in the second ([LLD §10.16](low-level-design.md#1016-sending-notifications)) |
 | Missing connectors | `jobplane.agents.connected`, `jobplane.control.longpoll.waiters` | Either drops by more than 20% within 5 minutes |
 | Unstable wake-up connection | `jobplane.control.notify.reconnects` | More than 3 in 10 minutes |
 | Late maintenance | `jobplane.maintenance.last_success`, one for each `task` | `partitions`, `retention` and `downsampling`: 2 hours. `learning` and `keys`: 26 hours. `republish`, which runs every minute: 10 minutes. The newest time of all copies counts |
-| A stuck step | `jobplane.events.oldest_unfinished` | Above 600 (seconds). The highest number of all copies counts ([LLD §10.17](03-low-level-design.md#1017-internal-events-that-arent-handled)) |
+| A stuck step | `jobplane.events.oldest_unfinished` | Above 600 (seconds). The highest number of all copies counts ([LLD §10.17](low-level-design.md#1017-internal-events-that-arent-handled)) |
 | Server errors | `jobplane.api.errors` | Any increase. The tag `api` says which one was called: `connect` or `management` |
-| Deadlocks | `jobplane.db.deadlocks` | Any increase ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)) |
+| Deadlocks | `jobplane.db.deadlocks` | Any increase ([LLD §10.14](low-level-design.md#1014-lock-order-and-deadlocks)) |
 | Connector under pressure | `jobplane.connector.buffer.size`, `jobplane.connector.events.dropped` | Above 8,000 of 10,000 events, or any dropped. The tag `reason` says why. `jobplane.connector.ship.failures` counts the tries that failed |
 
-Useful for charts, without an alert: `jobplane.ingest.batch.duration`, `jobplane.evaluator.jobs.checked`, `jobplane.findings`, `jobplane.alerts.active` and `jobplane.control.commands`. The full list with all tags is in [LLD §14](03-low-level-design.md#14-observability).
+Useful for charts, without an alert: `jobplane.ingest.batch.duration`, `jobplane.evaluator.jobs.checked`, `jobplane.findings`, `jobplane.alerts.active` and `jobplane.control.commands`. The full list with all tags is in [LLD §14](low-level-design.md#14-observability).
 
 Prometheus changes the names a little: dots become underscores, and counters end in `_total`. So `jobplane.ingest.events` becomes `jobplane_ingest_events_total`. Every counter is there from the start, at 0. That way, an alert also catches the first case of something rare, such as a deadlock.
 
@@ -2281,14 +2282,14 @@ Prometheus changes the names a little: dots become underscores, and counters end
 
 | Signal | How it's made | Spec |
 |---|---|---|
-| Health checks | Spring Boot Actuator, on the management port: `/actuator/health/liveness` (restart this copy?) and `/actuator/health/readiness` (send it requests?). Only the second one looks at the database | [§5.6](#56-operational-notes), [LLD §14](03-low-level-design.md#14-observability) |
-| Metrics | Micrometer, at `/actuator/prometheus` on the same port. The server chart can install a ServiceMonitor for it, and the agent chart a PodMonitor for the agent | [§5.2](#52-what-the-helm-charts-install), [LLD §14](03-low-level-design.md#14-observability) |
-| Logs | Spring Boot's structured logging, as JSON. Lines carry `traceId`, `spanId`, `environment`, `agentId`, `jobId` and `runId`. Major events are logged at info, failures at error | [LLD §14](03-low-level-design.md#14-observability) |
-| Traces | OpenTelemetry spans for each API call, event batch, batch of checks and notification. The server sends them to `management.opentelemetry.tracing.export.otlp.endpoint`, over HTTP. Without that setting, it sends none | [LLD §13](03-low-level-design.md#13-configuration-properties), [§14](03-low-level-design.md#14-observability) |
-| Links from a run | An in-app connector sends the job's own `traceId` with its report, if the app uses Micrometer Tracing, Spring Cloud Sleuth or OpenTelemetry. `jobplane.server.ui.trace-url-template` and `jobplane.server.ui.logs-url-template` turn it and the pod's name into links. Without them, the links are hidden. A link leads somewhere only if the app has recorded that trace | [LLD §11.2](03-low-level-design.md#112-spring-boot-starter), [§13](03-low-level-design.md#13-configuration-properties) |
-| Audit trail | A row in `audit_event` for every change. Admins read it in the UI or through `/api/v1/audit-events` | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
-| Connector, in your app | Its metrics, `jobplane.connector.*`, appear next to the app's own, if the app uses Micrometer. It also adds an entry to the app's health check. That entry always says `UP`, so an outage of Jobplane never makes your app look ill | [LLD §11.1](03-low-level-design.md#111-connector-core), [§11.2](03-low-level-design.md#112-spring-boot-starter) |
-| Kubernetes agent | Health checks and the same `jobplane.connector.*` metrics, on a port of its own (8081) | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent) |
+| Health checks | Spring Boot Actuator, on the management port: `/actuator/health/liveness` (restart this copy?) and `/actuator/health/readiness` (send it requests?). Only the second one looks at the database | [§5.6](#56-operational-notes), [LLD §14](low-level-design.md#14-observability) |
+| Metrics | Micrometer, at `/actuator/prometheus` on the same port. The server chart can install a ServiceMonitor for it, and the agent chart a PodMonitor for the agent | [§5.2](#52-what-the-helm-charts-install), [LLD §14](low-level-design.md#14-observability) |
+| Logs | Spring Boot's structured logging, as JSON. Lines carry `traceId`, `spanId`, `environment`, `agentId`, `jobId` and `runId`. Major events are logged at info, failures at error | [LLD §14](low-level-design.md#14-observability) |
+| Traces | OpenTelemetry spans for each API call, event batch, batch of checks and notification. The server sends them to `management.opentelemetry.tracing.export.otlp.endpoint`, over HTTP. Without that setting, it sends none | [LLD §13](low-level-design.md#13-configuration-properties), [§14](low-level-design.md#14-observability) |
+| Links from a run | An in-app connector sends the job's own `traceId` with its report, if the app uses Micrometer Tracing, Spring Cloud Sleuth or OpenTelemetry. `jobplane.server.ui.trace-url-template` and `jobplane.server.ui.logs-url-template` turn it and the pod's name into links. Without them, the links are hidden. A link leads somewhere only if the app has recorded that trace | [LLD §11.2](low-level-design.md#112-spring-boot-starter), [§13](low-level-design.md#13-configuration-properties) |
+| Audit trail | A row in `audit_event` for every change. Admins read it in the UI or through `/api/v1/audit-events` | [LLD §10.13](low-level-design.md#1013-audit-trail) |
+| Connector, in your app | Its metrics, `jobplane.connector.*`, appear next to the app's own, if the app uses Micrometer. It also adds an entry to the app's health check. That entry always says `UP`, so an outage of Jobplane never makes your app look ill | [LLD §11.1](low-level-design.md#111-connector-core), [§11.2](low-level-design.md#112-spring-boot-starter) |
+| Kubernetes agent | Health checks and the same `jobplane.connector.*` metrics, on a port of its own (8081) | [LLD §11.3](low-level-design.md#113-kubernetes-agent) |
 
 </details>
 
@@ -2352,7 +2353,7 @@ Read it top to bottom. Each row has to pass before the next one starts.
 | **Container images:** the server with its UI, and the Kubernetes agent | Whoever runs Jobplane | GitHub's container registry | A signed record says where it was built |
 | **Helm charts:** one for the server, one for the agent | Whoever runs Jobplane | GitHub's container registry | A signed record says where it was built |
 | **Java libraries:** the Spring Boot starter, and the two libraries it's built on | App teams | Maven Central | Signed with the project's key |
-| **API descriptions:** OpenAPI for both APIs, and JSON Schemas for the connectors' messages | Anyone who writes a script or a connector | The release page on GitHub | GitHub signs the list of files, and nobody can change them later |
+| **API descriptions:** the OpenAPI files of both APIs | Anyone who writes a script or a connector | The release page on GitHub | GitHub signs the list of files, and nobody can change them later |
 | **Lists of libraries** (SBOM): one each for the server, the UI and the Kubernetes agent | Security teams | The release page on GitHub | GitHub signs the list of files, and nobody can change them later |
 
 `jobctl`, the command-line tool, follows in the next release. A library on Maven Central can't be changed or taken back, so a mistake there needs a new version.
@@ -2435,19 +2436,19 @@ Read it left to right. The boxes with a thick border run the new version. At eve
 
 | Check | How it's built | Spec |
 |---|---|---|
-| Module boundaries | `ApplicationModules.verify()` in `ModularityTests` | [LLD §3](03-low-level-design.md#3-server-package-structure) |
-| A permission check on every endpoint | `EndpointPermissionCheck` stops the server's start if an endpoint has none. `EndpointPermissionTest` calls each one as five different callers, from someone who isn't signed in to someone with the right role | [LLD §12.3](03-low-level-design.md#123-authorization) |
-| Unit and integration tests | JUnit, Mockito and AssertJ, with a real local PostgreSQL. JaCoCo requires 90% of lines and branches in each module | [LLD §15](03-low-level-design.md#15-testing-strategy) |
+| Module boundaries | `ApplicationModules.verify()` in `ModularityTests` | [LLD §3](low-level-design.md#3-server-package-structure) |
+| A permission check on every endpoint | `EndpointPermissionCheck` stops the server's start if an endpoint has none. `EndpointPermissionTest` calls each one as five different callers, from someone who isn't signed in to someone with the right role | [LLD §12.3](low-level-design.md#123-authorization) |
+| Unit and integration tests | JUnit, Mockito and AssertJ, with a real local PostgreSQL. JaCoCo requires 90% of lines and branches in each module | [LLD §15](low-level-design.md#15-testing-strategy) |
 | Formatting | Spotless | [§17](#17-appendix-technology-inventory) |
-| Connector matrix | Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 | [ADR-013](../decisions/ADR-013-connector-compatibility-java11.md) |
-| Older connectors | Every release adds the messages of its connectors to the test data. Every build sends all of them to the server, and checks them against the JSON Schemas | [LLD §15](03-low-level-design.md#15-testing-strategy), [§6](03-low-level-design.md#6-connector-protocol-contract) |
-| Security scan | Grype, for the three lists of libraries and both images. It needs no key, so it also works for pull requests from forks. Every night, the same for the newest release, and OWASP Dependency-Check as a second opinion on the Java libraries | [LLD §16.4](03-low-level-design.md#164-publishing-a-release), [§13](#13-security--compliance-summary) |
-| Whole system and UI | Every business flow on the Docker Compose stack: the happy path and the main failure path. Playwright drives the UI in Chromium, Firefox and WebKit | [LLD §15](03-low-level-design.md#15-testing-strategy) |
-| Kubernetes agent | On pull requests against fabric8's mock server, and every night on `kind`, a small real cluster | [LLD §15](03-low-level-design.md#15-testing-strategy) |
-| Upgrade and back | The newest release on the Docker Compose stack, upgraded while reports keep coming in, and then taken back. Before a release, with a database of about 20 GB | [LLD §15](03-low-level-design.md#15-testing-strategy) |
-| Load tests | Gatling, with 1,000 simulated app instances on the sizes from [§14](#14-capacity--sizing-assumptions). In one step a server copy stops, and in another every run fails. This test and the upgrade test need a bigger machine than GitHub's free ones | [LLD §15](03-low-level-design.md#15-testing-strategy) |
-| Publishing | A GitHub Actions workflow with a protected environment. Artifact attestations for images and charts, a GPG signature for Maven Central, and immutable releases | [LLD §16.4](03-low-level-design.md#164-publishing-a-release) |
-| Images | Spring Boot's buildpacks, told to keep memory free for 50 threads instead of 250 | [LLD §2](03-low-level-design.md#2-maven-modules-and-dependencies) |
+| Connector matrix | Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 | [ADR-013](adr/ADR-013-connector-compatibility-java11.md) |
+| Older connectors | Every release adds the messages of its connectors to the test data. Every build sends all of them to the server, and checks them against the contract | [LLD §15](low-level-design.md#15-testing-strategy), [§6](low-level-design.md#6-connector-protocol-contract) |
+| Security scan | Grype, for the three lists of libraries and both images. It needs no key, so it also works for pull requests from forks. Every night, the same for the newest release, and OWASP Dependency-Check as a second opinion on the Java libraries | [LLD §16.4](low-level-design.md#164-publishing-a-release), [§13](#13-security--compliance-summary) |
+| Whole system and UI | Every business flow on the Docker Compose stack: the happy path and the main failure path. Playwright drives the UI in Chromium, Firefox and WebKit | [LLD §15](low-level-design.md#15-testing-strategy) |
+| Kubernetes agent | On pull requests against fabric8's mock server, and every night on `kind`, a small real cluster | [LLD §15](low-level-design.md#15-testing-strategy) |
+| Upgrade and back | The newest release on the Docker Compose stack, upgraded while reports keep coming in, and then taken back. Before a release, with a database of about 20 GB | [LLD §15](low-level-design.md#15-testing-strategy) |
+| Load tests | Gatling, with 1,000 simulated app instances on the sizes from [§14](#14-capacity--sizing-assumptions). In one step a server copy stops, and in another every run fails. This test and the upgrade test need a bigger machine than GitHub's free ones | [LLD §15](low-level-design.md#15-testing-strategy) |
+| Publishing | A GitHub Actions workflow with a protected environment. Artifact attestations for images and charts, a GPG signature for Maven Central, and immutable releases | [LLD §16.4](low-level-design.md#164-publishing-a-release) |
+| Images | Spring Boot's buildpacks, told to keep memory free for 50 threads instead of 250 | [LLD §2](low-level-design.md#2-maven-modules-and-dependencies) |
 
 </details>
 
@@ -2458,15 +2459,15 @@ Read it left to right. The boxes with a thick border run the new version. At eve
 |---|---|
 | One new copy at a time | A rolling update with `maxUnavailable: 0` and `maxSurge: 1` |
 | Only one copy updates the database | Flyway runs when a copy starts, and takes a lock in PostgreSQL. Other new copies wait for it, for as long as it takes (`lock-retry-count: -1`) |
-| A long update isn't cut off | The chart's startup probe gives a copy 10 minutes before Kubernetes restarts it ([LLD §16.3](03-low-level-design.md#163-updating-the-database)) |
+| A long update isn't cut off | The chart's startup probe gives a copy 10 minutes before Kubernetes restarts it ([LLD §16.3](low-level-design.md#163-updating-the-database)) |
 | No update is left half done | Every migration runs in one transaction. If it's cut off, PostgreSQL undoes it |
 | Nobody skips a version by mistake | A new copy checks the age of the database before it changes anything. Otherwise it could remove something that the old copies still use |
-| The update doesn't disturb old copies | The *expand, then contract* pattern: a release only adds, and a column is dropped one release after the code has stopped using it. Status values and stored internal events follow the same rule ([LLD §16.2](03-low-level-design.md#162-what-two-versions-share)) |
+| The update doesn't disturb old copies | The *expand, then contract* pattern: a release only adds, and a column is dropped one release after the code has stopped using it. Status values and stored internal events follow the same rule ([LLD §16.2](low-level-design.md#162-what-two-versions-share)) |
 | An old copy can start on a newer database | Flyway ignores migrations that are newer than the ones it knows (`*:future`, its default) |
-| The update doesn't hold up reports | A migration waits 2 s at most for a lock ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)). If it doesn't get it, the copy stops, and Kubernetes starts it again |
-| Server and connector can differ | Both ignore fields they don't know. An event of an unknown type is turned down alone, and the rest of its batch is stored ([HLD §4](02-high-level-design.md#4-connector-protocol)). A breaking change would mean `/connect/v2` next to v1 |
-| An open page can differ from the server | The management API only grows, too. Every answer names the server's version, so the page notices the upgrade ([LLD §16.5](03-low-level-design.md#165-the-ui-during-an-upgrade)) |
-| The Kubernetes agent hands over | Leader election with a Lease of 15 s ([LLD §11.3](03-low-level-design.md#113-kubernetes-agent)) |
+| The update doesn't hold up reports | A migration waits 2 s at most for a lock ([LLD §10.15](low-level-design.md#1015-database-time-limits)). If it doesn't get it, the copy stops, and Kubernetes starts it again |
+| Server and connector can differ | Both ignore fields they don't know. An event of an unknown type is turned down alone, and the rest of its batch is stored ([HLD §4](architecture.md#4-connector-protocol)). A breaking change would mean `/connect/v2` next to v1 |
+| An open page can differ from the server | The management API only grows, too. Every answer names the server's version, so the page notices the upgrade ([LLD §16.5](low-level-design.md#165-the-ui-during-an-upgrade)) |
+| The Kubernetes agent hands over | Leader election with a Lease of 15 s ([LLD §11.3](low-level-design.md#113-kubernetes-agent)) |
 
 </details>
 
@@ -2534,7 +2535,7 @@ Read it from the top, and each row left to right. The first check is your firewa
 
 - **An auditor can look for themselves.** The role `AUDITOR` shows the audit trail, the roles and the list of tokens, and can't change anything.
 - **The audit trail covers changes made in Jobplane, and nothing else.** You won't find who read a job log there, who changed a job some other way, such as with `kubectl`, or who changed the server's own settings, such as the first admins. Sign-ins are in your identity provider's log.
-- **Removing secrets has its limits.** Jobplane knows them by their shape, so a password that stands alone in a sentence stays. That's why only an `OPERATOR` or `ADMIN` can read job logs in production, and why alert messages quote neither logs nor error messages ([LLD §12.9](03-low-level-design.md#129-secrets-in-what-jobs-write)).
+- **Removing secrets has its limits.** Jobplane knows them by their shape, so a password that stands alone in a sentence stays. That's why only an `OPERATOR` or `ADMIN` can read job logs in production, and why alert messages quote neither logs nor error messages ([LLD §12.9](low-level-design.md#129-secrets-in-what-jobs-write)).
 - **Jobplane has no certificate of its own,** such as SOC 2 or ISO 27001. You run it yourself, so it becomes part of your own audit.
 
 <details>
@@ -2542,17 +2543,17 @@ Read it from the top, and each row left to right. The first check is your firewa
 
 | Area | Controls | Spec |
 |---|---|---|
-| Authentication | OIDC through a backend-for-frontend for people, with sign-ins of 8 hours at most (`SessionMaxAgeFilter`); JWT with an audience check for automation; opaque agent tokens for connectors, stored as SHA-256 hashes and limited to one environment | [LLD §12.1](03-low-level-design.md#121-filter-chains), [§12.2](03-low-level-design.md#122-agent-tokens), [§12.8](03-low-level-design.md#128-how-long-a-sign-in-lasts), [ADR-008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md) |
-| Authorization | `VIEWER`, `OPERATOR`, `AUDITOR` and `ADMIN` per environment; every endpoint names the permission it needs, or the server doesn't start; whatever belongs to all environments needs a role for all of them; capabilities declared by connectors | [LLD §12.3](03-low-level-design.md#123-authorization), [HLD §10](02-high-level-design.md#10-access-model) |
-| Isolation | One organization per installation; connectors get only what belongs to their token's environment, and people only what belongs to environments where they have a role. Anything else answers `404` | [§7.5](#75-isolation-model), [ADR-009](../decisions/ADR-009-single-tenant-per-install.md) |
-| Control safety | Existing jobs only; Kubernetes permissions bound per namespace; the right to create Jobs only in namespaces with run now; `ValidatingAdmissionPolicy` for the agent; read-only mode | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent), [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
-| Data protection | TLS `verify-full` to PostgreSQL; HTTPS, STARTTLS or TLS for calls to the outside; connectors refuse an `http://` address unless their settings allow it; AES-256-GCM for channel settings; encryption at rest by the database platform, backups included | [§6.2](#62-network-flows-and-ports), [LLD §12.5](03-low-level-design.md#125-secrets-at-rest) |
-| Secrets | Secret store only; database credentials are changed there; numbered encryption keys, and `ChannelKeyRotation` encrypts everything again with the newest one | [§6.4](#64-controls-by-layer), [LLD §12.5](03-low-level-design.md#125-secrets-at-rest) |
-| Privacy | `SecretRedactor` in the connector and `RedactionService` on the server, for logs, error messages and command results; log excerpts kept for 14 days; retention settings for each kind of history | [§7.6](#76-backup-retention-and-privacy), [LLD §12.9](03-low-level-design.md#129-secrets-in-what-jobs-write), [§13](03-low-level-design.md#13-configuration-properties) |
-| Edge | Web firewall (WAF) with rate-based rules; optional IP allow-list for the UI and `/api/v1`; in the server, body limits, and a Resilience4j `RateLimiter` per token and per instance | [§6.4](#64-controls-by-layer), [LLD §12.4](03-low-level-design.md#124-input-limits) |
-| Egress | `OutboundUrlValidator`, and an address filter in the HTTP client (SSRF guard); optional network allow-list | [LLD §12.6](03-low-level-design.md#126-outbound-calls) |
-| Supply chain | No third-party runtime dependencies in the in-app connector; Grype on every pull request and every night, and OWASP Dependency-Check every night; artifact attestations and GPG signatures; an SBOM each for the server, the UI and the Kubernetes agent | [LLD §16.4](03-low-level-design.md#164-publishing-a-release) |
-| Auditability | Rows in `audit_event`, written from events that are stored together with the change; an integration test finds any endpoint that changes something without leaving an entry; `retention.audit` is 365 days | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
+| Authentication | OIDC through a backend-for-frontend for people, with sign-ins of 8 hours at most (`SessionMaxAgeFilter`); JWT with an audience check for automation; opaque agent tokens for connectors, stored as SHA-256 hashes and limited to one environment | [LLD §12.1](low-level-design.md#121-filter-chains), [§12.2](low-level-design.md#122-agent-tokens), [§12.8](low-level-design.md#128-how-long-a-sign-in-lasts), [ADR-008](adr/ADR-008-authentication-bff-and-agent-tokens.md) |
+| Authorization | `VIEWER`, `OPERATOR`, `AUDITOR` and `ADMIN` per environment; every endpoint names the permission it needs, or the server doesn't start; whatever belongs to all environments needs a role for all of them; capabilities declared by connectors | [LLD §12.3](low-level-design.md#123-authorization), [HLD §10](architecture.md#10-access-model) |
+| Isolation | One organization per installation; connectors get only what belongs to their token's environment, and people only what belongs to environments where they have a role. Anything else answers `404` | [§7.5](#75-isolation-model), [ADR-009](adr/ADR-009-single-tenant-per-install.md) |
+| Control safety | Existing jobs only; Kubernetes permissions bound per namespace; the right to create Jobs only in namespaces with run now; `ValidatingAdmissionPolicy` for the agent; read-only mode | [LLD §11.3](low-level-design.md#113-kubernetes-agent), [ADR-011](adr/ADR-011-control-limited-to-defined-jobs.md) |
+| Data protection | TLS `verify-full` to PostgreSQL; HTTPS, STARTTLS or TLS for calls to the outside; connectors refuse an `http://` address unless their settings allow it; AES-256-GCM for channel settings; encryption at rest by the database platform, backups included | [§6.2](#62-network-flows-and-ports), [LLD §12.5](low-level-design.md#125-secrets-at-rest) |
+| Secrets | Secret store only; database credentials are changed there; numbered encryption keys, and `ChannelKeyRotation` encrypts everything again with the newest one | [§6.4](#64-controls-by-layer), [LLD §12.5](low-level-design.md#125-secrets-at-rest) |
+| Privacy | `SecretRedactor` in the connector and `RedactionService` on the server, for logs, error messages and command results; log excerpts kept for 14 days; retention settings for each kind of history | [§7.6](#76-backup-retention-and-privacy), [LLD §12.9](low-level-design.md#129-secrets-in-what-jobs-write), [§13](low-level-design.md#13-configuration-properties) |
+| Edge | Web firewall (WAF) with rate-based rules; optional IP allow-list for the UI and `/api/v1`; in the server, body limits, and a Resilience4j `RateLimiter` per token and per instance | [§6.4](#64-controls-by-layer), [LLD §12.4](low-level-design.md#124-input-limits) |
+| Egress | `OutboundUrlValidator`, and an address filter in the HTTP client (SSRF guard); optional network allow-list | [LLD §12.6](low-level-design.md#126-outbound-calls) |
+| Supply chain | No third-party runtime dependencies in the in-app connector; Grype on every pull request and every night, and OWASP Dependency-Check every night; artifact attestations and GPG signatures; an SBOM each for the server, the UI and the Kubernetes agent | [LLD §16.4](low-level-design.md#164-publishing-a-release) |
+| Auditability | Rows in `audit_event`, written from events that are stored together with the change; an integration test finds any endpoint that changes something without leaving an entry; `retention.audit` is 365 days | [LLD §10.13](low-level-design.md#1013-audit-trail) |
 
 </details>
 
@@ -2636,12 +2637,12 @@ A job that runs every few seconds takes less than one that runs every minute, be
 - **The reserve** of 10 GB is for dead rows, the write-ahead log and growth.
 - **Events:** 500 jobs × 2 instances × 2 events per run ÷ 5 seconds = 400 a second.
 - **Several instances at once:** jobs that run once a minute or less often keep a row for every run, on every instance. An every-minute job on two instances takes about 47 MB.
-- **When everything fails:** if every run of all 5,000 jobs failed for a whole day, that would add about 5 GB of logs. The reserve has room for it ([LLD §10.2](03-low-level-design.md#102-sampling-decision)).
-- **The server's memory:** of the 1 GiB, about 570 MB are for its data (the heap). The rest is for its code and its threads ([LLD §2](03-low-level-design.md#2-maven-modules-and-dependencies)).
-- **The agent's memory:** it remembers only what it needs. A CronJob with its last runs takes about 35 KB, measured with typical objects, so 3,000 of them take about 100 MB ([LLD §11.3](03-low-level-design.md#113-kubernetes-agent)).
-- **Database connections:** 10 are enough even for one server copy alone, because each save takes only about 15 ms ([LLD §10.15](03-low-level-design.md#1015-database-time-limits)).
+- **When everything fails:** if every run of all 5,000 jobs failed for a whole day, that would add about 5 GB of logs. The reserve has room for it ([LLD §10.2](low-level-design.md#102-sampling-decision)).
+- **The server's memory:** of the 1 GiB, about 570 MB are for its data (the heap). The rest is for its code and its threads ([LLD §2](low-level-design.md#2-maven-modules-and-dependencies)).
+- **The agent's memory:** it remembers only what it needs. A CronJob with its last runs takes about 35 KB, measured with typical objects, so 3,000 of them take about 100 MB ([LLD §11.3](low-level-design.md#113-kubernetes-agent)).
+- **Database connections:** 10 are enough even for one server copy alone, because each save takes only about 15 ms ([LLD §10.15](low-level-design.md#1015-database-time-limits)).
 
-The whole estimate is in [HLD §11](02-high-level-design.md#11-non-functional-requirements-and-capacity).
+The whole estimate is in [HLD §11](architecture.md#11-non-functional-requirements-and-capacity).
 
 </details>
 
@@ -2688,7 +2689,7 @@ Read it from left to right. The questions that could still change the whole desi
 
 | The design assumes | If that isn't true for you |
 |---|---|
-| **PostgreSQL 16 or newer** | Jobplane won't work. It supports no other database ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)) |
+| **PostgreSQL 16 or newer** | Jobplane won't work. It supports no other database ([ADR-002](adr/ADR-002-postgresql-only-infrastructure.md)) |
 | **An identity provider that speaks OIDC,** such as Okta, Entra ID or Keycloak | The server won't start without one. Only the trial setup brings its own |
 | **Your apps can reach the server over HTTPS** | Their jobs run as usual, but the reports wait in the app's memory, and once that's full, the oldest ones are lost. One outgoing connection is enough, also through a proxy. With an `http://` address, the app doesn't start, unless you've allowed it |
 | **The server can reach your alert channels,** such as Slack or your mail server | You still see every problem in the UI, but no message goes out |
@@ -2700,10 +2701,10 @@ Read it from left to right. The questions that could still change the whole desi
 
 | What could go wrong | What it would mean | The plan |
 |---|---|---|
-| **One connector doesn't fit** every version of Spring Boot, or harms an app | Several connectors to build and test, or teams that don't dare to use it | A small prototype has passed: with about 30 kinds of jobs on three generations of Spring, the apps behaved the same with it and without it. Next comes a trial with the real libraries, before anything else is built. If one connector isn't enough, there will be one for each generation of Spring Boot ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)) |
+| **One connector doesn't fit** every version of Spring Boot, or harms an app | Several connectors to build and test, or teams that don't dare to use it | A small prototype has passed: with about 30 kinds of jobs on three generations of Spring, the apps behaved the same with it and without it. Next comes a trial with the real libraries, before anything else is built. If one connector isn't enough, there will be one for each generation of Spring Boot ([ADR-013](adr/ADR-013-connector-compatibility-java11.md)) |
 | **The calculated sizes are too small** | Reports arrive late, or the disk fills up | Load tests on exactly the recommended sizes ([§14](#14-capacity--sizing-assumptions)) |
-| **Teams only want alerts,** and don't need to pause or start jobs | Simpler tools already do that, so few teams would switch | Ask five engineering leads and two platform engineers first ([one-pager](../job-control-plane.md)) |
-| **It turns into a scheduler** step by step, or into libraries for many languages | Too much to build and look after | A firm decision against it ([ADR-001](../decisions/ADR-001-control-plane-not-scheduler.md)), and a list of what Jobplane won't do ([one-pager](../job-control-plane.md)) |
+| **Teams only want alerts,** and don't need to pause or start jobs | Simpler tools already do that, so few teams would switch | Ask five engineering leads and two platform engineers first ([one-pager](one-pager.md)) |
+| **It turns into a scheduler** step by step, or into libraries for many languages | Too much to build and look after | A firm decision against it ([ADR-001](adr/ADR-001-control-plane-not-scheduler.md)), and a list of what Jobplane won't do ([one-pager](one-pager.md)) |
 
 **What could go wrong once it's in use**
 
@@ -2711,7 +2712,7 @@ Read it from left to right. The questions that could still change the whole desi
 |---|---|---|
 | **A false alert when the clocks change** | A "missed run" for a job that's fine | Spring and Quartz say themselves when a job runs next. For CronJobs and scripts, Jobplane calculates it, and tests compare the result with the real schedulers. In the hour that comes twice, one run of a script is enough |
 | **The connector can't see into a job,** for example because its class is `final` | The job's page says that its runs can't be seen, and why | The job runs as it does without Jobplane, and never counts as missed. The page also says what to change |
-| **Argo CD, Flux or Helm puts a CronJob back** to what its file says | A paused job runs again, or the old schedule is back | The job's page says that another tool has undone the change. If `suspend` isn't in the CronJob's file, a pause holds. How to set up each tool is in [HLD §13](02-high-level-design.md#13-gitops-interplay) |
+| **Argo CD, Flux or Helm puts a CronJob back** to what its file says | A paused job runs again, or the old schedule is back | The job's page says that another tool has undone the change. If `suspend` isn't in the CronJob's file, a pause holds. How to set up each tool is in [HLD §13](architecture.md#13-gitops-interplay) |
 | **The platform team refuses the agent** | You can't pause CronJobs, and see only those that send check-ins | The agent gets its rights namespace by namespace. It can't change what a CronJob runs, and can't start one until you allow it. There's also a read-only mode |
 | **Someone takes over the agent** | CronJobs that are paused or rescheduled, although nobody did that in Jobplane. Where run now is allowed, also containers you don't know | Run now is off by default. Keep the list of namespaces with it short, and enforce the Pod Security Standard `restricted` there ([§6.3](#63-kubernetes-network-policies-and-permissions)) |
 | **Someone reads a connector's token** on its way to the server | Reports that can't be right, in one environment | Connectors don't send it over plain HTTP. For scripts, the load balancer refuses plain HTTP ([§6.2](#62-network-flows-and-ports)). A token you've revoked stops working at once |
@@ -2731,21 +2732,21 @@ What can fail while Jobplane is running is in [§10.3](#103-failure-mode-matrix)
 | **Runs without an end** | If a Kubernetes Job is deleted while nobody is watching, how does its run end in the history? |
 | **Quartz jobs kept in a database** | After a restart, how does the connector tell its own pauses from your team's? |
 
-The full list is in [LLD §17](03-low-level-design.md#17-open-items-for-the-specs). It also has the work that's left: the exact message formats (JSON Schemas) for protocol v1, drafts of the screens, the settings of the Helm charts, and designs for `jobctl` and the Python adapter.
+The full list is in [LLD §17](low-level-design.md#17-open-items-for-the-specs). It also has the work that's left: the rest of the API contracts, drafts of the screens, the settings of the Helm charts, and designs for `jobctl` and the Python adapter.
 
 <details>
 <summary>Developer detail: how each risk is handled, and where it's specified</summary>
 
 | Risk | Mechanism | Spec |
 |---|---|---|
-| One connector for every version | Only the scheduler gets a wrapped version of a job (`ScheduledJobProcessor`). A prototype did this with about 30 kinds of jobs on Spring Framework 5.3, 6.2 and 7.0. Next comes a spike with the real ShedLock, Spring Cloud Sleuth and OpenTelemetry Java agent, and one starter artifact on Spring Boot 2.7, 3.x and 4.x: it sees every scheduled run, also on virtual threads, sits inside ShedLock's lock in both modes, and finds the trace ID when a run starts. After that, the CI matrix checks 13 combinations of Spring Boot and Java on each pull request | [ADR-013](../decisions/ADR-013-connector-compatibility-java11.md), [LLD §11.2](03-low-level-design.md#112-spring-boot-starter), [§17](03-low-level-design.md#17-open-items-for-the-specs) |
-| Due times and clock changes (daylight saving) | The framework's own next fire time wins: `CronExpression` in Spring, `getNextFireTime()` in Quartz. For the rest, the server uses the same classes itself, and `UnixCronTimes` for five-field expressions. For check-ins and for kinds of jobs the server doesn't know, `RepeatedHourCalculator` expects one run in the hour that comes twice. A prototype raised no false alert for 524 simulated jobs over two years, still without Quartz's class. The tests cover two years in four time zones, also against times generated with robfig/cron, the library Kubernetes uses | [ADR-015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md), [LLD §10.5](03-low-level-design.md#105-missed-runs), [§15](03-low-level-design.md#15-testing-strategy) |
-| Jobs the connector can't see into | Registered with an `untrackedReason` and no capabilities, and left out of the checks for missed runs | [LLD §10.5](03-low-level-design.md#105-missed-runs), [§11.2](03-low-level-design.md#112-spring-boot-starter) |
-| Changes undone by GitOps tools | Once an instance has applied a change and then reports other values twice in a row, the UI shows "not converged: reverted by another controller". `spec.suspend` stays out of the CronJob's file, or the tool is told to ignore it | [LLD §9.4](03-low-level-design.md#94-desired-state-convergence), [HLD §13](02-high-level-design.md#13-gitops-interplay) |
-| Kubernetes agent | Role bindings per namespace; a `ValidatingAdmissionPolicy` that keeps it from changing what a CronJob runs; the right to create Jobs only in namespaces with run now; read-only mode | [LLD §11.3](03-low-level-design.md#113-kubernetes-agent), [ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
-| Agent tokens in plaintext | The starter and the Kubernetes agent refuse an `http://` address, unless `jobplane.http.allow-unencrypted=true`; optional TLS on the server's own port; the load balancer refuses plain HTTP under `/connect/v1`; each token limited to one environment | [§6.2](#62-network-flows-and-ports), [LLD §12.2](03-low-level-design.md#122-agent-tokens) |
-| Secrets in error messages | `SecretRedactor` in the connector, `RedactionService` on the server | [LLD §12.9](03-low-level-design.md#129-secrets-in-what-jobs-write) |
-| Sizes | Load tests on the sizes from §14, with one server copy stopped and with every run failing | [LLD §15](03-low-level-design.md#15-testing-strategy) |
+| One connector for every version | Only the scheduler gets a wrapped version of a job (`ScheduledJobProcessor`). A prototype did this with about 30 kinds of jobs on Spring Framework 5.3, 6.2 and 7.0. Next comes a spike with the real ShedLock, Spring Cloud Sleuth and OpenTelemetry Java agent, and one starter artifact on Spring Boot 2.7, 3.x and 4.x: it sees every scheduled run, also on virtual threads, sits inside ShedLock's lock in both modes, and finds the trace ID when a run starts. After that, the CI matrix checks 13 combinations of Spring Boot and Java on each pull request | [ADR-013](adr/ADR-013-connector-compatibility-java11.md), [LLD §11.2](low-level-design.md#112-spring-boot-starter), [§17](low-level-design.md#17-open-items-for-the-specs) |
+| Due times and clock changes (daylight saving) | The framework's own next fire time wins: `CronExpression` in Spring, `getNextFireTime()` in Quartz. For the rest, the server uses the same classes itself, and `UnixCronTimes` for five-field expressions. For check-ins and for kinds of jobs the server doesn't know, `RepeatedHourCalculator` expects one run in the hour that comes twice. A prototype raised no false alert for 524 simulated jobs over two years, still without Quartz's class. The tests cover two years in four time zones, also against times generated with robfig/cron, the library Kubernetes uses | [ADR-015](adr/ADR-015-each-schedulers-own-code-for-due-times.md), [LLD §10.5](low-level-design.md#105-missed-runs), [§15](low-level-design.md#15-testing-strategy) |
+| Jobs the connector can't see into | Registered with an `untrackedReason` and no capabilities, and left out of the checks for missed runs | [LLD §10.5](low-level-design.md#105-missed-runs), [§11.2](low-level-design.md#112-spring-boot-starter) |
+| Changes undone by GitOps tools | Once an instance has applied a change and then reports other values twice in a row, the UI shows "not converged: reverted by another controller". `spec.suspend` stays out of the CronJob's file, or the tool is told to ignore it | [LLD §9.4](low-level-design.md#94-desired-state-convergence), [HLD §13](architecture.md#13-gitops-interplay) |
+| Kubernetes agent | Role bindings per namespace; a `ValidatingAdmissionPolicy` that keeps it from changing what a CronJob runs; the right to create Jobs only in namespaces with run now; read-only mode | [LLD §11.3](low-level-design.md#113-kubernetes-agent), [ADR-011](adr/ADR-011-control-limited-to-defined-jobs.md) |
+| Agent tokens in plaintext | The starter and the Kubernetes agent refuse an `http://` address, unless `jobplane.http.allow-unencrypted=true`; optional TLS on the server's own port; the load balancer refuses plain HTTP under `/connect/v1`; each token limited to one environment | [§6.2](#62-network-flows-and-ports), [LLD §12.2](low-level-design.md#122-agent-tokens) |
+| Secrets in error messages | `SecretRedactor` in the connector, `RedactionService` on the server | [LLD §12.9](low-level-design.md#129-secrets-in-what-jobs-write) |
+| Sizes | Load tests on the sizes from §14, with one server copy stopped and with every run failing | [LLD §15](low-level-design.md#15-testing-strategy) |
 
 </details>
 
@@ -2787,31 +2788,31 @@ Read it from left to right. What each module of the server owns is in [§4.1](#4
 | You want to add | Where it goes | What to keep in mind |
 |---|---|---|
 | **A connector** for another language or platform | A program or library of its own that speaks protocol v1 | The server needs no change, because a connector chooses the names for itself and for its kinds of jobs. But look at check-ins first. If you only want to see the runs, two HTTPS requests for each run are enough, and you need no connector. Otherwise, do what `jobplane-connector-core` does: never hold up a job, keep reports in limited memory, and send them again after an outage |
-| **A control,** such as skipping the next run | The protocol, the connectors that can do it, `control`, and a button in the UI | It may only act on jobs that already exist ([ADR-011](../decisions/ADR-011-control-limited-to-defined-jobs.md)). Each connector says whether it can do it (a *capability*), and only those get it |
-| **A field** in the connectors' messages | `jobplane-protocol`, and `ingest`, which stores it | Make it optional, because older connectors don't send it. Change its JSON Schema first, because that's the contract, and then the class. A test fails if the two don't match |
+| **A control,** such as skipping the next run | The protocol, the connectors that can do it, `control`, and a button in the UI | It may only act on jobs that already exist ([ADR-011](adr/ADR-011-control-limited-to-defined-jobs.md)). Each connector says whether it can do it (a *capability*), and only those get it |
+| **A field** in the connectors' messages | `connector-api.yaml`, `jobplane-protocol`, and `ingest`, which stores it | Make it optional, because older connectors don't send it. Change `connector-api.yaml` first, because that's the contract, and then the class. A test fails if the two don't match |
 | **A rule** that finds a new kind of problem | `detection` | A rule only says what it sees. One service decides whether that's news, so no rule sends an alert itself. A new type of alert takes two releases |
 | **A channel for alerts,** such as Microsoft Teams | `notification` | You only write how one message is sent. Retries, the circuit breaker and the encrypted settings are already there. A new type of channel takes two releases |
-| **An endpoint** | The module that owns the data. `history` has those that only show jobs and their runs | Say which permission it needs, or the server doesn't start. A list comes in pages, and leaves out what the caller may not see. Every change leaves an entry in the audit trail |
+| **An endpoint** | The module that owns the data. `history` has those that only show jobs and their runs | Write it into `management-api.yaml` first. Say which permission it needs, or the server doesn't start. A list comes in pages, and leaves out what the caller may not see. Every change leaves an entry in the audit trail |
 | **A table** | The module that owns it. Its migration goes into the server's one numbered list | Only this module writes to it. If it grows every day, split it by day, so that `maintenance` can drop old days as a whole. More rules are in [§7.8](#78-rules-every-migration-is-reviewed-against) |
 | **A background task** | The module whose data it changes. `maintenance` only cleans up across modules | It runs on every server copy, so the copies have to share the work (pattern 2 below). Running it twice must do no harm, and it has to report when it last succeeded |
 | **A setting** | The settings class of its module | Its default goes into the class, never into `application.yml`. If every installation needs its own value, there's no default, and the server doesn't start without one |
-| **A screen** | `jobplane-ui`, plus an endpoint if one is missing | Show only the buttons that the job's connector supports. The server checks every click again, so the page can't allow anything by itself |
+| **A screen** | `frontend/`, plus an endpoint if one is missing | Show only the buttons that the job's connector supports. The server checks every click again, so the page can't allow anything by itself |
 
 <details>
 <summary>Developer detail: where to start in the code, and what else belongs to the change</summary>
 
 | To add | Start from | What else belongs to it | Spec |
 |---|---|---|---|
-| A connector | In Java, a `JobSource` on top of `jobplane-connector-core`. In another language, the JSON Schemas, and the table of what a connector does with each answer | A name for itself (`connector.type`) and for each kind of job (`sourceType`), such as `PYTHON_APSCHEDULER`. `runsElsewhere`, if its runs go on without it. A bounded buffer, numbered batches, the long-poll loop, fail-open. It refuses `http://` addresses, and removes secrets from logs and error messages before it sends them | [LLD §6](03-low-level-design.md#6-connector-protocol-contract), [§11.1](03-low-level-design.md#111-connector-core), [§12.2](03-low-level-design.md#122-agent-tokens), [§12.9](03-low-level-design.md#129-secrets-in-what-jobs-write) |
-| A control | A new `Capability`, then `DesiredStateService` or `CommandService` (pattern 4) | A new command type also has to be allowed in `command.type`, which takes two releases | [LLD §10.8](03-low-level-design.md#108-long-poll-and-listennotify), [§10.9](03-low-level-design.md#109-command-claim-and-expiry), [§16.1](03-low-level-design.md#161-versions) |
-| A field | The message's JSON Schema and its class in `jobplane-protocol`, then `EventBatchService` or `DiscoveryReconciler` | Additive only. The next release adds its messages to the test data | [LLD §6](03-low-level-design.md#6-connector-protocol-contract), [§15](03-low-level-design.md#15-testing-strategy) |
-| A rule | `TimeDrivenRule` (checked by timers) or `RunSignalRule` (checked with every run report) in `detection.rule`. It publishes only through `FindingTransitionService` | A migration that allows the new `alert.type`, and a row in the list of rules in HLD §7 | [HLD §7](02-high-level-design.md#7-detection-rules), [LLD §4](03-low-level-design.md#4-key-types), [§10.4](03-low-level-design.md#104-evaluator-loop) |
-| A channel | `NotificationSender` in `notification.client` | A migration that allows the new `notification_channel.type`. The time limit `notifications.timeout`. For web addresses, `OutboundUrlValidator` and the HTTP client with the address filter (SSRF guard) | [LLD §10.16](03-low-level-design.md#1016-sending-notifications), [§12.6](03-low-level-design.md#126-outbound-calls) |
-| An endpoint | `@PreAuthorize` in one of five forms, for example `@access.can('JOB', #id, 'OPERATE')`. A list also needs `CallerAccess.scopeOf(…)` in its query | A row in LLD §7, and one in `EndpointPermissionTest`. `ConfigurationChanged` or an event of its own, in the same transaction as the change. DTOs, never entities. For a `PATCH`, a request class with `Optional` fields instead of a record. The OpenAPI file is generated | [LLD §7](03-low-level-design.md#7-management-api-contract), [§8](03-low-level-design.md#8-error-handling), [§10.13](03-low-level-design.md#1013-audit-trail), [§12.3](03-low-level-design.md#123-authorization) |
-| A table | The next Flyway file, such as `V4__….sql` | JPA for what people manage, `JdbcClient` for what changes with every run. For a table split by day, `PartitionMaintenance` and a `retention` setting | [LLD §5](03-low-level-design.md#5-database-schema), [§10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§16.3](03-low-level-design.md#163-updating-the-database), [ADR-010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md) |
-| A background task | `FOR UPDATE SKIP LOCKED` to share rows, `pg_try_advisory_xact_lock` for a task that only one copy may run | A `last_success` metric, with the task's name as a tag. A task that decides whether something is missing waits for 90 s after a start or a database outage | [LLD §10.4](03-low-level-design.md#104-evaluator-loop), [§10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§14](03-low-level-design.md#14-observability) |
-| A setting | A `@ConfigurationProperties` record with `@DefaultValue`, checked when the server starts | A row in the list of settings. The Spring Boot starter uses a JavaBean instead of a record, because it also supports Spring Boot 2.7 | [LLD §1](03-low-level-design.md#1-scope-and-conventions), [§13](03-low-level-design.md#13-configuration-properties) |
-| A screen | `jobplane-ui` | The whole UI is built into one file, and the browser blocks scripts from anywhere else | [HLD §12](02-high-level-design.md#12-user-interface), [LLD §16.5](03-low-level-design.md#165-the-ui-during-an-upgrade) |
+| A connector | In Java, a `JobSource` on top of `jobplane-connector-core`. In another language, `connector-api.yaml`, and the table of what a connector does with each answer | A name for itself (`connector.type`) and for each kind of job (`sourceType`), such as `PYTHON_APSCHEDULER`. `runsElsewhere`, if its runs go on without it. A bounded buffer, numbered batches, the long-poll loop, fail-open. It refuses `http://` addresses, and removes secrets from logs and error messages before it sends them | [LLD §6](low-level-design.md#6-connector-protocol-contract), [§11.1](low-level-design.md#111-connector-core), [§12.2](low-level-design.md#122-agent-tokens), [§12.9](low-level-design.md#129-secrets-in-what-jobs-write) |
+| A control | A new `Capability`, then `DesiredStateService` or `CommandService` (pattern 4) | A new command type also has to be allowed in `command.type`, which takes two releases | [LLD §10.8](low-level-design.md#108-long-poll-and-listennotify), [§10.9](low-level-design.md#109-command-claim-and-expiry), [§16.1](low-level-design.md#161-versions) |
+| A field | The message in `connector-api.yaml` and its class in `jobplane-protocol`, then `EventBatchService` or `DiscoveryReconciler` | Additive only. The next release adds its messages to the test data | [LLD §6](low-level-design.md#6-connector-protocol-contract), [§15](low-level-design.md#15-testing-strategy) |
+| A rule | `TimeDrivenRule` (checked by timers) or `RunSignalRule` (checked with every run report) in `detection.rule`. It publishes only through `FindingTransitionService` | A migration that allows the new `alert.type`, and a row in the list of rules in HLD §7 | [HLD §7](architecture.md#7-detection-rules), [LLD §4](low-level-design.md#4-key-types), [§10.4](low-level-design.md#104-evaluator-loop) |
+| A channel | `NotificationSender` in `notification.client` | A migration that allows the new `notification_channel.type`. The time limit `notifications.timeout`. For web addresses, `OutboundUrlValidator` and the HTTP client with the address filter (SSRF guard) | [LLD §10.16](low-level-design.md#1016-sending-notifications), [§12.6](low-level-design.md#126-outbound-calls) |
+| An endpoint | `@PreAuthorize` in one of five forms, for example `@access.can('JOB', #id, 'OPERATE')`. A list also needs `CallerAccess.scopeOf(…)` in its query | A row in LLD §7, and one in `EndpointPermissionTest`. `ConfigurationChanged` or an event of its own, in the same transaction as the change. DTOs, never entities. For a `PATCH`, a request class with `Optional` fields instead of a record. `management-api.yaml` comes first, and `ContractTest` compares the two | [LLD §7](low-level-design.md#7-management-api-contract), [§8](low-level-design.md#8-error-handling), [§10.13](low-level-design.md#1013-audit-trail), [§12.3](low-level-design.md#123-authorization) |
+| A table | The next Flyway file, such as `V4__….sql` | JPA for what people manage, `JdbcClient` for what changes with every run. For a table split by day, `PartitionMaintenance` and a `retention` setting | [LLD §5](low-level-design.md#5-database-schema), [§10.11](low-level-design.md#1011-partitions-retention-and-downsampling), [§16.3](low-level-design.md#163-updating-the-database), [ADR-010](adr/ADR-010-hybrid-persistence-jpa-and-jdbc.md) |
+| A background task | `FOR UPDATE SKIP LOCKED` to share rows, `pg_try_advisory_xact_lock` for a task that only one copy may run | A `last_success` metric, with the task's name as a tag. A task that decides whether something is missing waits for 90 s after a start or a database outage | [LLD §10.4](low-level-design.md#104-evaluator-loop), [§10.11](low-level-design.md#1011-partitions-retention-and-downsampling), [§14](low-level-design.md#14-observability) |
+| A setting | A `@ConfigurationProperties` record with `@DefaultValue`, checked when the server starts | A row in the list of settings. The Spring Boot starter uses a JavaBean instead of a record, because it also supports Spring Boot 2.7 | [LLD §1](low-level-design.md#1-scope-and-conventions), [§13](low-level-design.md#13-configuration-properties) |
+| A screen | `frontend/` | The whole UI is built into one file, and the browser blocks scripts from anywhere else | [HLD §12](architecture.md#12-user-interface), [LLD §16.5](low-level-design.md#165-the-ui-during-an-upgrade) |
 
 </details>
 
@@ -2828,9 +2829,9 @@ Read it from left to right. What each module of the server owns is in [§4.1](#4
 | **5** | **You change a connector** | Never make a job wait for Jobplane. If something goes wrong in the connector, the job runs as if it weren't there (*fail open*) | Watching a job must never stop it |
 | **6** | **You store something that keeps changing or growing** | What changes with every run goes into a small table of its own. What grows every day is split by day, and dropped a day at a time | Small rows are cheap to change. Dropping a whole day is quick, while deleting its rows one by one would keep the database busy |
 | **7** | **Something belongs to an environment** | Check the role in that environment. Whoever asks for something from an environment that isn't theirs gets `404`, as if it didn't exist. That goes for people and for connectors | Nobody can find out what other environments contain |
-| **8** | **You save something that belongs to a job** | First lock the services, then the instances, then the jobs, each kind in a fixed order ([LLD §10.14](03-low-level-design.md#1014-lock-order-and-deadlocks)) | Otherwise two saves can wait for each other, until PostgreSQL cancels one |
-| **9** | **You send something to the outside,** such as a Slack message | Store it first, and send it after the transaction ([LLD §10.16](03-low-level-design.md#1016-sending-notifications)) | A crash can't lose it, and a slow receiver doesn't hold up the database |
-| **10** | **You change what two versions share:** tables, status values or stored events | Add first, and remove one release later ([LLD §16.2](03-low-level-design.md#162-what-two-versions-share)). The APIs, the protocol and the settings lose nothing before the next major version ([LLD §16.1](03-low-level-design.md#161-versions)) | During an upgrade, old and new server copies run side by side, and you may want to go back |
+| **8** | **You save something that belongs to a job** | First lock the services, then the instances, then the jobs, each kind in a fixed order ([LLD §10.14](low-level-design.md#1014-lock-order-and-deadlocks)) | Otherwise two saves can wait for each other, until PostgreSQL cancels one |
+| **9** | **You send something to the outside,** such as a Slack message | Store it first, and send it after the transaction ([LLD §10.16](low-level-design.md#1016-sending-notifications)) | A crash can't lose it, and a slow receiver doesn't hold up the database |
+| **10** | **You change what two versions share:** tables, status values or stored events | Add first, and remove one release later ([LLD §16.2](low-level-design.md#162-what-two-versions-share)). The APIs, the protocol and the settings lose nothing before the next major version ([LLD §16.1](low-level-design.md#161-versions)) | During an upgrade, old and new server copies run side by side, and you may want to go back |
 
 ### 16.3 Traceability index
 
@@ -2838,18 +2839,18 @@ Read it from left to right. What each module of the server owns is in [§4.1](#4
 
 | Topic | This document | HLD | LLD | ADR |
 |---|---|---|---|---|
-| **The big picture:** what Jobplane is, and what it consists of | [§1](#1-introduction), [§2](#2-system-context-c4-level-1), [§3](#3-container-architecture-c4-level-2) | [§1](02-high-level-design.md#1-scope), [§2](02-high-level-design.md#2-domain-model) | [§1](03-low-level-design.md#1-scope-and-conventions), [§2](03-low-level-design.md#2-maven-modules-and-dependencies) | [001](../decisions/ADR-001-control-plane-not-scheduler.md), [002](../decisions/ADR-002-postgresql-only-infrastructure.md), [003](../decisions/ADR-003-modular-monolith-server.md), [009](../decisions/ADR-009-single-tenant-per-install.md) |
-| **Inside the server and the connectors** | [§4](#4-component-architecture-c4-level-3) | [§3](02-high-level-design.md#3-server-modules), [§12](02-high-level-design.md#12-user-interface) | [§3](03-low-level-design.md#3-server-package-structure), [§4](03-low-level-design.md#4-key-types), [§11](03-low-level-design.md#11-connector-internals) | [003](../decisions/ADR-003-modular-monolith-server.md), [004](../decisions/ADR-004-thin-connectors-server-side-sampling.md), [010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md), [013](../decisions/ADR-013-connector-compatibility-java11.md) |
-| **How problems are found** | [§4.1](#41-jobplane-server), [§8.9](#89-detection-timing-when-is-a-run-missed) | [§7](02-high-level-design.md#7-detection-rules) | [§10.3](03-low-level-design.md#103-double-runs) to [§10.7](03-low-level-design.md#107-agent-liveness-and-silent-services) | [012](../decisions/ADR-012-detect-double-runs-app-owns-locking.md), [015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md) |
-| **How the parts talk:** reports, pause, run now | [§8](#8-runtime-integration-architecture) | [§4](02-high-level-design.md#4-connector-protocol), [§5](02-high-level-design.md#5-management-api), [§6](02-high-level-design.md#6-key-flows), [§9](02-high-level-design.md#9-control-semantics-and-delivery-guarantees) | [§6](03-low-level-design.md#6-connector-protocol-contract) to [§10](03-low-level-design.md#10-algorithms) | [005](../decisions/ADR-005-desired-state-and-one-shot-commands.md), [006](../decisions/ADR-006-long-poll-with-postgres-notify.md) |
-| **Installing and running it** | [§5](#5-deployment-architecture) | [§11](02-high-level-design.md#11-non-functional-requirements-and-capacity), [§13](02-high-level-design.md#13-gitops-interplay) | [§13](03-low-level-design.md#13-configuration-properties) | [002](../decisions/ADR-002-postgresql-only-infrastructure.md) |
-| **Security:** network, sign-in, roles, secrets | [§6](#6-network--security-architecture), [§13](#13-security--compliance-summary) | [§10](02-high-level-design.md#10-access-model) | [§10.13](03-low-level-design.md#1013-audit-trail), [§12](03-low-level-design.md#12-security-implementation) | [008](../decisions/ADR-008-authentication-bff-and-agent-tokens.md), [009](../decisions/ADR-009-single-tenant-per-install.md), [011](../decisions/ADR-011-control-limited-to-defined-jobs.md) |
-| **Data:** what's stored, and for how long | [§7](#7-data-architecture) | [§2.3](02-high-level-design.md#23-entities), [§8](02-high-level-design.md#8-run-storage-and-sampling) | [§5](03-low-level-design.md#5-database-schema), [§10.11](03-low-level-design.md#1011-partitions-retention-and-downsampling), [§16.3](03-low-level-design.md#163-updating-the-database) | [002](../decisions/ADR-002-postgresql-only-infrastructure.md), [004](../decisions/ADR-004-thin-connectors-server-side-sampling.md), [009](../decisions/ADR-009-single-tenant-per-install.md), [010](../decisions/ADR-010-hybrid-persistence-jpa-and-jdbc.md) |
-| **Speed and size** | [§9](#9-scalability--performance), [§14](#14-capacity--sizing-assumptions) | [§8](02-high-level-design.md#8-run-storage-and-sampling), [§11](02-high-level-design.md#11-non-functional-requirements-and-capacity) | [§10.1](03-low-level-design.md#101-event-batch-ingest), [§10.2](03-low-level-design.md#102-sampling-decision), [§10.14](03-low-level-design.md#1014-lock-order-and-deadlocks), [§10.15](03-low-level-design.md#1015-database-time-limits), [§15](03-low-level-design.md#15-testing-strategy) | [002](../decisions/ADR-002-postgresql-only-infrastructure.md), [003](../decisions/ADR-003-modular-monolith-server.md), [004](../decisions/ADR-004-thin-connectors-server-side-sampling.md), [006](../decisions/ADR-006-long-poll-with-postgres-notify.md) |
-| **When something fails** | [§10](#10-availability--resilience) | [§6.7](02-high-level-design.md#67-an-instance-crashes-mid-run), [§9](02-high-level-design.md#9-control-semantics-and-delivery-guarantees) | [§10.12](03-low-level-design.md#1012-registering-again-outages-and-restores), [§10.15](03-low-level-design.md#1015-database-time-limits) to [§10.17](03-low-level-design.md#1017-internal-events-that-arent-handled), [§12.7](03-low-level-design.md#127-when-the-identity-provider-is-down) | [005](../decisions/ADR-005-desired-state-and-one-shot-commands.md) |
-| **Watching Jobplane itself** | [§11](#11-observability) | — | [§14](03-low-level-design.md#14-observability) | — |
-| **Building, releasing and upgrading it** | [§12](#12-cicd--provisioning), [§17](#17-appendix-technology-inventory) | — | [§2](03-low-level-design.md#2-maven-modules-and-dependencies), [§15](03-low-level-design.md#15-testing-strategy), [§16](03-low-level-design.md#16-releases-and-upgrades) | [013](../decisions/ADR-013-connector-compatibility-java11.md), [014](../decisions/ADR-014-one-version-number-and-compatibility.md) |
-| **Risks, and what's still open** | [§15](#15-risks--assumptions) | [§14](02-high-level-design.md#14-deferred-to-later-releases) | [§17](03-low-level-design.md#17-open-items-for-the-specs) | [001](../decisions/ADR-001-control-plane-not-scheduler.md), [013](../decisions/ADR-013-connector-compatibility-java11.md) |
+| **The big picture:** what Jobplane is, and what it consists of | [§1](#1-introduction), [§2](#2-system-context-c4-level-1), [§3](#3-container-architecture-c4-level-2) | [§1](architecture.md#1-scope), [§2](architecture.md#2-domain-model) | [§1](low-level-design.md#1-scope-and-conventions), [§2](low-level-design.md#2-maven-modules-and-dependencies) | [001](adr/ADR-001-control-plane-not-scheduler.md), [002](adr/ADR-002-postgresql-only-infrastructure.md), [003](adr/ADR-003-modular-monolith-server.md), [009](adr/ADR-009-single-tenant-per-install.md) |
+| **Inside the server and the connectors** | [§4](#4-component-architecture-c4-level-3) | [§3](architecture.md#3-server-modules), [§12](architecture.md#12-user-interface) | [§3](low-level-design.md#3-server-package-structure), [§4](low-level-design.md#4-key-types), [§11](low-level-design.md#11-connector-internals) | [003](adr/ADR-003-modular-monolith-server.md), [004](adr/ADR-004-thin-connectors-server-side-sampling.md), [010](adr/ADR-010-hybrid-persistence-jpa-and-jdbc.md), [013](adr/ADR-013-connector-compatibility-java11.md) |
+| **How problems are found** | [§4.1](#41-jobplane-server), [§8.9](#89-detection-timing-when-is-a-run-missed) | [§7](architecture.md#7-detection-rules) | [§10.3](low-level-design.md#103-double-runs) to [§10.7](low-level-design.md#107-agent-liveness-and-silent-services) | [012](adr/ADR-012-detect-double-runs-app-owns-locking.md), [015](adr/ADR-015-each-schedulers-own-code-for-due-times.md) |
+| **How the parts talk:** reports, pause, run now | [§8](#8-runtime-integration-architecture) | [§4](architecture.md#4-connector-protocol), [§5](architecture.md#5-management-api), [§6](architecture.md#6-key-flows), [§9](architecture.md#9-control-semantics-and-delivery-guarantees) | [§6](low-level-design.md#6-connector-protocol-contract) to [§10](low-level-design.md#10-algorithms) | [005](adr/ADR-005-desired-state-and-one-shot-commands.md), [006](adr/ADR-006-long-poll-with-postgres-notify.md) |
+| **Installing and running it** | [§5](#5-deployment-architecture) | [§11](architecture.md#11-non-functional-requirements-and-capacity), [§13](architecture.md#13-gitops-interplay) | [§13](low-level-design.md#13-configuration-properties) | [002](adr/ADR-002-postgresql-only-infrastructure.md) |
+| **Security:** network, sign-in, roles, secrets | [§6](#6-network--security-architecture), [§13](#13-security--compliance-summary) | [§10](architecture.md#10-access-model) | [§10.13](low-level-design.md#1013-audit-trail), [§12](low-level-design.md#12-security-implementation) | [008](adr/ADR-008-authentication-bff-and-agent-tokens.md), [009](adr/ADR-009-single-tenant-per-install.md), [011](adr/ADR-011-control-limited-to-defined-jobs.md) |
+| **Data:** what's stored, and for how long | [§7](#7-data-architecture) | [§2.3](architecture.md#23-entities), [§8](architecture.md#8-run-storage-and-sampling) | [§5](low-level-design.md#5-database-schema), [§10.11](low-level-design.md#1011-partitions-retention-and-downsampling), [§16.3](low-level-design.md#163-updating-the-database) | [002](adr/ADR-002-postgresql-only-infrastructure.md), [004](adr/ADR-004-thin-connectors-server-side-sampling.md), [009](adr/ADR-009-single-tenant-per-install.md), [010](adr/ADR-010-hybrid-persistence-jpa-and-jdbc.md) |
+| **Speed and size** | [§9](#9-scalability--performance), [§14](#14-capacity--sizing-assumptions) | [§8](architecture.md#8-run-storage-and-sampling), [§11](architecture.md#11-non-functional-requirements-and-capacity) | [§10.1](low-level-design.md#101-event-batch-ingest), [§10.2](low-level-design.md#102-sampling-decision), [§10.14](low-level-design.md#1014-lock-order-and-deadlocks), [§10.15](low-level-design.md#1015-database-time-limits), [§15](low-level-design.md#15-testing-strategy) | [002](adr/ADR-002-postgresql-only-infrastructure.md), [003](adr/ADR-003-modular-monolith-server.md), [004](adr/ADR-004-thin-connectors-server-side-sampling.md), [006](adr/ADR-006-long-poll-with-postgres-notify.md) |
+| **When something fails** | [§10](#10-availability--resilience) | [§6.7](architecture.md#67-an-instance-crashes-mid-run), [§9](architecture.md#9-control-semantics-and-delivery-guarantees) | [§10.12](low-level-design.md#1012-registering-again-outages-and-restores), [§10.15](low-level-design.md#1015-database-time-limits) to [§10.17](low-level-design.md#1017-internal-events-that-arent-handled), [§12.7](low-level-design.md#127-when-the-identity-provider-is-down) | [005](adr/ADR-005-desired-state-and-one-shot-commands.md) |
+| **Watching Jobplane itself** | [§11](#11-observability) | — | [§14](low-level-design.md#14-observability) | — |
+| **Building, releasing and upgrading it** | [§12](#12-cicd--provisioning), [§17](#17-appendix-technology-inventory) | — | [§2](low-level-design.md#2-maven-modules-and-dependencies), [§15](low-level-design.md#15-testing-strategy), [§16](low-level-design.md#16-releases-and-upgrades) | [013](adr/ADR-013-connector-compatibility-java11.md), [014](adr/ADR-014-one-version-number-and-compatibility.md) |
+| **Risks, and what's still open** | [§15](#15-risks--assumptions) | [§14](architecture.md#14-deferred-to-later-releases) | [§17](low-level-design.md#17-open-items-for-the-specs) | [001](adr/ADR-001-control-plane-not-scheduler.md), [013](adr/ADR-013-connector-compatibility-java11.md) |
 
 ADR-007 isn't in the table, because ADR-013 has replaced it. Words you don't know are in the [glossary](#18-appendix-glossary).
 
@@ -2862,8 +2863,8 @@ ADR-007 isn't in the table, because ADR-013 has replaced it. Words you don't kno
 **Key points**
 
 - **There's little to bring.** You mainly need PostgreSQL, an identity provider and a load balancer. Java and all the libraries are inside the images.
-- **New Java for Jobplane, old Java for your apps.** The server uses Java 25. The starter also works in apps that still run on Java 11 ([ADR-013](../decisions/ADR-013-connector-compatibility-java11.md)).
-- **One database instead of several systems.** There's no message broker, cache or lock service, because PostgreSQL does their work too ([ADR-002](../decisions/ADR-002-postgresql-only-infrastructure.md)).
+- **New Java for Jobplane, old Java for your apps.** The server uses Java 25. The starter also works in apps that still run on Java 11 ([ADR-013](adr/ADR-013-connector-compatibility-java11.md)).
+- **One database instead of several systems.** There's no message broker, cache or lock service, because PostgreSQL does their work too ([ADR-002](adr/ADR-002-postgresql-only-infrastructure.md)).
 - **Plan one upgrade a year.** Spring Boot sets the pace, because each version gets free updates for only about 13 months.
 - **Everything in the images is open source,** so you need no paid license for Jobplane.
 
@@ -2890,11 +2891,10 @@ The dates are as of December 2026. The other tables name a version only where it
 | **Storing data** | PostgreSQL 16 or newer, with Spring Data JPA and `JdbcClient` | Keeps everything, and lets the server copies share work and wake each other |
 | **Changing the tables** | Flyway | Updates the database when a new version starts |
 | **Signing in** | Spring Security 7.2, Spring Session JDBC | Checks people (OIDC), scripts (JWT) and connectors (agent tokens). The sessions are in the database, so every server copy knows them |
-| **Due times** | The cron classes of Spring and Quartz, and a small one of our own for CronJobs and scripts | Work out when a job should run, unless its connector has said so. They also check a new schedule that someone enters ([ADR-015](../decisions/ADR-015-each-schedulers-own-code-for-due-times.md)) |
+| **Due times** | The cron classes of Spring and Quartz, and a small one of our own for CronJobs and scripts | Work out when a job should run, unless its connector has said so. They also check a new schedule that someone enters ([ADR-015](adr/ADR-015-each-schedulers-own-code-for-due-times.md)) |
 | **Failed calls, and too many calls** | Resilience4j | Tries again (retry), leaves a dead alert channel alone for a while (circuit breaker), and limits how much a connector can send (rate limit) |
 | **Sending alerts** | Apache HttpClient, Spring Mail | Calls webhooks, such as Slack's, and refuses internal addresses unless you've allowed them. Sends email |
 | **Watching Jobplane itself** | Micrometer, OpenTelemetry, Spring Boot Actuator, structured logs | Metrics, traces, health checks and logs ([§11](#11-observability)) |
-| **Describing the APIs** | springdoc-openapi | Writes the OpenAPI files for both APIs |
 | **Less code to write** | Lombok, MapStruct, Java records | Objects that nobody can change by accident, and the code that copies data between them |
 
 **What the UI is built with**
@@ -2934,14 +2934,14 @@ The matching products for Google Cloud and Azure are in [§5.4](#54-provider-map
 | Unit and integration tests | JUnit 6, Mockito, AssertJ, Awaitility and a real PostgreSQL. The connector libraries stay on JUnit 5, because their tests also run on Java 11. JaCoCo measures the coverage |
 | Tests of the Kubernetes agent | fabric8's mock server, and every night `kind`, a small real cluster |
 | Tests of the whole system | Docker Compose, with Keycloak for the sign-in. Playwright clicks through the UI in three browsers, and Gatling makes the load |
-| Messages of the connectors | JSON Schemas, written by hand. networknt's `json-schema-validator` checks every message against them |
+| Comparing the code with the API contracts | springdoc-openapi reads the endpoints from the code, and networknt's `json-schema-validator` checks every request and every answer ([ADR-016](adr/ADR-016-api-contracts-written-by-hand.md)) |
 | Known vulnerabilities | Grype for all libraries and both images, OWASP Dependency-Check as a second opinion on the Java libraries, and GitHub's own alerts |
 | The lists of libraries in a release (SBOM) | CycloneDX's Maven plugin for the server and the agent, and `npm sbom` for the UI |
 | Images and charts | Spring Boot's buildpacks and Helm. Both are published in GitHub's container registry |
 | Java libraries | Maven Central, signed with the project's GPG key |
 | Proof of where a release comes from | GitHub's artifact attestations and immutable releases |
 
-What each check prevents is in [§12](#12-cicd--provisioning). Which module uses which library, and why, is in [LLD §2](03-low-level-design.md#2-maven-modules-and-dependencies).
+What each check prevents is in [§12](#12-cicd--provisioning). Which module uses which library, and why, is in [LLD §2](low-level-design.md#2-maven-modules-and-dependencies).
 
 </details>
 
@@ -3002,7 +3002,7 @@ Read the upper row left to right, then the lower one.
 | **Job** here and in Kubernetes | In Kubernetes, the plan is a *CronJob*, and each time it starts, it creates a *Job*. For Jobplane, the CronJob is the job, and each of those Jobs is a run | [§4.3](#43-kubernetes-agent) |
 | **Service** here and in Kubernetes | Here it's one of your apps. In Kubernetes, a *Service* is the address of a group of pods | [§5.2](#52-what-the-helm-charts-install) |
 | **Instance** and **server copy** | An instance is a running copy of a connector. A server copy is a running copy of Jobplane's server. The HLD and the LLD call that a *replica* | [§3](#3-container-architecture-c4-level-2) |
-| **Agent** here and in the HLD and LLD | Here it's the Kubernetes agent. There it's any instance, also one with the starter | [§4.3](#43-kubernetes-agent), [HLD §2.1](02-high-level-design.md#21-concepts) |
+| **Agent** here and in the HLD and LLD | Here it's the Kubernetes agent. There it's any instance, also one with the starter | [§4.3](#43-kubernetes-agent), [HLD §2.1](architecture.md#21-concepts) |
 | **Agent token** and **JWT** | An agent token comes from Jobplane and works in one environment only. Connectors use it, and so do scripts that report their own runs. A JWT comes from your identity provider. Scripts that manage Jobplane use it, for example in a CI pipeline | [§6.5](#65-credential-planes) |
 | **Setting** and **command** | A setting, such as a pause or another schedule, holds on every instance until someone changes it (*desired state*). A command, such as run now, is done once, by exactly one instance | [§8.8](#88-desired-state-versus-one-shot-commands) |
 | **Failed**, **interrupted** and **lost** | *Failed:* the job went wrong, or Kubernetes stopped it, for example because it used too much memory. *Interrupted:* the job was fine, but its app shut down or someone cancelled the run. *Lost:* nobody reported how the run ended, for example because the app crashed | [§8.7](#87-state-machines) |
@@ -3017,20 +3017,20 @@ Read the upper row left to right, then the lower one.
 |---|---|---|
 | **Grace** | The extra time that a run gets after its expected start. If nothing has started by then, the run counts as missed | [§8.9](#89-detection-timing-when-is-a-run-missed) |
 | **Overrun** | A run that's still going after the job's maximum duration | [§4.1](#41-jobplane-server) |
-| **Double run** | Two instances have started a job for the same scheduled time, although it should run only once | [HLD §7.1](02-high-level-design.md#71-double-runs) |
-| **Double-run risk** | Several instances have a job that should run only once, and nothing keeps them from all starting it | [HLD §7.1](02-high-level-design.md#71-double-runs) |
-| **Concurrency** | Whether a job should run once each time, or may run on every instance. Once is the default | [HLD §2.1](02-high-level-design.md#21-concepts) |
-| **Single-run guard** | What keeps a job from running on two instances at once: ShedLock, clustered Quartz, the CronJob controller of Kubernetes, or a guard that the team declares | [HLD §7.1](02-high-level-design.md#71-double-runs) |
-| **Work group** | Jobs in different services that do the same work. They share a *work key*, and are checked for double runs as if they were one job | [HLD §2.2](02-high-level-design.md#22-job-identity) |
+| **Double run** | Two instances have started a job for the same scheduled time, although it should run only once | [HLD §7.1](architecture.md#71-double-runs) |
+| **Double-run risk** | Several instances have a job that should run only once, and nothing keeps them from all starting it | [HLD §7.1](architecture.md#71-double-runs) |
+| **Concurrency** | Whether a job should run once each time, or may run on every instance. Once is the default | [HLD §2.1](architecture.md#21-concepts) |
+| **Single-run guard** | What keeps a job from running on two instances at once: ShedLock, clustered Quartz, the CronJob controller of Kubernetes, or a guard that the team declares | [HLD §7.1](architecture.md#71-double-runs) |
+| **Work group** | Jobs in different services that do the same work. They share a *work key*, and are checked for double runs as if they were one job | [HLD §2.2](architecture.md#22-job-identity) |
 | **Stale job** | A job that no instance has had for 24 hours. It's still checked for missed runs until someone removes it | [§8.7](#87-state-machines) |
-| **End reason** | Why a run didn't succeed, for example an error in the job, or an instance that went silent | [LLD §9.1](03-low-level-design.md#91-run) |
+| **End reason** | Why a run didn't succeed, for example an error in the job, or an instance that went silent | [LLD §9.1](low-level-design.md#91-run) |
 
 **The rest of Jobplane's own words**
 
 | Word | What it means | More |
 |---|---|---|
-| **Audit trail** | The record of who changed what in Jobplane, and when | [LLD §10.13](03-low-level-design.md#1013-audit-trail) |
-| **Capability** | What a connector can do to a job: pause it, run it now, run it now on a chosen instance, change its schedule, or cancel a run. The UI offers only what's possible | [HLD §2.1](02-high-level-design.md#21-concepts) |
+| **Audit trail** | The record of who changed what in Jobplane, and when | [LLD §10.13](low-level-design.md#1013-audit-trail) |
+| **Capability** | What a connector can do to a job: pause it, run it now, run it now on a chosen instance, change its schedule, or cancel a run. The UI offers only what's possible | [HLD §2.1](architecture.md#21-concepts) |
 | **Check-in** | A simple web request with which a script reports its own run. It needs no connector library | [§4.4](#44-shared-and-edge-components) |
 | **Frequency class** | Whether a job runs more than once a minute. If it does, Jobplane stores totals and only a few of its runs. If not, it stores every run | [§7.3](#73-data-lifecycle) |
 | **Internal event** | A message from one module of the server to others, such as "an alert was opened". It's saved in the database, so a crash can't lose it | [§8.3](#83-internal-domain-events) |
@@ -3066,7 +3066,7 @@ The statuses of runs, commands, alerts, instances and jobs are in [§8.7](#87-st
 | Term | What it means | Where you meet it in Jobplane |
 |---|---|---|
 | **Admission policy** | A rule in Kubernetes that checks a change before it's saved | It limits what Jobplane's own agent may change. It doesn't apply to anyone else ([§6.3](#63-kubernetes-network-policies-and-permissions)) |
-| **ADR** (architecture decision record) | A short document about one decision: what was chosen, and why | They're in the [`decisions`](../decisions/) folder |
+| **ADR** (architecture decision record) | A short document about one decision: what was chosen, and why | They're in the [`decisions`](adr/) folder |
 | **Artifact attestation** | A signed record from GitHub that says which workflow built a file, and from which commit | The images and Helm charts of every release have one ([§12](#12-cicd--provisioning)) |
 | **Audience** (`aud`) | The name inside a JWT that says which app it was made for | Jobplane takes only tokens made for Jobplane ([§6.5](#65-credential-planes)) |
 | **C4** | A way to describe a system in levels, from the outside in: context, containers, components, code | [§2](#2-system-context-c4-level-1), [§3](#3-container-architecture-c4-level-2) and [§4](#4-component-architecture-c4-level-3) are the first three levels |
@@ -3093,7 +3093,7 @@ The statuses of runs, commands, alerts, instances and jobs are in [§8.7](#87-st
 
 **Related documents:**
 
-- [Idea one-pager](../job-control-plane.md): problem, gap, scope, "not doing" list
-- [High-level design](02-high-level-design.md): domain model, modules, flows, rules, guarantees, capacity
-- [Low-level design](03-low-level-design.md): schema, API contracts, state machines, algorithms, configuration, tests, releases and upgrades
-- [Decisions](../decisions/): ADR-001 to ADR-015
+- [Idea one-pager](one-pager.md): problem, gap, scope, "not doing" list
+- [High-level design](architecture.md): domain model, modules, flows, rules, guarantees, capacity
+- [Low-level design](low-level-design.md): schema, API contracts, state machines, algorithms, configuration, tests, releases and upgrades
+- [Decisions](adr/): ADR-001 to ADR-016

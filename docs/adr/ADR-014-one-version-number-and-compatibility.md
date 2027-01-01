@@ -20,7 +20,7 @@ Until now, the design promised only that a server works with the connectors of t
 - **Only the newest release gets fixes.**
 - The promises start with version 1.0.
 
-The rules in detail are in [LLD §16](../architecture/03-low-level-design.md#16-releases-and-upgrades).
+The rules in detail are in [LLD §16](../low-level-design.md#16-releases-and-upgrades).
 
 ## Alternatives Considered
 
