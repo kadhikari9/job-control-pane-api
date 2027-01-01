@@ -1128,7 +1128,7 @@ The exact rules are in [LLD §11.3](low-level-design.md#113-kubernetes-agent).
 
 | Layer | Controls |
 |---|---|
-| **Edge** | TLS 1.2+ with HSTS; plain HTTP redirected for browsers, refused under `/connect/v1`; WAF managed rules; rate-based rules on `/login` and `/connect/v1`; request size cap; optional IP allow-list for the UI and `/api/v1` while `/connect/v1` stays reachable for connectors |
+| **Edge** | TLS 1.2+ with HSTS; plain HTTP redirected for browsers, refused under `/connect/v1`; WAF managed rules; rate-based rules on `/oauth2` (each sign-in that's started is a row in the database), `/login` and `/connect/v1`; request size cap; optional IP allow-list for the UI and `/api/v1` while `/connect/v1` stays reachable for connectors |
 | **Application** | Three filter chains, which refuse every path that isn't listed; a permission check on every endpoint, without which the server doesn't start; roles per environment; CSRF on browser changes; `__Host-` session cookie (HttpOnly, Secure, SameSite=Lax); a sign-in ends after 30 minutes without a request, and after 8 hours at the latest; a JWT has to name Jobplane as its audience; body limits before parsing (1 MB connector, 256 KB management); JSON depth and string limits; rate limits per token and per instance; security headers (CSP `default-src 'self'` plus the hashes of the UI's own script and styles, `frame-ancestors 'none'`); RFC 9457 errors without internals; audit of every change |
 | **Data** | Private subnet, reachable only from the server (security group or NetworkPolicy); TLS `verify-full`; encryption at rest including backups and snapshots; least-privilege database role that owns only the Jobplane schema |
 | **Secrets** | Secret store, never images or config files; agent tokens stored as SHA-256 hashes; channel settings in AES-256-GCM, with numbered keys so that they can be changed; database credential rotation through the secret store; logs, error messages and command results cleaned in the connector and again on the server |
@@ -1814,9 +1814,10 @@ sequenceDiagram
 | Is there a session? | `GET /api/v1/me` answers `401` without one |
 | Start signing in | `GET /oauth2/authorization/jobplane` redirects to the identity provider (authorization code flow) |
 | Come back with the code | `GET /login/oauth2/code/jobplane`. The server exchanges the code for tokens and stores the session (Spring Session JDBC) |
-| Cookies set | Session cookie (HttpOnly, Secure, SameSite=Lax) and CSRF cookie |
+| Cookies set | Session cookie `__Host-JOBPLANE_SESSION` (HttpOnly, Secure, SameSite=Lax) and CSRF cookie `__Host-XSRF-TOKEN`. On `http://localhost`, they have plain names and no `Secure` ([LLD §12.1](low-level-design.md#121-filter-chains)) |
 | Make a change | `PUT /api/v1/jobs/{id}/desired-state` with the session cookie, the CSRF header and `If-Match` |
 | Role check | The user's email address and groups give their roles in this job's environment, cached for 60 s |
+| Sign out | `POST /logout` with the CSRF header. The answer names the address where the browser signs out at the identity provider too |
 
 </details>
 

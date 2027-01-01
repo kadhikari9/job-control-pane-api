@@ -55,7 +55,7 @@ io.jobplane.server
 ├── access         api (CallerAccess, Permission), config (SecurityConfig), controller, service (RoleBindingService, SignOutService),
 │                  client (IdentityProviderClient), repository, entity, dto, mapper, event,
 │                  security (AgentTokenAuthenticationFilter, AgentPrincipal, AgentTokenCodec, SessionMaxAgeFilter, CallerSubjects,
-│                  JobplanePermissionEvaluator, EndpointPermissionCheck)
+│                  SignInFailureHandler, JobplanePermissionEvaluator, EndpointPermissionCheck)
 ├── catalog        controller, service (CatalogService, DiscoveryReconciler), repository, entity, dto, mapper, event
 ├── ingest         controller (Registration, EventBatch, CheckIn, RunLog), service (EventBatchService, CheckInService,
 │                  RunEndService, SamplingPolicy, RedactionService), repository (JdbcClient: RunWriteRepository, InFlightRepository,
@@ -1031,7 +1031,7 @@ If the key for the stored settings is missing ([§12.5](#125-secrets-at-rest)), 
 
 ## 8. Error handling
 
-One `@RestControllerAdvice` in `shared.exception` turns every error into RFC 9457 `application/problem+json`. Connector and management APIs share it. Errors in the security filters come up before any controller runs, so the filters pass them on to it through Spring's `HandlerExceptionResolver`.
+One `@RestControllerAdvice` in `shared.exception` turns every error into RFC 9457 `application/problem+json`. Connector and management APIs share it. Errors in the security filters come up before any controller runs, so the filters pass them on to it through Spring's `HandlerExceptionResolver`. Another filter, in front of all others, does the same for a lost database. Sign-ins are in there too, so nobody can tell who's asking, and people would get a `500` instead of the `503`.
 
 ```json
 {
@@ -2220,10 +2220,16 @@ This kind of policy is stable since Kubernetes 1.30, so the agent needs that ver
 | Order | Matcher | Configuration |
 |---|---|---|
 | 1 | `/connect/**` | Stateless. CSRF off (no cookies). `AgentTokenAuthenticationFilter`. Registrations, event batches, check-ins and run logs need `SCOPE_INGEST`; polls and command results need `SCOPE_CONTROL`; signing off needs one of the two |
-| 2 | `/api/**`, `/oauth2/**`, `/login/**`, `/logout`, the UI (its page and `/licenses.txt`) | Everything under `/api/v1` needs a signed-in caller, and each endpoint then checks the role itself ([§12.3](#123-authorization)). The two files of the UI hold no data, so anyone may load them. OIDC login (backend-for-frontend) with Spring Session JDBC, so any replica serves any session. Session cookie `__Host-JOBPLANE_SESSION` (Secure, HttpOnly, SameSite=Lax). `SessionMaxAgeFilter` ends a sign-in that's too old ([§12.8](#128-how-long-a-sign-in-lasts)). CSRF on, using Spring Security's SPA cookie-to-header pattern. Requests with a bearer JWT use the resource-server path and skip CSRF. RP-initiated logout at the IdP. What still works while the IdP is down is in [§12.7](#127-when-the-identity-provider-is-down) |
+| 2 | `/api/**`, `/oauth2/**`, `/login/**`, `/logout`, the UI (its page and `/licenses.txt`) | Everything under `/api/v1` needs a signed-in caller, and each endpoint then checks the role itself ([§12.3](#123-authorization)). The two files of the UI hold no data, so anyone may load them. OIDC login (backend-for-frontend) with Spring Session JDBC, so any replica serves any session. Session cookie `__Host-JOBPLANE_SESSION` (Secure, HttpOnly, SameSite=Lax) and CSRF cookie `__Host-XSRF-TOKEN` (Secure, readable for the page). `SessionMaxAgeFilter` ends a sign-in that's too old ([§12.8](#128-how-long-a-sign-in-lasts)). CSRF on, using Spring Security's SPA cookie-to-header pattern. Requests with a bearer JWT use the resource-server path and skip CSRF. RP-initiated logout at the IdP. What still works while the IdP is down is in [§12.7](#127-when-the-identity-provider-is-down) |
 | 3 | Every other path, including Actuator on the management port (not exposed by the Ingress) | Only the health probes and the Prometheus scrape are permitted |
 
 **What isn't listed is refused.** If no chain matches a path, Spring Security doesn't check it at all. So the last chain matches every path that's left, and each chain ends with `anyRequest().denyAll()`. A new endpoint for connectors answers nobody until someone adds it to the first chain, with the scope it needs.
+
+**Cookies follow `public-url`,** and not the request, because behind a load balancer every request looks unencrypted to the server. `__Host-` tells the browser that only this exact host may set the cookie. Otherwise, another app on the same domain could set the CSRF cookie, and would then know its value. On `http://localhost`, the cookies are called `JOBPLANE_SESSION` and `XSRF-TOKEN` and have no `Secure`, because Safari doesn't accept it there.
+
+**Strangers leave nothing behind.** By default, Spring Security remembers the address of a request that it turns down. It starts a session for that, which would be a row in the database for every `401`. So the request cache is off, and the page remembers the address itself ([§12.8](#128-how-long-a-sign-in-lasts)).
+
+**Strangers always get `401`,** also when they want to change something. Spring Security checks the CSRF header first, and would answer `403`. So the handler for that looks whether anyone is signed in at all.
 
 **Tokens of scripts.** A script calls `/api/v1` with a JWT from the same identity provider. The server accepts it only if it comes from the configured issuer, hasn't run out, and was made for Jobplane: its `aud` has to name one of the configured audiences. By default, Spring Security checks only the first two. Another app in the company could then take a token that someone gave it, and act as that person here. So the `JwtDecoder` also gets a `JwtClaimValidator` for `aud`.
 
@@ -2302,7 +2308,7 @@ For the `404`, the evaluator throws `ResourceNotFoundException`, and Spring Secu
 
 | Binding for a | Names | Good to know |
 |---|---|---|
-| `USER` | An email address | It doesn't count if the provider says that nobody has checked it (`email_verified: false`). With some providers, people can enter any address they like |
+| `USER` | An email address, in lower case | Nobody gets in with an address that hasn't been checked ([§12.8](#128-how-long-a-sign-in-lasts)) |
 | `GROUP` | A group from the claim `security.groups-claim` | The members are managed in the identity provider |
 | `SCRIPT` | The `sub` of a JWT | The provider gives every client a `sub` of its own. The client ID wouldn't do, because it's also in the tokens of people who sign in through the same client |
 
@@ -2357,11 +2363,20 @@ Only new sign-ins need the provider. Everything else goes on without it:
 
 How that's built:
 
-- **Settings:** with `issuer-uri`, Spring Boot asks the provider for its settings while the server starts, so a replica couldn't start during an outage. `SecurityConfig` therefore defines a `SupplierClientRegistrationRepository`, which loads them at the first sign-in, and again at the next one if that failed. It also sets the login page to `/oauth2/authorization/jobplane`. Otherwise Spring Security would read the settings at startup after all, to build a login page of its own.
+- **Settings:** with `issuer-uri`, Spring Boot asks the provider for its settings while the server starts, so a replica couldn't start during an outage. `SecurityConfig` therefore defines a `ClientRegistrationRepository` of our own, which loads them at the first sign-in, and again at the next one if that failed. Spring Security has a class for this (`SupplierClientRegistrationRepository`), but it lets only one request at a time load them. If five people sign in at once while the provider hangs, they wait 5, 10, 15, 20 and 25 seconds. Ours has no lock, so everyone waits only for their own try. `SecurityConfig` also sets the login page to `/oauth2/authorization/jobplane`. Otherwise Spring Security would read the settings at startup after all, to build a login page of its own.
 - **Keys:** the `JwtDecoder` gets its keys from Nimbus' `JWKSourceBuilder`, with `outageTolerant` set to 24 hours. Spring Security's own decoder has no such fallback, so it would turn automation away once its 5-minute cache runs out.
 - **No keys yet:** a replica that started during the outage answers a JWT with `503` until the provider is back ([§8](#8-error-handling)). So does every replica if the JWT was signed with a key it has never seen.
 - **A wrong address still shows up:** right after the start, each replica loads the settings and the keys once in the background, and logs an error if it can't. That also means it has the keys before the first outage.
-- **Time limits:** `IdentityProviderClient` makes every call to the provider, with 2 s to connect and 5 s for the answer. That includes fetching the settings, because `ClientRegistrations.fromIssuerLocation` has fixed limits of 30 s. The client checks that the settings name the configured issuer, then hands them to `ClientRegistrations.fromOidcConfiguration`, which doesn't check that itself.
+- **Time limits:** every call to the provider has 2 s to connect and 5 s for the answer. A sign-in needs four, and Spring Security has no limit at all for two of them:
+
+  | Call | Spring's own limit | Where ours is set |
+  |---|---|---|
+  | The provider's settings | 30 s, fixed (`ClientRegistrations.fromIssuerLocation`) | `IdentityProviderClient` loads them. It checks that they name the configured issuer, then hands them to `ClientRegistrations.fromOidcConfiguration`, which doesn't check that itself |
+  | Exchanging the code for tokens | None | `RestClientAuthorizationCodeTokenResponseClient` |
+  | The user info | None | `DefaultOAuth2UserService` |
+  | The keys that prove the ID token | 30 s | A `JwtDecoderFactory` of our own, because Spring's can't be given one |
+
+- **What people see:** `SignInFailureHandler` sends the browser to `/sign-in-failed`, with a reason that the page turns into words: `PROVIDER_UNAVAILABLE`, `EMAIL_MISSING`, `EMAIL_NOT_CONFIRMED` or `FAILED`. The log has the same reason, and no names. The handler has to be set for the start of a sign-in too (`OAuth2AuthorizationRequestRedirectFilter`). Otherwise, an outage ends in a plain `500`.
 
 ### 12.8 How long a sign-in lasts
 
@@ -2369,14 +2384,14 @@ When someone signs in, the identity provider says who they are, which groups the
 
 | When | How |
 |---|---|
-| The person signs out | The session is deleted, and the provider is told |
+| The person signs out | The page sends `POST /logout` with the CSRF header. The session is deleted, and the answer names the address where the browser goes to sign out at the provider too. If the provider can't be asked for it, that's a page of Jobplane, which says that the person may still be signed in there |
 | 30 minutes pass without a request | Spring Session's default. It isn't enough on its own, because a page that refreshes itself keeps the session alive |
 | 8 hours after signing in, whatever happens | `SessionMaxAgeFilter` looks at the time at which the provider issued the ID token (`iat`), and ends the session if that's longer ago than `security.session-max-age`. OWASP recommends 4 to 8 hours for an app that people use all day |
 | An admin ends it | `POST /sign-outs` deletes all sessions of a person at once (`findByPrincipalName` in Spring Session), and leaves an audit entry |
 
-- **Signing in again is usually only a redirect.** The next request gets `401`, and the page sends the person to the provider. If the provider still knows them, they're back without typing anything, and with their current groups.
+- **Signing in again is usually only a redirect.** The next request gets `401`, and the page sends the person to the provider. If the provider still knows them, they're back without typing anything, and with their current groups. The page keeps its address in `sessionStorage` and goes back there, so the server never has to trust an address in a request. It starts a sign-in by itself only once. If the next answer is a `401` again, it says that signing in didn't work, and doesn't send people back and forth forever.
 - **When someone leaves the company,** it's enough to close their account at the provider: they can't sign in again, and their last sign-in ends within 8 hours. To end it at once, an admin signs them out as well. Taking away only a role in Jobplane isn't enough if they have another one through a group.
-- **People are known by their email address everywhere,** in lower case: in role bindings, in the audit trail and in the session table. So `SecurityConfig` makes it the name of the signed-in person (`Authentication.getName()`), which is also what Spring Session stores. If the provider doesn't send an email address, the sign-in fails, and the log says which claim is missing.
+- **People are known by their email address everywhere,** in lower case: in role bindings, in the audit trail and in the session table. So `SecurityConfig` makes it the name of the signed-in person (`Authentication.getName()`), which is also what Spring Session stores. If the provider doesn't send an email address, the sign-in fails, and the log says which claim is missing. It also fails if the provider says that nobody has checked the address (`email_verified: false`). With some providers, people can enter any address they like, and could then act under someone else's name.
 - **A JWT can't be ended early.** It stops working at its own expiry time. Taking away the role of its `sub` works within a minute.
 - **The provider can't end a sign-in here by itself.** That's called back-channel logout, and not every provider offers it. It's planned for later ([HLD §14](architecture.md#14-deferred-to-later-releases)).
 
@@ -2400,9 +2415,9 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | Property | Required | Default | Purpose |
 |---|---|---|---|
 | `spring.datasource.url`, `.username`, `.password` | Yes | | Database |
-| `spring.security.oauth2.client.registration.jobplane.*`, `…provider.jobplane.issuer-uri` | Yes | | OIDC login |
+| `spring.security.oauth2.client.registration.jobplane.*`, `…provider.jobplane.issuer-uri` | Yes | | OIDC login. The issuer follows the same rule as `public-url`, because the client secret goes there |
 | `spring.security.oauth2.resourceserver.jwt.issuer-uri`, `.audiences` | For scripts | (none: every JWT is refused) | Who issues their JWTs, and the name these have to be made for ([§12.1](#121-filter-chains)) |
-| `jobplane.server.public-url` | Yes | | Links in notifications, redirects |
+| `jobplane.server.public-url` | Yes | | The address under which people open Jobplane: `https://`, a host and maybe a port. `http://` works only with `localhost`, `127.0.0.1` or `[::1]`, for trying it out. The server then listens only on `127.0.0.1`, unless `server.address` names another one. Redirects, cookies and the links in notifications follow from this setting. Headers such as `X-Forwarded-Host` are ignored, because anyone can send them. Spring Boot trusts them in Kubernetes by default, so `server.forward-headers-strategy` is `none` |
 | `server.ssl.bundle`, `spring.ssl.bundle.pem.jobplane.*` | No | (none: HTTP behind the load balancer) | HTTPS on the server's own port, for connectors that call it directly. The chart sets these when it gets a certificate (`server.tls.secretName`, [system architecture §5.2](system-architecture.md#52-what-the-helm-charts-install)). With `reload-on-update`, the server takes over a renewed one without a restart. The management port stays on HTTP (`management.server.ssl.enabled=false`) |
 | `jobplane.server.security.encryption-keys.<number>` | At least one | | AES-256 keys, base64. The highest number encrypts ([§12.5](#125-secrets-at-rest)) |
 | `jobplane.server.security.admins` | Yes | | Email addresses of people who are `ADMIN` in every environment, for as long as they're listed ([§12.3](#123-authorization)) |
@@ -2569,7 +2584,7 @@ End-to-end business flows:
 | First install with CronJobs | The runs of the last week fill the history and raise no alert. The next run that fails does | A run that ended three weeks ago, sent anyway: `TIMESTAMP_OUT_OF_RANGE`, and the rest of its batch is stored |
 | Server off for ten days | The missing daily partitions exist before the server is ready, and what connectors kept from the last week is stored | The Kubernetes agent restarts and reports the same Jobs again: nothing is counted twice, and no alert opens or closes |
 | Kubernetes failures | An out-of-memory pod ends the run as `FAILED` (`OOM_KILLED`) with the pod and node recorded | The Kubernetes agent is silent, or hands over to its standby: its runs stay in flight, report their real outcome later, and can still be cancelled |
-| Identity provider down | A replica starts. Connectors, people who are signed in and a valid JWT keep working, the JWT also after a key refresh has failed | A replica that started during the outage answers a JWT with `503`. A new sign-in shows an error, and works once the provider is back, without a restart |
+| Identity provider down | A replica starts. Connectors, people who are signed in and a valid JWT keep working, the JWT also after a key refresh has failed | A replica that started during the outage answers a JWT with `503`. A new sign-in shows an error within 10 seconds, also if several people try at once. It works once the provider is back, without a restart |
 | Access control | Operator triggers a run. An admin of staging gives someone a role there. An auditor of production reads the audit trail, and also sees the roles given for all environments | Viewer gets 403; production logs need `OPERATOR` or `ADMIN`. A job in an environment where the caller has no role: `404`, as if it didn't exist. The admin of staging can't give anyone a role in production or in all environments, and can't add a channel. The auditor can't change anything |
 | A script with a JWT | `GET /me` shows its `sub`. Once that has a role, the script pauses a job, and the audit trail names it | A JWT that was made for another app, or an ID token: `401`. No role yet: `403`. No audience configured: `401` for every JWT |
 | Ending a sign-in | An admin signs someone out: their next click asks them to sign in | A sign-in that's more than 8 hours old ends, even if a page has sent requests all the time. Someone taken off `security.admins` is no longer an admin after the restart |
@@ -2646,7 +2661,7 @@ During an upgrade, and after going back a release, each version meets what the o
 - **Nothing is renamed.** A rename would take several releases, and a poor name isn't worth that.
 - **A new listener doesn't hear everything.** An event is stored only for the listeners that the publishing replica knows. What old replicas publish during the upgrade never reaches a new one. If it can't miss anything, it has to catch up from the tables.
 - **An event that an old replica doesn't know** stays in the table until a new replica handles it ([§10.17](#1017-internal-events-that-arent-handled)).
-- **Sign-in sessions** contain only classes of Spring Security, which can read those of another version. Nothing of our own goes into a session.
+- **Sign-in sessions** contain only classes of Spring Security, which can read those of another version. Nothing of our own goes into a session. If one can't be read all the same, it counts as signed out, and the log has a warning: the converter that reads it returns `null`. Otherwise, every request of this person would end in a `500`, and their open page would even keep the session alive by asking again and again.
 - **The tables of Spring Modulith and Spring Session** follow the same rule when a new version of theirs changes them.
 
 ### 16.3 Updating the database
