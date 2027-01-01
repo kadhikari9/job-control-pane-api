@@ -1164,7 +1164,7 @@ Read it left to right: who calls, with which credential, and which door it opens
 |---|---|---|---|
 | **People** | Session cookie plus a CSRF header, after signing in with OIDC | The web UI and `/api/v1`, as far as their role allows | At logout, after 30 minutes without a request, or after 8 hours at the latest. An admin can end it at once |
 | **Automation** (scripts, CI, infrastructure as code) | JWT from the same identity provider, made for Jobplane | `/api/v1`, as far as its role allows | When it expires, after a short time |
-| **Connectors** (starter, agent, check-in scripts, and `jobctl` in the next release) | Agent token (`jp_agt_…`) for one environment, allowed to report (`INGEST`), take instructions (`CONTROL`) or both | `/connect/v1`, in that environment only | As soon as it's revoked, or when it expires |
+| **Connectors** (starter, agent, check-in scripts, and `jobctl` in the next release) | Agent token (`jp_agt_…`) for one environment, allowed to report (`INGEST`) and, if you want, to take instructions as well (`CONTROL`) | `/connect/v1`, in that environment only | As soon as it's revoked, or when it expires |
 
 **Why three kinds.** People need single sign-on without tokens in the browser, where a malicious script could steal them. So the server completes the sign-in and keeps the tokens (a "backend-for-frontend"). Automation needs a credential that works with nobody present. Connectors are machines spread over many hosts, so each token must reach one environment only and be revocable on its own ([ADR-008](adr/ADR-008-authentication-bff-and-agent-tokens.md)).
 
@@ -3054,7 +3054,7 @@ Read the upper row left to right, then the lower one.
 | Command | `TRIGGER` (run now), `CANCEL_RUN` |
 | Concurrency | `SINGLE_EXPECTED` (once each time, across all instances), `ALLOWED` (every instance may run it) |
 | Frequency class | `HIGH` (more than once a minute), `NORMAL` |
-| What an agent token allows | `INGEST` (report), `CONTROL` (take instructions) |
+| What an agent token allows | `INGEST` (report), `CONTROL` (also take instructions) |
 | Role | `VIEWER`, `OPERATOR`, `AUDITOR`, `ADMIN` ([§6.6](#66-authorization)) |
 
 The statuses of runs, commands, alerts, instances and jobs are in [§8.7](#87-state-machines).

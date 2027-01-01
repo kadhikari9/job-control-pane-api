@@ -809,7 +809,9 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 
 ### 6.3 Polls
 
-`POST /connect/v1/agents/{agentId}/polls` (scope `CONTROL`). Body: `{ "sinceSeq": 1201, "waitSeconds": 30, "maxCommands": 5 }`.
+`POST /connect/v1/agents/{agentId}/polls` (scope `INGEST`). Body: `{ "sinceSeq": 1201, "waitSeconds": 30, "maxCommands": 5 }`.
+
+A poll also shows that the instance is alive. So it works with every token, but the answer has settings and commands only if the token has the scope `CONTROL` ([§12.2](#122-agent-tokens)). An instance that's busy with a manual run sends `maxCommands: 0` ([§10.9](#109-command-claim-and-expiry)).
 
 `200 OK` when there is something to do, otherwise `204 No Content` after the wait:
 
@@ -835,7 +837,7 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 |---|---|---|
 | `PUT /connect/v1/commands/{commandId}/result` (`CONTROL`) | `{ "status": "SUCCEEDED" \| "FAILED" \| "REJECTED", "message": "…", "runId": "…" }` | `200`; same result again: `200`; different result after completion: `409 COMMAND_ALREADY_COMPLETED`; not claimed by this agent: `404` |
 | `PUT /connect/v1/runs/{runId}/log` (`INGEST`) | `{ "startedAt": "…", "content": "…", "truncated": true }` | `204`; over 64 KB: `413`. The log is stored only if the server wants it (`log_wanted`) and the run belongs to the token's environment. If not, the answer is `204` all the same, so nobody can find out which runs exist |
-| `DELETE /connect/v1/agents/{agentId}` (`INGEST` or `CONTROL`) | None | `204`, also when already gone. The instance has signed off and is `GONE` at once ([§9.5](#95-instance)) |
+| `DELETE /connect/v1/agents/{agentId}` (`INGEST`) | None | `204`, also when already gone. The instance has signed off and is `GONE` at once ([§9.5](#95-instance)) |
 
 ### 6.5 Check-ins
 
@@ -2230,7 +2232,7 @@ This kind of policy is stable since Kubernetes 1.30, so the agent needs that ver
 
 | Order | Matcher | Configuration |
 |---|---|---|
-| 1 | `/connect/**` | Stateless. CSRF off (no cookies). `AgentTokenAuthenticationFilter`. Registrations, event batches, check-ins and run logs need `SCOPE_INGEST`; polls and command results need `SCOPE_CONTROL`; signing off needs one of the two |
+| 1 | `/connect/**` | Stateless. CSRF off (no cookies). `AgentTokenAuthenticationFilter`. Command results need `SCOPE_CONTROL`, and everything else needs `SCOPE_INGEST` |
 | 2 | `/api/**`, `/oauth2/**`, `/login/**`, `/logout`, the UI (its page and `/licenses.txt`) | Everything under `/api/v1` needs a signed-in caller, and each endpoint then checks the role itself ([§12.3](#123-authorization)). The two files of the UI hold no data, so anyone may load them. OIDC login (backend-for-frontend) with Spring Session JDBC, so any replica serves any session. Session cookie `__Host-JOBPLANE_SESSION` (Secure, HttpOnly, SameSite=Lax) and CSRF cookie `__Host-XSRF-TOKEN` (Secure, readable for the page). `SessionMaxAgeFilter` ends a sign-in that's too old ([§12.8](#128-how-long-a-sign-in-lasts)). CSRF on, using Spring Security's SPA cookie-to-header pattern. Requests with a bearer JWT use the resource-server path and skip CSRF. RP-initiated logout at the IdP. What still works while the IdP is down is in [§12.7](#127-when-the-identity-provider-is-down) |
 | 3 | Every other path, including Actuator on the management port (not exposed by the Ingress) | Only the health probes and the Prometheus scrape are permitted |
 
@@ -2260,6 +2262,7 @@ Any other script is blocked, also one that someone managed to put into a job's n
 - **Format:** `jp_agt_<43 base64url chars from 32 SecureRandom bytes>_<6-char CRC32 checksum>`. The checksum lets the server reject garbage without a database query, and lets secret scanners validate matches.
 - **Storage:** only `SHA-256(token)` is stored, unique-indexed. Lookup is by hash.
 - **Checks:** not revoked, not expired, scopes match the endpoint. `last_used_at` is updated at most once a minute per token.
+- **Scopes:** every token has `INGEST`, because an instance that can't report can't register either. `CONTROL` comes on top, for instances that should take instructions. Without it, the server ignores the capabilities in a registration, and no answer has settings or commands. Polling doesn't need it. Otherwise, an app that may only report would look as if it had crashed.
 - **Sharing:** many instances can use the same token. One token per service is still better, because revoking it then stops only that service.
 - **Isolation:** every connector query filters by the token's environment. Resources of another environment return `404`, so they can't be probed.
 - **Never sent unencrypted:** whoever sees a token on its way can use it. So the starter and the Kubernetes agent don't start with an `http://` address, and their message says which setting to change. There are two exceptions: an address on the same machine (`localhost`, `127.0.0.1` or `[::1]`), and `jobplane.http.allow-unencrypted=true`, for a network that encrypts by itself, such as a service mesh.
