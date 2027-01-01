@@ -2160,7 +2160,7 @@ Read it left to right. Recovery plans call the first gap the *recovery-point obj
 | Full memory | `EventBuffer` drops its oldest event for each new one, and counts it in the same metric | [LLD §11.1](low-level-design.md#111-connector-core) |
 | Token | On `401` or `403`, the connector keeps its batch and tries again every 5 minutes | [LLD §11.1](low-level-design.md#111-connector-core) |
 | Kubernetes agent | Its runs stay in flight while it's silent. After a restart, it reports the Jobs it can see, up to 7 days back. Reports the server already has change nothing | [LLD §10.7](low-level-design.md#107-agent-liveness-and-silent-services), [§11.3](low-level-design.md#113-kubernetes-agent) |
-| Clock | Every poll carries the instance's time. The warning is raised when ShedLock's `lockAtLeastFor` is shorter than the gap between two copies plus 1 s | [LLD §10.3](low-level-design.md#103-double-runs) |
+| Clock | Every poll carries the instance's time. A warning is raised when a cron job is so short that its lock can be free again before the slowest clock has reached the due time | [LLD §10.3](low-level-design.md#103-double-runs) |
 
 </details>
 

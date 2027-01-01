@@ -368,7 +368,7 @@ How each ending is told apart:
 | `OVERRUN` | Time | A run has been in flight longer than its maximum duration | The run finishes, or is marked `LOST` | Warning |
 | `DUPLICATE_RUN` | Run event | A `SINGLE_EXPECTED` job runs more than once. Cron: two agents ran it for the same due time. Interval: for 5 minutes or three intervals, whichever is longer, two or more agents each kept a rhythm of their own. The jobs of a work group count as one job | Cron: three clean runs in a row, over at least 5 minutes. Interval: 5 minutes or six intervals without a double run, whichever is longer | Critical |
 | `DUPLICATE_RISK` | Time | A `SINGLE_EXPECTED` job has no single-run guard, and either two or more agents have had it for at least 5 minutes, or the Kubernetes agent sees its Deployment allows more than one replica. Also when two or more jobs of one work group are active and they don't share one ShedLock lock name | A guard is detected, the job is marked `ALLOWED`, or only one copy (or one job of the group) has been there for 5 minutes | Warning |
-| `GUARD_MISCONFIGURED` | Time | A ShedLock lock is set up so it can still let a double run through: `lockAtLeastFor` is shorter than the clock gap between the job's copies plus 1 s, or `lockAtMostFor` is shorter than how long the job runs (configured maximum, else learned p95) | Settings fixed, or skew and duration back within the limits | Warning |
+| `GUARD_MISCONFIGURED` | Time | A ShedLock lock is set up so it can still let a double run through: it's free again before the clock gap between the job's copies plus 1 s is over, or for a job with an interval, before half of the interval is. Or `lockAtMostFor` is shorter than how long the job runs (configured maximum, else learned p95) | Settings fixed, or skew and duration back within the limits | Warning |
 | `SERVICE_SILENT` | Time | Every copy of a service's app has been silent for 90 s, or every agent that watches its jobs from outside, such as the Kubernetes agents | An agent of each silent group reports again, or the group's last job is removed | Critical |
 
 Defaults:
@@ -391,7 +391,7 @@ Two starts close together don't prove a double run, because copies that share a 
 |---|---|---|
 | Before the first double run | `DUPLICATE_RISK` | "`InvoiceJob.closeDay` is registered by 3 copies with no lock; it will run 3 times at 02:00." Raised about 5 minutes after the copies start, hours before a nightly job fires |
 | When it happens | `DUPLICATE_RUN` | Pod A and pod B both started the 02:00 run, even if pod A had already finished |
-| When the guard can't hold | `GUARD_MISCONFIGURED` | `lockAtLeastFor = 0` while the pods' clocks differ by 800 ms, so a fast job runs once per pod. Or `lockAtMostFor = 10m` for a job that usually takes 25 minutes, so the lock expires mid-run |
+| When the guard can't hold | `GUARD_MISCONFIGURED` | `lockAtLeastFor = 0` for a job that takes 50 ms, while the pods' clocks differ by 800 ms, so it runs once per pod. Or `lockAtLeastFor = 1m` for a job that runs every 10 minutes, so each pod gets the lock in turn. Or `lockAtMostFor = 10m` for a job that usually takes 25 minutes, so the lock expires mid-run |
 | Jobplane's own actions | (prevented) | "Run now" is claimed by one copy, refused while a run-once job is running, and marked unknown rather than repeated. Pause applies to every copy |
 
 What Jobplane recommends in each finding:
