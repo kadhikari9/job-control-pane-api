@@ -571,6 +571,7 @@ CREATE TABLE notification_delivery (
     status           varchar(16)   NOT NULL CHECK (status IN ('PENDING', 'SENT', 'FAILED')),
     attempts         integer       NOT NULL,
     next_attempt_at  timestamptz   NOT NULL,  -- when it's sent, or tried again, see §10.16
+    first_tried_at   timestamptz,             -- the 24 hours of retries start here; null = not tried yet
     last_error       varchar(1024),           -- the kind of problem, never the address, see §10.16
     created_at       timestamptz   NOT NULL,
     updated_at       timestamptz   NOT NULL,
@@ -1948,13 +1949,14 @@ Slack or a mail server can be down just when an alert opens. So deciding who get
 claim, in one short transaction:
     rows = up to 20 PENDING rows with next_attempt_at <= now, oldest first, FOR UPDATE SKIP LOCKED
                                                  -- a RESOLVED row waits while the OPENED one for the same alert and channel is PENDING
-    attempts += 1; next_attempt_at = now + (1 min, 5 min, 15 min, then always 1 h)
+    attempts += 1; first_tried_at = first_tried_at ?? now
+    next_attempt_at = now + (1 min, 5 min, 15 min, then always 1 h)
 send, in parallel and without an open transaction:
     if the channel's circuit breaker is open: attempts -= 1; next_attempt_at = now + 1 min; next row
     result = sender.send(message, config)        -- at most notifications.timeout (5 s)
     sent:                status = SENT
     a temporary problem: last_error = …; next_attempt_at = Retry-After, if that's later
-                         if created_at is more than 24 h ago: status = FAILED
+                         if first_tried_at is more than 24 h ago: status = FAILED
     a permanent problem: last_error = …; status = FAILED
 ```
 
@@ -1967,6 +1969,7 @@ send, in parallel and without an open transaction:
 - **The alert is never lost.** It stays in the UI the whole time, and its page shows each message with its status and last error.
 - **A crash needs no clean-up.** Claiming a row already sets its next try. If the replica stops while it's sending, another one tries again after the pause, so a message can arrive twice.
 - **"Resolved" never overtakes "opened".** After an outage of the channel, people get both, in the right order.
+- **The messages about a muted job wait until the mute ends.** The dispatcher writes their rows as usual, with `alerts_muted_until` as `next_attempt_at`. If the alert is over while its `OPENED` row is still waiting for that, the dispatcher deletes this row instead of adding a `RESOLVED` one, so nobody hears about it. If an operator changes the end of the mute, the waiting rows follow (`ConfigurationChanged`). Without all this, nobody would ever learn about a job that broke during a mute and stayed broken.
 - **One dead channel doesn't slow down the others.** Each has its own circuit breaker (Resilience4j). While that's open, its messages are put off by a minute, which doesn't count as a try.
 - **What a message says:** which job or service it's about, in which environment, what's wrong and since when, and a link to Jobplane. For a failed run, also the type of the error, such as `QueryTimeoutException`. It never quotes the error message or the log, because everyone in the channel could read them.
 - **`last_error` never holds the address.** The address of a webhook is a secret, and Spring writes it into the text of its exceptions. So this column and the server's log get only the kind of problem, such as `TIMEOUT` or `HTTP 404`.
@@ -2556,7 +2559,7 @@ End-to-end business flows:
 | Missed run | Alert, notification, auto-resolve | Channel answers `500` for an hour: "opened" and "resolved" then arrive in that order. `404`: `FAILED` at once. No success for 24 hours: `FAILED`, and visible on the alert |
 | An event is handled late | The server stops between storing `FindingRaised` and opening the alert: the alert opens within about 2 minutes | The problem was over by then: the alert is opened and resolved in one go |
 | A step keeps failing | A listener fails twice and then works: the alert opens at the third try, about 7 minutes later | It always fails: it's tried less and less often, set aside after 24 hours, and tried once more after a restart. `jobplane.events.oldest_unfinished` keeps rising all the while, and events for other listeners are handled as usual |
-| Failed run | Alert and notification | Muted job: finding recorded, no notification |
+| Failed run | Alert and notification | Muted job: the alert opens, and its message waits until the mute ends. If the job works again before that, nobody gets one |
 | A job that keeps failing | It runs every 5 s on two instances (`concurrency = ALLOWED`) and always fails. After 10 minutes there's one alert, 3 rows with a log, and all 240 runs are in the totals. A manual run in between has its row and its log | The answer to a batch gets lost, so the connector uploads all the logs it has for it: `204` for each, and only the wanted ones are stored |
 | Pause across two instances | Both skip, resume works | Job without `PAUSE`: 409 |
 | The checks start anew | A CronJob is resumed after five days, a weekly job becomes a monthly one, and an app plans its first run for 10 minutes after the start: no alert for runs that weren't due any more, or not yet | The next run that's really missing raises `MISSED_RUN` |

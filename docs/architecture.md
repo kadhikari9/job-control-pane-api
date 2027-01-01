@@ -379,7 +379,7 @@ Defaults:
 - **Fresh start:** the checks begin anew when a pause ends, when a job gets another schedule, and when a silent group of agents is back. Nothing that was due before then counts as missed.
 - **Single-run guards** detected automatically: ShedLock's `@SchedulerLock` (with its lock name, `lockAtMostFor` and `lockAtLeastFor`), clustered Quartz, and the CronJob controller. Quartz's `@DisallowConcurrentExecution` alone doesn't count: unless Quartz is clustered, each copy knows only its own runs, so three copies run the job three times. Jobs designed to run on every replica (for example, outbox relays using `SKIP LOCKED`) are marked `concurrency = ALLOWED`.
 - **Clock skew:** each agent's clock offset is measured on every poll. The gap between copies is the largest offset minus the smallest.
-- **Muting:** a muted job still records findings but sends no notifications until the mute ends.
+- **Muting:** a muted job still raises alerts, but nobody gets a message until the mute ends. If an alert is still open then, its message goes out at that moment.
 
 ### 7.1 Double runs
 
