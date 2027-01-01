@@ -401,6 +401,7 @@ What Jobplane recommends in each finding:
 | ShedLock with the app's own database | Most `@Scheduled` jobs |
 | Clustered Quartz (JDBC job store) | The app already uses Quartz. `@DisallowConcurrentExecution` alone isn't enough |
 | Claim work rows with `FOR UPDATE SKIP LOCKED`, and mark the job `ALLOWED` | Work-queue jobs that every copy can run safely |
+| Only mark the job `ALLOWED` | It already takes a lock inside its own method. Jobplane can't see that, and would report a double run |
 | An idempotent effect, such as a unique key per business action | Always, as the last safety net. Locks can expire; only idempotency makes a double run harmless |
 
 Run tracking must sit *inside* the lock. Otherwise a copy that lost the lock and skipped would still report a start, and Jobplane would raise a false `DUPLICATE_RUN`. The starter puts its own step right before the job's method, so it's always inside the lock ([LLD §11.2](low-level-design.md#112-spring-boot-starter)).
