@@ -29,4 +29,4 @@ A service often runs several instances, and new instances start during deploys a
 - The UI shows convergence per instance ("2 of 3 instances paused").
 - Commands have three outcomes (succeeded, failed, unknown), and the UI must explain `UNKNOWN`.
 - If an app restarts while the server is unreachable, it runs jobs normally until it receives the desired state (fail-open). This is documented.
-- GitOps tools can undo changes in Kubernetes. Convergence tracking makes that visible, and [HLD §13](../architecture/02-high-level-design.md#13-gitops-interplay) says how to set the tools up so that a pause holds.
+- GitOps tools can undo changes in Kubernetes. Convergence tracking makes that visible, and [HLD §13](../architecture.md#13-gitops-interplay) says how to set the tools up so that a pause holds.

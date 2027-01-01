@@ -2,7 +2,7 @@
 
 _Idea one-pager · 2026-12-17 · status: exploring, not committed_
 
-Design docs: [architecture overview](architecture/README.md) (system architecture, high-level design, low-level design, decisions). Working name in those docs: "Jobplane".
+Design docs: [architecture overview](README.md) (system architecture, high-level design, low-level design, decisions). Working name in those docs: "Jobplane".
 
 ## Problem statement
 

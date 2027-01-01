@@ -47,4 +47,4 @@ Three kinds of callers exist. People use the UI and sign in through the organiza
 - Whoever wants to use the API from a script has to set up an audience for Jobplane in the identity provider first.
 - Token creation shows the full token once. The UI shows only the prefix afterwards.
 - Every connector query filters by the token's environment, so a leaked token exposes one environment at most.
-- Connectors in the server's own cluster need an encrypted connection too: through the load balancer, with a certificate on the server, or in a service mesh ([system architecture §6.2](../architecture/01-system-architecture.md#62-network-flows-and-ports)).
+- Connectors in the server's own cluster need an encrypted connection too: through the load balancer, with a certificate on the server, or in a service mesh ([system architecture §6.2](../system-architecture.md#62-network-flows-and-ports)).

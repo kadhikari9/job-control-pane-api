@@ -20,7 +20,7 @@ So far, the design used one library for all of them, cron-utils. Its last releas
 - **One search for all of them.** Each class only says when a job is due next. `CronScheduleCalculator` finds the last due time from that. It also gets past a wrong answer around a clock change.
 - **What a connector reports still comes first** (`nextFireAt`).
 
-The rules in detail are in [LLD §10.5](../architecture/03-low-level-design.md#105-missed-runs).
+The rules in detail are in [LLD §10.5](../low-level-design.md#105-missed-runs).
 
 ## Alternatives Considered
 
@@ -55,4 +55,4 @@ The rules in detail are in [LLD §10.5](../architecture/03-low-level-design.md#1
   - It agrees with a check of every single minute, for 26 months and 240 combinations of expression, time zone and reading.
   - It agrees with a copy of robfig/cron's algorithm in every time zone that Java knows, except on Lord Howe Island.
   - Over two simulated years, 524 jobs that ran on time raised no alert. For 3,106 jobs that left out one run, each missing run was noticed exactly once.
-- The prototype didn't include Quartz's class or the real robfig/cron. Both belong to the tests ([LLD §15](../architecture/03-low-level-design.md#15-testing-strategy)).
+- The prototype didn't include Quartz's class or the real robfig/cron. Both belong to the tests ([LLD §15](../low-level-design.md#15-testing-strategy)).
