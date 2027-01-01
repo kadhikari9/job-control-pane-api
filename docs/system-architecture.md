@@ -1902,7 +1902,8 @@ Read it left to right. A start counts from 1 minute before the expected time. Gr
 
 - **A paused job is never missed.** When the pause ends, or when a job gets another schedule, the checks begin anew. Nothing that was due before then counts as missed.
 - **A job that disappears is still checked.** If a release drops a job by accident, you find out when its next run is due. If it's gone for good, remove it in Jobplane, and the checks stop.
-- **A clean restart isn't a missed run.** If the only instance shuts down, the checks wait up to 2 minutes for a new one. A run that was due just then does count, because nothing ran it.
+- **A clean restart isn't a missed run.** If the only instance shuts down, the checks wait up to 2 minutes for a new one.
+- **A run that was due while the app was down** counts as missed if the next one comes more than an hour later. That's true for a restart and for a longer outage. A job that runs every few minutes makes up for it by itself.
 - **You can set the grace yourself,** for each job.
 - **When the clocks go back, one hour comes twice.** Spring and Kubernetes run a job from that hour twice, so Jobplane expects two runs. For a script, one is enough, because Linux `cron` runs it only once. The same goes for kinds of jobs that the server doesn't know. The price: once a year, a missing run of such a job is noticed up to an hour later.
 - **Quartz can report a miss itself.** When it does (Quartz calls it a *misfire*), the alert opens at once, without waiting for the grace.
@@ -2133,7 +2134,7 @@ Read it left to right. Recovery plans call the first gap the *recovery-point obj
 |---|---|---|
 | **An app instance crashes** during a run | After about 90 seconds, the run shows as `LOST` and counts as failed, which can open an alert. The Instances tab shows which pod it was | If a late report arrives, it replaces `LOST` with the real outcome |
 | **An app shuts down** during a run | The run shows as `INTERRUPTED`. That raises no alert | Nothing to do |
-| **The network** between an app and Jobplane | Nothing, if it's back within 90 seconds. After that, the instance shows as silent and its runs as `LOST` | The reports it kept arrive and correct the history |
+| **The network** between an app and Jobplane | Nothing, if it's back within half a minute. After about a minute and a half, the instance shows as silent and its runs as `LOST` | The reports it kept arrive and correct the history |
 | **An app restarts** while it can't reach Jobplane | It starts without its pauses and schedule changes, so a paused job runs on its normal schedule. The reports it was still keeping are gone | Pauses and changes apply again as soon as it reaches Jobplane |
 | **A connector's memory is full** | Gaps in the history. The connector counts the events it dropped | By itself, when it reaches the server again |
 | **A connector's token** is revoked or runs out | The app's jobs keep running, but its instances show as silent | Give the app a new token |
