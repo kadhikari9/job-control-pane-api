@@ -11,7 +11,7 @@
 | Audience | Architects, platform and DevOps engineers, engineering leads, security reviewers, contributors |
 | Stack | Server: Java 25, Spring Boot 4.2, Spring Modulith, React + TypeScript. Connectors: Java 11+, Spring Boot 2.7 to 4. Data: PostgreSQL 16+. Runtime: Kubernetes 1.30+ (or Docker Compose for trials) |
 | Derived from | [Idea one-pager](one-pager.md), [high-level design](architecture.md), [low-level design](low-level-design.md) |
-| Companion docs | [Decision records ADR-001 to ADR-015](adr/) |
+| Companion docs | [Decision records ADR-001 to ADR-016](adr/) |
 
 ---
 
@@ -762,13 +762,13 @@ sequenceDiagram
 
 **Key points**
 
-- **The protocol library is the contract.** The server and every connector use the same message classes and JSON Schemas. Within v1, changes only add things; a breaking change would mean a new `/connect/v2` running alongside v1.
+- **One file is the contract:** `contracts/openapi/connector-api.yaml`, written by hand ([ADR-016](adr/ADR-016-api-contracts-written-by-hand.md)). The server and the Java connectors share the classes for its messages, and tests compare them with the file. Within v1, changes only add things; a breaking change would mean a new `/connect/v2` running alongside v1.
 - **The check-in API is the simplest way in:** one HTTP call per run, from any language. It only reports; it can't pause or trigger anything.
 - **The web UI shows only the actions a job supports**, based on what its connector declared.
 
 | Component | What it is | Key rules |
 |---|---|---|
-| **`jobplane-protocol`** | Java 11 library with every protocol message (Lombok `@Value` classes), its enums, `Uuid7` IDs and the JSON Schemas (`schemas/v1`), which describe every message for connectors in other languages | Contracts only, no logic; no runtime dependencies; within v1, changes only add things; a breaking change means `/connect/v2` alongside v1 |
+| **`jobplane-protocol`** | Java 11 library with every protocol message (Lombok `@Value` classes), its enums and `Uuid7` IDs. Connectors in other languages are written from the contract, `contracts/openapi/connector-api.yaml` | Messages only, no logic; no runtime dependencies; within v1, changes only add things; a breaking change means `/connect/v2` alongside v1 |
 | **Check-in API** | `POST /connect/v1/check-ins`, handled by the `ingest` module. Fields: `job`, `service`, `status` (`STARTED`, `SUCCEEDED`, `FAILED`), `runId`, and optionally `schedule`, `exitCode`, `log` ([LLD §6.5](low-level-design.md#65-check-ins)) | A job name it hasn't seen before creates the job; sending a `runId` makes retries safe; report only, no control; a run that never reports its end is marked `LOST` (`NO_REPORT`) after 24 hours, or after 10 times its maximum duration if that's longer |
 | **React UI** | The screens: overview, jobs, job detail with the Instances tab, run detail, alerts, agents and admin ([HLD §12](architecture.md#12-user-interface)) | Session cookie plus a CSRF header; shows only the actions a job's connector supports; shows logs as plain text; shows trace and log links only when URL templates are configured |
 | **`jobctl`** (next release) | `jobctl run <job> -- <command>`: a native binary (Java 25, built with GraalVM) | Reports the run; skips it while the job is paused; refuses to start an overlapping run; never schedules anything |
@@ -2352,7 +2352,7 @@ Read it top to bottom. Each row has to pass before the next one starts.
 | **Container images:** the server with its UI, and the Kubernetes agent | Whoever runs Jobplane | GitHub's container registry | A signed record says where it was built |
 | **Helm charts:** one for the server, one for the agent | Whoever runs Jobplane | GitHub's container registry | A signed record says where it was built |
 | **Java libraries:** the Spring Boot starter, and the two libraries it's built on | App teams | Maven Central | Signed with the project's key |
-| **API descriptions:** OpenAPI for both APIs, and JSON Schemas for the connectors' messages | Anyone who writes a script or a connector | The release page on GitHub | GitHub signs the list of files, and nobody can change them later |
+| **API descriptions:** the OpenAPI files of both APIs | Anyone who writes a script or a connector | The release page on GitHub | GitHub signs the list of files, and nobody can change them later |
 | **Lists of libraries** (SBOM): one each for the server, the UI and the Kubernetes agent | Security teams | The release page on GitHub | GitHub signs the list of files, and nobody can change them later |
 
 `jobctl`, the command-line tool, follows in the next release. A library on Maven Central can't be changed or taken back, so a mistake there needs a new version.
@@ -2440,7 +2440,7 @@ Read it left to right. The boxes with a thick border run the new version. At eve
 | Unit and integration tests | JUnit, Mockito and AssertJ, with a real local PostgreSQL. JaCoCo requires 90% of lines and branches in each module | [LLD §15](low-level-design.md#15-testing-strategy) |
 | Formatting | Spotless | [§17](#17-appendix-technology-inventory) |
 | Connector matrix | Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 | [ADR-013](adr/ADR-013-connector-compatibility-java11.md) |
-| Older connectors | Every release adds the messages of its connectors to the test data. Every build sends all of them to the server, and checks them against the JSON Schemas | [LLD §15](low-level-design.md#15-testing-strategy), [§6](low-level-design.md#6-connector-protocol-contract) |
+| Older connectors | Every release adds the messages of its connectors to the test data. Every build sends all of them to the server, and checks them against the contract | [LLD §15](low-level-design.md#15-testing-strategy), [§6](low-level-design.md#6-connector-protocol-contract) |
 | Security scan | Grype, for the three lists of libraries and both images. It needs no key, so it also works for pull requests from forks. Every night, the same for the newest release, and OWASP Dependency-Check as a second opinion on the Java libraries | [LLD §16.4](low-level-design.md#164-publishing-a-release), [§13](#13-security--compliance-summary) |
 | Whole system and UI | Every business flow on the Docker Compose stack: the happy path and the main failure path. Playwright drives the UI in Chromium, Firefox and WebKit | [LLD §15](low-level-design.md#15-testing-strategy) |
 | Kubernetes agent | On pull requests against fabric8's mock server, and every night on `kind`, a small real cluster | [LLD §15](low-level-design.md#15-testing-strategy) |
@@ -2731,7 +2731,7 @@ What can fail while Jobplane is running is in [§10.3](#103-failure-mode-matrix)
 | **Runs without an end** | If a Kubernetes Job is deleted while nobody is watching, how does its run end in the history? |
 | **Quartz jobs kept in a database** | After a restart, how does the connector tell its own pauses from your team's? |
 
-The full list is in [LLD §17](low-level-design.md#17-open-items-for-the-specs). It also has the work that's left: the exact message formats (JSON Schemas) for protocol v1, drafts of the screens, the settings of the Helm charts, and designs for `jobctl` and the Python adapter.
+The full list is in [LLD §17](low-level-design.md#17-open-items-for-the-specs). It also has the work that's left: the rest of the API contracts, drafts of the screens, the settings of the Helm charts, and designs for `jobctl` and the Python adapter.
 
 <details>
 <summary>Developer detail: how each risk is handled, and where it's specified</summary>
@@ -2788,30 +2788,30 @@ Read it from left to right. What each module of the server owns is in [§4.1](#4
 |---|---|---|
 | **A connector** for another language or platform | A program or library of its own that speaks protocol v1 | The server needs no change, because a connector chooses the names for itself and for its kinds of jobs. But look at check-ins first. If you only want to see the runs, two HTTPS requests for each run are enough, and you need no connector. Otherwise, do what `jobplane-connector-core` does: never hold up a job, keep reports in limited memory, and send them again after an outage |
 | **A control,** such as skipping the next run | The protocol, the connectors that can do it, `control`, and a button in the UI | It may only act on jobs that already exist ([ADR-011](adr/ADR-011-control-limited-to-defined-jobs.md)). Each connector says whether it can do it (a *capability*), and only those get it |
-| **A field** in the connectors' messages | `jobplane-protocol`, and `ingest`, which stores it | Make it optional, because older connectors don't send it. Change its JSON Schema first, because that's the contract, and then the class. A test fails if the two don't match |
+| **A field** in the connectors' messages | `connector-api.yaml`, `jobplane-protocol`, and `ingest`, which stores it | Make it optional, because older connectors don't send it. Change `connector-api.yaml` first, because that's the contract, and then the class. A test fails if the two don't match |
 | **A rule** that finds a new kind of problem | `detection` | A rule only says what it sees. One service decides whether that's news, so no rule sends an alert itself. A new type of alert takes two releases |
 | **A channel for alerts,** such as Microsoft Teams | `notification` | You only write how one message is sent. Retries, the circuit breaker and the encrypted settings are already there. A new type of channel takes two releases |
-| **An endpoint** | The module that owns the data. `history` has those that only show jobs and their runs | Say which permission it needs, or the server doesn't start. A list comes in pages, and leaves out what the caller may not see. Every change leaves an entry in the audit trail |
+| **An endpoint** | The module that owns the data. `history` has those that only show jobs and their runs | Write it into `management-api.yaml` first. Say which permission it needs, or the server doesn't start. A list comes in pages, and leaves out what the caller may not see. Every change leaves an entry in the audit trail |
 | **A table** | The module that owns it. Its migration goes into the server's one numbered list | Only this module writes to it. If it grows every day, split it by day, so that `maintenance` can drop old days as a whole. More rules are in [§7.8](#78-rules-every-migration-is-reviewed-against) |
 | **A background task** | The module whose data it changes. `maintenance` only cleans up across modules | It runs on every server copy, so the copies have to share the work (pattern 2 below). Running it twice must do no harm, and it has to report when it last succeeded |
 | **A setting** | The settings class of its module | Its default goes into the class, never into `application.yml`. If every installation needs its own value, there's no default, and the server doesn't start without one |
-| **A screen** | `jobplane-ui`, plus an endpoint if one is missing | Show only the buttons that the job's connector supports. The server checks every click again, so the page can't allow anything by itself |
+| **A screen** | `frontend/`, plus an endpoint if one is missing | Show only the buttons that the job's connector supports. The server checks every click again, so the page can't allow anything by itself |
 
 <details>
 <summary>Developer detail: where to start in the code, and what else belongs to the change</summary>
 
 | To add | Start from | What else belongs to it | Spec |
 |---|---|---|---|
-| A connector | In Java, a `JobSource` on top of `jobplane-connector-core`. In another language, the JSON Schemas, and the table of what a connector does with each answer | A name for itself (`connector.type`) and for each kind of job (`sourceType`), such as `PYTHON_APSCHEDULER`. `runsElsewhere`, if its runs go on without it. A bounded buffer, numbered batches, the long-poll loop, fail-open. It refuses `http://` addresses, and removes secrets from logs and error messages before it sends them | [LLD §6](low-level-design.md#6-connector-protocol-contract), [§11.1](low-level-design.md#111-connector-core), [§12.2](low-level-design.md#122-agent-tokens), [§12.9](low-level-design.md#129-secrets-in-what-jobs-write) |
+| A connector | In Java, a `JobSource` on top of `jobplane-connector-core`. In another language, `connector-api.yaml`, and the table of what a connector does with each answer | A name for itself (`connector.type`) and for each kind of job (`sourceType`), such as `PYTHON_APSCHEDULER`. `runsElsewhere`, if its runs go on without it. A bounded buffer, numbered batches, the long-poll loop, fail-open. It refuses `http://` addresses, and removes secrets from logs and error messages before it sends them | [LLD §6](low-level-design.md#6-connector-protocol-contract), [§11.1](low-level-design.md#111-connector-core), [§12.2](low-level-design.md#122-agent-tokens), [§12.9](low-level-design.md#129-secrets-in-what-jobs-write) |
 | A control | A new `Capability`, then `DesiredStateService` or `CommandService` (pattern 4) | A new command type also has to be allowed in `command.type`, which takes two releases | [LLD §10.8](low-level-design.md#108-long-poll-and-listennotify), [§10.9](low-level-design.md#109-command-claim-and-expiry), [§16.1](low-level-design.md#161-versions) |
-| A field | The message's JSON Schema and its class in `jobplane-protocol`, then `EventBatchService` or `DiscoveryReconciler` | Additive only. The next release adds its messages to the test data | [LLD §6](low-level-design.md#6-connector-protocol-contract), [§15](low-level-design.md#15-testing-strategy) |
+| A field | The message in `connector-api.yaml` and its class in `jobplane-protocol`, then `EventBatchService` or `DiscoveryReconciler` | Additive only. The next release adds its messages to the test data | [LLD §6](low-level-design.md#6-connector-protocol-contract), [§15](low-level-design.md#15-testing-strategy) |
 | A rule | `TimeDrivenRule` (checked by timers) or `RunSignalRule` (checked with every run report) in `detection.rule`. It publishes only through `FindingTransitionService` | A migration that allows the new `alert.type`, and a row in the list of rules in HLD §7 | [HLD §7](architecture.md#7-detection-rules), [LLD §4](low-level-design.md#4-key-types), [§10.4](low-level-design.md#104-evaluator-loop) |
 | A channel | `NotificationSender` in `notification.client` | A migration that allows the new `notification_channel.type`. The time limit `notifications.timeout`. For web addresses, `OutboundUrlValidator` and the HTTP client with the address filter (SSRF guard) | [LLD §10.16](low-level-design.md#1016-sending-notifications), [§12.6](low-level-design.md#126-outbound-calls) |
-| An endpoint | `@PreAuthorize` in one of five forms, for example `@access.can('JOB', #id, 'OPERATE')`. A list also needs `CallerAccess.scopeOf(…)` in its query | A row in LLD §7, and one in `EndpointPermissionTest`. `ConfigurationChanged` or an event of its own, in the same transaction as the change. DTOs, never entities. For a `PATCH`, a request class with `Optional` fields instead of a record. The OpenAPI file is generated | [LLD §7](low-level-design.md#7-management-api-contract), [§8](low-level-design.md#8-error-handling), [§10.13](low-level-design.md#1013-audit-trail), [§12.3](low-level-design.md#123-authorization) |
+| An endpoint | `@PreAuthorize` in one of five forms, for example `@access.can('JOB', #id, 'OPERATE')`. A list also needs `CallerAccess.scopeOf(…)` in its query | A row in LLD §7, and one in `EndpointPermissionTest`. `ConfigurationChanged` or an event of its own, in the same transaction as the change. DTOs, never entities. For a `PATCH`, a request class with `Optional` fields instead of a record. `management-api.yaml` comes first, and `ContractTest` compares the two | [LLD §7](low-level-design.md#7-management-api-contract), [§8](low-level-design.md#8-error-handling), [§10.13](low-level-design.md#1013-audit-trail), [§12.3](low-level-design.md#123-authorization) |
 | A table | The next Flyway file, such as `V4__….sql` | JPA for what people manage, `JdbcClient` for what changes with every run. For a table split by day, `PartitionMaintenance` and a `retention` setting | [LLD §5](low-level-design.md#5-database-schema), [§10.11](low-level-design.md#1011-partitions-retention-and-downsampling), [§16.3](low-level-design.md#163-updating-the-database), [ADR-010](adr/ADR-010-hybrid-persistence-jpa-and-jdbc.md) |
 | A background task | `FOR UPDATE SKIP LOCKED` to share rows, `pg_try_advisory_xact_lock` for a task that only one copy may run | A `last_success` metric, with the task's name as a tag. A task that decides whether something is missing waits for 90 s after a start or a database outage | [LLD §10.4](low-level-design.md#104-evaluator-loop), [§10.11](low-level-design.md#1011-partitions-retention-and-downsampling), [§14](low-level-design.md#14-observability) |
 | A setting | A `@ConfigurationProperties` record with `@DefaultValue`, checked when the server starts | A row in the list of settings. The Spring Boot starter uses a JavaBean instead of a record, because it also supports Spring Boot 2.7 | [LLD §1](low-level-design.md#1-scope-and-conventions), [§13](low-level-design.md#13-configuration-properties) |
-| A screen | `jobplane-ui` | The whole UI is built into one file, and the browser blocks scripts from anywhere else | [HLD §12](architecture.md#12-user-interface), [LLD §16.5](low-level-design.md#165-the-ui-during-an-upgrade) |
+| A screen | `frontend/` | The whole UI is built into one file, and the browser blocks scripts from anywhere else | [HLD §12](architecture.md#12-user-interface), [LLD §16.5](low-level-design.md#165-the-ui-during-an-upgrade) |
 
 </details>
 
@@ -2894,7 +2894,6 @@ The dates are as of December 2026. The other tables name a version only where it
 | **Failed calls, and too many calls** | Resilience4j | Tries again (retry), leaves a dead alert channel alone for a while (circuit breaker), and limits how much a connector can send (rate limit) |
 | **Sending alerts** | Apache HttpClient, Spring Mail | Calls webhooks, such as Slack's, and refuses internal addresses unless you've allowed them. Sends email |
 | **Watching Jobplane itself** | Micrometer, OpenTelemetry, Spring Boot Actuator, structured logs | Metrics, traces, health checks and logs ([§11](#11-observability)) |
-| **Describing the APIs** | springdoc-openapi | Writes the OpenAPI files for both APIs |
 | **Less code to write** | Lombok, MapStruct, Java records | Objects that nobody can change by accident, and the code that copies data between them |
 
 **What the UI is built with**
@@ -2934,7 +2933,7 @@ The matching products for Google Cloud and Azure are in [§5.4](#54-provider-map
 | Unit and integration tests | JUnit 6, Mockito, AssertJ, Awaitility and a real PostgreSQL. The connector libraries stay on JUnit 5, because their tests also run on Java 11. JaCoCo measures the coverage |
 | Tests of the Kubernetes agent | fabric8's mock server, and every night `kind`, a small real cluster |
 | Tests of the whole system | Docker Compose, with Keycloak for the sign-in. Playwright clicks through the UI in three browsers, and Gatling makes the load |
-| Messages of the connectors | JSON Schemas, written by hand. networknt's `json-schema-validator` checks every message against them |
+| Comparing the code with the API contracts | springdoc-openapi reads the endpoints from the code, and networknt's `json-schema-validator` checks every request and every answer ([ADR-016](adr/ADR-016-api-contracts-written-by-hand.md)) |
 | Known vulnerabilities | Grype for all libraries and both images, OWASP Dependency-Check as a second opinion on the Java libraries, and GitHub's own alerts |
 | The lists of libraries in a release (SBOM) | CycloneDX's Maven plugin for the server and the agent, and `npm sbom` for the UI |
 | Images and charts | Spring Boot's buildpacks and Helm. Both are published in GitHub's container registry |
@@ -3096,4 +3095,4 @@ The statuses of runs, commands, alerts, instances and jobs are in [§8.7](#87-st
 - [Idea one-pager](one-pager.md): problem, gap, scope, "not doing" list
 - [High-level design](architecture.md): domain model, modules, flows, rules, guarantees, capacity
 - [Low-level design](low-level-design.md): schema, API contracts, state machines, algorithms, configuration, tests, releases and upgrades
-- [Decisions](adr/): ADR-001 to ADR-015
+- [Decisions](adr/): ADR-001 to ADR-016
