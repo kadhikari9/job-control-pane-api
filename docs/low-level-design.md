@@ -339,6 +339,8 @@ CREATE TABLE job (
     labels                     jsonb         NOT NULL,
     grace_seconds              integer       CHECK (grace_seconds > 0),
     max_duration_seconds       integer       CHECK (max_duration_seconds > 0),
+    settings_from_app          jsonb         NOT NULL,  -- what the app said last about owner, concurrency, work key, grace and maximum duration, see §6.1
+    settings_by_people         varchar(24)[] NOT NULL,  -- which of these five someone has set in Jobplane
     alerts_muted_until         timestamptz,
     desired_paused             boolean       NOT NULL,
     desired_schedule_override  varchar(128),
@@ -752,6 +754,7 @@ The server does more for the names it knows in one place only: when it calculate
 In the same environment, the same `instanceId` returns the same `agentId`. A schedule that the server can't read doesn't fail the registration: the job is stored with `schedule.kind = NONE`, and a warning is returned.
 
 - **`warnings`:** what the server couldn't use. Each one has the `index` of the job in the list, a `code` and a `message`. `INVALID_JOB` means that the job was left out, and `UNKNOWN_SCHEDULE` that it's stored without a schedule. If two jobs have the same key, the second one is left out.
+- **Settings that people can change too** are `owner`, `concurrency`, `workKey`, `graceSeconds` and `maxDurationSeconds`. What someone has set in Jobplane counts before what the app says, because otherwise the next deploy would silently undo it. The server always keeps what the app said last (`settings_from_app`), and uses it for each setting that isn't in `settings_by_people`. The setting's own column in `job` holds the value that counts, so no query has to know where it comes from.
 - **How long it lasts:** a registration runs out when the instance hasn't polled for 90 s. It then has to register again, which replaces what both sides know ([§10.12](#1012-registering-again-outages-and-restores)).
 - **`openRuns`:** the IDs of runs this instance has started but not yet reported as finished, so the server knows which runs are still going. It's empty at startup. An instance with `runsElsewhere` leaves it out.
 - **`runsElsewhere`:** `true` if the runs don't happen inside this instance, so they go on when it stops. The Kubernetes agent says so, because its runs are pods. If the field is missing, it counts as `false`. It decides whether a run is lost when the instance goes silent, and which group of instances this one belongs to ([§10.7](#107-agent-liveness-and-silent-services)). The jobs of such an instance get `reported_by = WATCHER`, and those of any other `APP`.
@@ -881,7 +884,7 @@ Base path `/api/v1`. JSON, camelCase, UPPER_SNAKE enums. The contract is `contra
 
 So this `ETag` stands only for that decision, and the rest of the answer can change without it. That's why the server never answers `304` because of it. Spring would do that by itself if the `ETag` were set through `ResponseEntity`, so the controller sets the header on the response instead.
 
-**Every other `PATCH`** changes only the fields that are sent, and `null` takes a value away. It needs no `If-Match`, because two people who change different fields don't undo each other's work. If they change the same one, the later change counts. For a value that has to be there, such as a name, `null` gives `400`.
+**Every other `PATCH`** changes only the fields that are sent, and `null` takes a value away. It needs no `If-Match`, because two people who change different fields don't undo each other's work. If they change the same one, the later change counts. For a value that has to be there, such as a name, `null` gives `400`. If an app has said something about the same setting of its job, `null` brings that back ([§6.1](#61-registration)).
 
 Its request class is a class with setters and `Optional` fields, not a record. If a field wasn't sent, Jackson doesn't call its setter, so the field is `null`. If `null` was sent, it's an empty `Optional`. In a record, both would look the same, and whoever changes one setting would delete all the others.
 
@@ -1474,6 +1477,9 @@ return atRisk(job, steady) ? Raise(DUPLICATE_RISK, copies, replicas, group)
 - **Why 5 minutes:** in a rolling deploy, the old and the new copy run side by side for a moment, even if the app only ever has one. Without the wait, every deploy of such an app would raise a warning.
 - **When it comes:** a registration brings the next check of its jobs forward ([§10.4](#104-evaluator-loop)). So a nightly job that three copies registered without a lock is flagged about 5 minutes after they start, long before 02:00. A job that runs more often can have its first double run before that. Then `DUPLICATE_RUN` comes first.
 - **What doesn't count as a guard:** Quartz's `@DisallowConcurrentExecution` without a clustered job store. It works only inside one copy, and the warning says so ([§11.2](#112-spring-boot-starter)).
+- **A lock inside the job's own method** is one that Jobplane can't see. Every copy starts the job and reports a run, and only then finds out whether it may do the work. That looks like a double run, so the job has to be marked as `ALLOWED`. `singleRunGuard` in `@JobplaneJob` is for something around the method that keeps the other copies from running it.
+
+**If the settings change.** When a job becomes `ALLOWED` or gets another work key, what was found out about it no longer holds. So `detection` clears its `DUPLICATE_RUN` and begins both counts anew (`alone_since`, `rhythm_since`). It also sets `next_check_at` to now, so the evaluator looks at the two warnings within seconds, and clears them for an `ALLOWED` job. It does the same for the representatives of the old and the new work group. If the work is still done twice, the next double run opens a new alert. `detection` hears of the change through `ConfigurationChanged`, or through the registration if the value comes from the app.
 
 **Lock settings (`GUARD_MISCONFIGURED`).** `GuardSettingsRule` is one of the evaluator's rules too, for jobs whose guard is `SHEDLOCK`. It uses the same two groups of agents:
 
@@ -1481,8 +1487,12 @@ return atRisk(job, steady) ? Raise(DUPLICATE_RISK, copies, replicas, group)
 tooShort(job, agents):
     skews   = clock_skew_ms of those of these agents that have the job
     gap     = size(skews) >= 2 ? max(skews) - min(skews) : 0
+    usual   = activity.learnedP95Ms, else how long the latest scheduled run took, else unknown
+    held    = the longer of job.guardLockAtLeastMs and usual                        -- a run holds the lock as well
+    cycle   = FIXED_DELAY ? job.intervalMs + usual : job.intervalMs                 -- from one run to the next
+    leastTooShort = size(skews) >= 2 and usual known
+                    and (job has an interval ? 2 × held < cycle : held < gap + 1000)
     runtime = job.maxDurationSeconds * 1000, else activity.learnedP95Ms, else unknown
-    leastTooShort = size(skews) >= 2 and job.guardLockAtLeastMs < gap + 1000
     mostTooShort  = runtime known and job.guardLockAtMostMs < runtime
     return leastTooShort or mostTooShort
 
@@ -1491,7 +1501,9 @@ return tooShort(job, steady) ? Raise(GUARD_MISCONFIGURED, gap, runtime, lock set
      : Clear(GUARD_MISCONFIGURED)
 ```
 
-- `leastTooShort`: a fast job releases the lock before a copy with a slower clock reaches the same fire time, so both run.
+- `leastTooShort` for a cron job: a fast run releases the lock before a copy with a slower clock reaches the same due time, so both run.
+- `leastTooShort` for a job with an interval: the clocks don't matter, because each copy counts from its own last run. But if the lock is free again before half of the time to the next run is over, a second copy can keep a rhythm of its own, and the job runs twice as often. In a simulation, five copies even ran it five times as often. With three or more copies, half isn't quite enough: then the job can still run up to 1.7 times as often. So the alert recommends a `lockAtLeastFor` of nearly the whole interval.
+- **Runs count as well,** because ShedLock holds the lock for as long as a run takes, and `lockAtLeastFor` is 0 unless someone sets it. Without them, every job with ShedLock's default settings would raise this warning, even one that runs for an hour. Nothing is said before the first run.
 - `mostTooShort`: the lock expires while the job is still running, so another copy can start.
 - **Clock skew:** every poll carries `Jobplane-Client-Time`. The server takes `client time − received time` and keeps an exponentially smoothed value (α = 0.2) in `agent.clock_skew_ms`. Network delay biases each sample by milliseconds, small next to the 1 s margin.
 
@@ -2066,7 +2078,7 @@ Host-app safety rules: no blocking on job threads, bounded memory, two daemon th
 | `QuartzJobSource` | Discovers jobs and triggers (`CronTrigger` maps to `QUARTZ` dialect, `SimpleTrigger` to `FIXED_RATE`). Uses Quartz's own `getNextFireTime()`. Pause and resume use `pauseJob` and `resumeJob`. Trigger uses `triggerJob` with `jobplane.commandId` in the `JobDataMap`. Reschedule is offered only for jobs with exactly one `CronTrigger`. `TARGETED_TRIGGER` is offered only when the scheduler isn't clustered, because a clustered scheduler may run a triggered job on any node |
 | `JobplaneQuartzListener` | `JobListener` and `TriggerListener`: `jobToBeExecuted` maps to `RUN_STARTED`, `jobWasExecuted` to `RUN_FINISHED`, `triggerMisfired` to `RUN_SKIPPED` with reason `MISFIRED`. `scheduledFor` is Quartz's `getScheduledFireTime()`. When a clustered Quartz repeats a run that a crash cut off (`isRecovering()`), it's left out: the repeat has the due time of the first try, and would look like a double run |
 | `JobplaneLogbackAppender` | Attached to the root logger at startup. Captures lines whose MDC holds `jobplane.runId`. Child threads don't inherit MDC, so their lines aren't captured (documented) |
-| `GuardDetector` | Detects ShedLock's `@SchedulerLock` by class name (no compile dependency) and reads its `name`, `lockAtMostFor` and `lockAtLeastFor`, resolving placeholders and falling back to the defaults set in `@EnableSchedulerLock`. Also detects Quartz with a clustered job store (`Scheduler.getMetaData().isJobStoreClustered()`) and `@JobplaneJob(singleRunGuard = …)`. `@DisallowConcurrentExecution` doesn't count. It keeps a job from overlapping with itself, but without a clustered store, each copy knows only its own runs. That's how Quartz works by default in Spring Boot (`spring.quartz.job-store-type: memory`) |
+| `GuardDetector` | Detects ShedLock's `@SchedulerLock` by class name (no compile dependency) and reads its `name`, `lockAtMostFor` and `lockAtLeastFor`, resolving placeholders and falling back to the defaults set in `@EnableSchedulerLock`. With ShedLock's `KeepAliveLockProvider`, a lock doesn't end during a run, so `lockAtMostFor` is left out. Also detects Quartz with a clustered job store (`Scheduler.getMetaData().isJobStoreClustered()`) and `@JobplaneJob(singleRunGuard = …)`. `@DisallowConcurrentExecution` doesn't count. It keeps a job from overlapping with itself, but without a clustered store, each copy knows only its own runs. That's how Quartz works by default in Spring Boot (`spring.quartz.job-store-type: memory`) |
 | `@JobplaneJob` | Optional metadata: `key`, `displayName`, `owner`, `concurrency`, `workKey`, `graceSeconds`, `maxDurationSeconds`, `singleRunGuard` |
 | `JobplaneHealthIndicator` | Always reports `UP` with details from `ConnectorStats` (connected, buffer size, dropped events). Monitoring must never fail the app's health check. Two small variants: one for the Spring Boot 2.7 and 3.x health API (`org.springframework.boot.actuate.health`), one for Spring Boot 4 (`org.springframework.boot.health.contributor`), each selected by class name |
 
@@ -2567,9 +2579,10 @@ End-to-end business flows:
 | Graceful shutdown mid-run | The run becomes `INTERRUPTED` (`SHUTDOWN`), the instance goes straight to `GONE`, and there's no alert | Late report on a `LOST` run: status replaced, summary counts moved, not doubled |
 | A service's only instance restarts | Back after 60 s: no alert, not even for a job that runs every 5 s, and a waiting "run now" goes to the new instance | Not back after 2 minutes: one `SERVICE_SILENT` and no `MISSED_RUN`. A cron run that was due in the gap: `MISSED_RUN`, because nothing ran it |
 | Instances view | Three instances listed with what each is running, its last outcome and its counts | Gone instance older than 7 days no longer listed; its runs still name it |
-| Duplicate run | Two instances without a guard raise one `DUPLICATE_RUN`: for a cron job at once, for a job that runs every 10 s after about 5 minutes | `concurrency = ALLOWED`: no alert. Neither for two instances that take turns with a lock, even if the job runs every minute |
+| Duplicate run | Two instances without a guard raise one `DUPLICATE_RUN`: for a cron job at once, for a job that runs every 10 s after about 5 minutes | `concurrency = ALLOWED`: no alert. Neither for two instances that take turns with a lock, even if the job runs every minute. If someone sets `ALLOWED` while the alert is open, it closes within seconds |
+| Settings from two sides | The code says that a run may take 10 minutes, and someone sets 30: it's still 30 after the next deploy | `null` brings the 10 back |
 | Double-run risk | Two instances of a nightly job without a lock raise `DUPLICATE_RISK` about 5 minutes after they start. So do two with Quartz's `@DisallowConcurrentExecution` and its in-memory store | ShedLock or clustered Quartz detected: no warning. A rolling deploy of an app with one copy: none either |
-| Lock settings | `lockAtLeastFor` shorter than the measured clock gap raises `GUARD_MISCONFIGURED` | Settings that cover the gap and the job's runtime: no finding |
+| Lock settings | A nightly job that takes half a second, with a `lockAtLeastFor` shorter than the measured clock gap, raises `GUARD_MISCONFIGURED`. So does a job that runs every 10 minutes and holds its lock for 1 | Settings that cover the gap and the job's runtime: no finding. Neither for a job that takes 10 minutes and has no `lockAtLeastFor` |
 | Work group | Two services sharing a work key: `DUPLICATE_RISK` while both are active, one `DUPLICATE_RUN` on the representative job when both run | Both use the same ShedLock lock name: no risk warning |
 | Run now while running | `409 RUN_IN_PROGRESS` while another instance runs a run-once job | `concurrency = ALLOWED`: command accepted |
 | Check-in API | `curl` start and finish; a daily job that doesn't check in the next day raises `MISSED_RUN`. When the clocks go back, a script that runs only once raises nothing | Finish retried without `runId`: counted twice (documented) |
