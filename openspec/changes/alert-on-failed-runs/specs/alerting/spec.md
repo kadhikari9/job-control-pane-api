@@ -45,7 +45,7 @@ An operator SHALL be able to acknowledge an open alert, so that others know some
 - **THEN** the alert is `RESOLVED`, and still says who had acknowledged it
 
 #### Scenario: Too late
-- **WHEN** someone acknowledges an alert that's already resolved, and knows that it is
+- **WHEN** someone wants to acknowledge an alert that they've seen as resolved
 - **THEN** the answer is `409`, and the alert stays as it is
 
 ### Requirement: Resolve by hand
