@@ -47,7 +47,7 @@ Renaming a class or method changes the key and creates a new job. The old one go
 
 Every copy of a service reports the same key for the same job, so three pods of `billing-api` show up as one job reported by three agents. That's what makes double runs visible ([§7.1](#71-double-runs)).
 
-Jobs in *different* services can do the same work, for example an old and a new service both closing invoices during a migration. Their keys differ, so Jobplane can't link them on its own. A shared **work key** links them into a work group, set with `@JobplaneJob(workKey = "invoice-close-day")`, the CronJob annotation `jobplane.io/work-key`, or job settings in the UI. A work key names one group within an environment and matches `[a-z0-9._-]{1,128}`.
+Jobs in *different* services can do the same work, for example an old and a new service both closing invoices during a migration. Their keys differ, so Jobplane can't link them on its own. A shared **work key** links them into a work group, set with `@JobplaneJob(workKey = "invoice-close-day")`, the CronJob annotation `jobplane.io/work-key`, or job settings in the UI. If the code and the UI say different things about a job, the UI counts ([LLD §6.1](low-level-design.md#61-registration)). A work key names one group within an environment and matches `[a-z0-9._-]{1,128}`.
 
 For Kubernetes, the service defaults to the first label found among `app.kubernetes.io/part-of`, `app.kubernetes.io/name` and `app`, and falls back to the namespace. The annotation `jobplane.io/service` overrides it.
 

@@ -339,6 +339,8 @@ CREATE TABLE job (
     labels                     jsonb         NOT NULL,
     grace_seconds              integer       CHECK (grace_seconds > 0),
     max_duration_seconds       integer       CHECK (max_duration_seconds > 0),
+    settings_from_app          jsonb         NOT NULL,  -- what the app said last about owner, concurrency, work key, grace and maximum duration, see §6.1
+    settings_by_people         varchar(24)[] NOT NULL,  -- which of these five someone has set in Jobplane
     alerts_muted_until         timestamptz,
     desired_paused             boolean       NOT NULL,
     desired_schedule_override  varchar(128),
@@ -752,6 +754,7 @@ The server does more for the names it knows in one place only: when it calculate
 In the same environment, the same `instanceId` returns the same `agentId`. A schedule that the server can't read doesn't fail the registration: the job is stored with `schedule.kind = NONE`, and a warning is returned.
 
 - **`warnings`:** what the server couldn't use. Each one has the `index` of the job in the list, a `code` and a `message`. `INVALID_JOB` means that the job was left out, and `UNKNOWN_SCHEDULE` that it's stored without a schedule. If two jobs have the same key, the second one is left out.
+- **Settings that people can change too** are `owner`, `concurrency`, `workKey`, `graceSeconds` and `maxDurationSeconds`. What someone has set in Jobplane counts before what the app says, because otherwise the next deploy would silently undo it. The server always keeps what the app said last (`settings_from_app`), and uses it for each setting that isn't in `settings_by_people`. The setting's own column in `job` holds the value that counts, so no query has to know where it comes from.
 - **How long it lasts:** a registration runs out when the instance hasn't polled for 90 s. It then has to register again, which replaces what both sides know ([§10.12](#1012-registering-again-outages-and-restores)).
 - **`openRuns`:** the IDs of runs this instance has started but not yet reported as finished, so the server knows which runs are still going. It's empty at startup. An instance with `runsElsewhere` leaves it out.
 - **`runsElsewhere`:** `true` if the runs don't happen inside this instance, so they go on when it stops. The Kubernetes agent says so, because its runs are pods. If the field is missing, it counts as `false`. It decides whether a run is lost when the instance goes silent, and which group of instances this one belongs to ([§10.7](#107-agent-liveness-and-silent-services)). The jobs of such an instance get `reported_by = WATCHER`, and those of any other `APP`.
@@ -881,7 +884,7 @@ Base path `/api/v1`. JSON, camelCase, UPPER_SNAKE enums. The contract is `contra
 
 So this `ETag` stands only for that decision, and the rest of the answer can change without it. That's why the server never answers `304` because of it. Spring would do that by itself if the `ETag` were set through `ResponseEntity`, so the controller sets the header on the response instead.
 
-**Every other `PATCH`** changes only the fields that are sent, and `null` takes a value away. It needs no `If-Match`, because two people who change different fields don't undo each other's work. If they change the same one, the later change counts. For a value that has to be there, such as a name, `null` gives `400`.
+**Every other `PATCH`** changes only the fields that are sent, and `null` takes a value away. It needs no `If-Match`, because two people who change different fields don't undo each other's work. If they change the same one, the later change counts. For a value that has to be there, such as a name, `null` gives `400`. If an app has said something about the same setting of its job, `null` brings that back ([§6.1](#61-registration)).
 
 Its request class is a class with setters and `Optional` fields, not a record. If a field wasn't sent, Jackson doesn't call its setter, so the field is `null`. If `null` was sent, it's an empty `Optional`. In a record, both would look the same, and whoever changes one setting would delete all the others.
 
@@ -2574,6 +2577,7 @@ End-to-end business flows:
 | A service's only instance restarts | Back after 60 s: no alert, not even for a job that runs every 5 s, and a waiting "run now" goes to the new instance | Not back after 2 minutes: one `SERVICE_SILENT` and no `MISSED_RUN`. A cron run that was due in the gap: `MISSED_RUN`, because nothing ran it |
 | Instances view | Three instances listed with what each is running, its last outcome and its counts | Gone instance older than 7 days no longer listed; its runs still name it |
 | Duplicate run | Two instances without a guard raise one `DUPLICATE_RUN`: for a cron job at once, for a job that runs every 10 s after about 5 minutes | `concurrency = ALLOWED`: no alert. Neither for two instances that take turns with a lock, even if the job runs every minute |
+| Settings from two sides | The code says that a run may take 10 minutes, and someone sets 30: it's still 30 after the next deploy | `null` brings the 10 back |
 | Double-run risk | Two instances of a nightly job without a lock raise `DUPLICATE_RISK` about 5 minutes after they start. So do two with Quartz's `@DisallowConcurrentExecution` and its in-memory store | ShedLock or clustered Quartz detected: no warning. A rolling deploy of an app with one copy: none either |
 | Lock settings | A nightly job that takes half a second, with a `lockAtLeastFor` shorter than the measured clock gap, raises `GUARD_MISCONFIGURED`. So does a job that runs every 10 minutes and holds its lock for 1 | Settings that cover the gap and the job's runtime: no finding. Neither for a job that takes 10 minutes and has no `lockAtLeastFor` |
 | Work group | Two services sharing a work key: `DUPLICATE_RISK` while both are active, one `DUPLICATE_RUN` on the representative job when both run | Both use the same ShedLock lock name: no risk warning |
