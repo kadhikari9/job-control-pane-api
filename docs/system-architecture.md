@@ -390,7 +390,7 @@ flowchart TB
 | Failure (`FailureRule`) | A run that failed or was lost | Every finished run, and every run ended as `LOST` | Raises `FAILED_RUN` |
 | Double run (`DuplicateRunRule`) | Two instances starting the same scheduled run, or each running an interval job at its own pace | Every scheduled run start. Starts of the same job or work group are checked one after the other | Raises `DUPLICATE_RUN` |
 | Recovery (`RecoveryRule`) | A job that is running normally again | Every run event | Clears `MISSED_RUN` and `OVERRUN` |
-| Missed run (`MissedRunRule`) | A run that didn't start in time | The evaluator, every 5 s; at once on a Quartz misfire | Raises `MISSED_RUN` |
+| Missed run (`MissedRunRule`) | A run that didn't start in time | The evaluator, every 5 s | Raises `MISSED_RUN` |
 | Double-run risk (`DuplicateRiskRule`) | A run-once job on several instances with nothing to stop double runs | The evaluator. New instances count once they've been there for 5 minutes | Raises `DUPLICATE_RISK` |
 | Lock settings (`GuardSettingsRule`) | A lock whose settings can't prevent double runs | The evaluator, in the same way | Raises `GUARD_MISCONFIGURED` |
 | Overrun (`OverrunScanner`) | A run in flight longer than its maximum duration | Every 15 s | Raises `OVERRUN`; ends unfinished check-ins as `LOST` |
@@ -1905,7 +1905,7 @@ Read it left to right. A start counts from 1 minute before the expected time. Gr
 - **A clean restart isn't a missed run.** If the only instance shuts down, the checks wait up to 2 minutes for a new one. A run that was due just then does count, because nothing ran it.
 - **You can set the grace yourself,** for each job.
 - **When the clocks go back, one hour comes twice.** Spring and Kubernetes run a job from that hour twice, so Jobplane expects two runs. For a script, one is enough, because Linux `cron` runs it only once. The same goes for kinds of jobs that the server doesn't know. The price: once a year, a missing run of such a job is noticed up to an hour later.
-- **Quartz can report a miss itself.** When it does (Quartz calls it a *misfire*), the alert opens at once, without waiting for the grace.
+- **Quartz may make up for a run** that it couldn't start in time (it calls that a *misfire*). If the run starts within the grace, there's no alert. If Quartz drops it, there's one, as for any other job.
 - **An outage of Jobplane doesn't set off a burst of alerts.** Checks first wait 90 seconds for late reports, then look only at the latest expected run.
 
 The exact algorithm is in [LLD §10.5](low-level-design.md#105-missed-runs).

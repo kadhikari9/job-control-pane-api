@@ -803,7 +803,7 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 |---|---|---|
 | `RUN_STARTED` | `runId`, `jobKey`, `startedAt`, `trigger.type` | `trigger.commandId` for manual runs. `scheduledFor` says when a run of a cron job was due. Without it, a double run of that job isn't noticed ([§10.3](#103-double-runs)) |
 | `RUN_FINISHED` | `runId`, `jobKey`, `startedAt`, `finishedAt`, `durationMs`, `status` (`SUCCEEDED`, `FAILED` or `INTERRUPTED`) | `durationMs` comes from a monotonic clock. `endReason` for anything but success: `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT`, `SHUTDOWN`, `CANCELLED`. `executor` (OpenTelemetry attributes) when the run executed somewhere other than the agent, such as a CronJob's pod |
-| `RUN_SKIPPED` | `jobKey`, `occurredAt`, `reason` (`PAUSED`, `OVERLAP`, `MISFIRED`) | `MISFIRED` counts as a missed run, not activity |
+| `RUN_SKIPPED` | `jobKey`, `occurredAt`, `reason` (`PAUSED`, `OVERLAP`, `MISFIRED`) | `MISFIRED`: the scheduler has dropped the run, because it was too late for it. That isn't activity, so the run is missing |
 | `JOB_STATE` | `jobKey`, `appliedSeq` | Sent on change and every 10 minutes. `paused` and `schedule` say what's really in force. `schedule` is `null` unless it's another one than the job's own |
 | `SERVICE_TOPOLOGY` | `service`, `maxReplicas` | Kubernetes agent only |
 
@@ -1103,7 +1103,7 @@ stateDiagram-v2
 | `FAILED` | The job itself failed, or was killed by the platform | `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT` |
 | `INTERRUPTED` | Stopped from outside while healthy: the instance shut down, or someone cancelled the run | `SHUTDOWN`, `CANCELLED` |
 | `LOST` | No outcome known: the instance stopped reporting mid-run (crash, out-of-memory kill, network loss), the report of the run's end was lost, or a check-in never finished | `INSTANCE_SILENT`, `NO_REPORT` |
-| `SKIPPED` | Never started: the job was paused (`PAUSED`), its previous run was still going (`OVERLAP`), or the scheduler missed its time (`MISFIRED`, which also raises `MISSED_RUN`). So far, skips are only counted, and none gets a row of its own ([§17](#17-open-items-for-the-specs)) | |
+| `SKIPPED` | Never started: the job was paused (`PAUSED`), its previous run was still going (`OVERLAP`), or the scheduler dropped it because it was too late (`MISFIRED`). A run of the last kind is also noticed as a missed one ([§10.5](#105-missed-runs)). So far, skips are only counted, and none gets a row of its own ([§17](#17-open-items-for-the-specs)) | |
 
 A `RUN_FINISHED` that arrives before its `RUN_STARTED` creates the terminal row directly. A late `RUN_STARTED` never overwrites a terminal status. A late report on a `LOST` run replaces `LOST` with the real outcome. `FAILED_RUN` counts `FAILED` and `LOST` runs as failures; `INTERRUPTED` runs don't count, so deploys and cancels don't raise alerts.
 
@@ -1274,8 +1274,7 @@ handle(principal, request):
                 if isKnownJob: detection.onRunFinished(signal)      -- failure, overrun recovery
             RUN_SKIPPED:
                 acc.addSkip(job, minute(occurredAt))
-                if reason != MISFIRED: update last_scheduled_activity_at
-                else: detection.onMisfire(signal)                   -- raises MISSED_RUN immediately
+                if reason != MISFIRED: update last_scheduled_activity_at        -- a dropped run stays missing (§10.5)
             JOB_STATE:
                 upsert agent_job_state actual values and applied_state_seq; set reported_next_fire_at
                 if paused or schedule has changed since this instance's last report: start the checks anew   -- §10.5
