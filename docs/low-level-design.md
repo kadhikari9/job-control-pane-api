@@ -1561,6 +1561,10 @@ T = reported if present and <= lookback, else calc.lastExpectedBetween(lastExpec
 if T empty:
     next_check_at = the earlier of reported and calc.nextExpectedAfter(lookback), + grace
     return NoChange
+if a scheduled run began before T and was still going at T, and is over by now or began less than 24 h ago:
+    lastExpectedCheckedAt = T                    -- the scheduler waited for its end
+    next_check_at = calc.nextExpectedAfter(T) + grace
+    return NoChange
 accounted = lastScheduledActivityAt >= calc.countsFrom(T) - min(grace, 60 s)
 lastExpectedCheckedAt = T
 next_check_at = calc.nextExpectedAfter(T) + grace
@@ -1570,6 +1574,8 @@ return accounted ? NoChange : Raise(MISSED_RUN, expectedAt = T)
 `calc` works with the schedule that's in force: the override that a live instance last reported (`actual_schedule`), or otherwise the job's own. If the job is never due again, as with 30 February, `next_check_at` is a day from now.
 
 After Jobplane itself has been down, the checks first wait for connectors to send what they buffered ([§10.4](#104-evaluator-loop)). Then only the most recent expected start is checked, so an outage of Jobplane doesn't cause a burst of alerts.
+
+**If a run takes longer than the time until the next one,** most schedulers don't start a second one next to it. Spring leaves out the runs in between. Kubernetes waits with them, unless the CronJob says `Allow`. So they don't count as missing, or a job that runs every 5 minutes and sometimes takes 7 would keep raising alerts. After a day, a run that's still going is no excuse any more. That way, a nightly job that hangs is noticed the next night, even if nobody knows how long it may take ([§10.6](#106-overruns-and-lost-runs)).
 
 Interval jobs:
 
@@ -1629,7 +1635,7 @@ Linux cron's reading is the stricter one, so it's the safer one for a scheduler 
 
 For the last row, `RepeatedHourCalculator` wraps the cron calculator (Decorator). It leaves out the first of the two times, so the run is expected at the second one, and `countsFrom` makes any run since the first one count. The price: once a year, a missing run in that hour is noticed up to an hour later. In spring, when an hour is missing, a time in it is never expected from these jobs. Linux cron runs such a job right after the change, which does no harm.
 
-`RecoveryRule` clears `MISSED_RUN` on the next scheduled `RUN_STARTED`.
+`RecoveryRule` clears `MISSED_RUN` on the next scheduled `RUN_STARTED`. That can also be the missing run itself, if its report comes late. A late report about an earlier run doesn't clear it: for a cron job, the start has to count for `last_expected_checked_at`, as in the calculation above. For an interval job, it has to be later than `last_scheduled_activity_at`.
 
 Stale jobs are checked like any other. When no live instance has the job any more, the finding says so, so the alert can suggest removing the job ([§9.6](#96-job)).
 
@@ -2553,7 +2559,7 @@ End-to-end business flows:
 | Setting up an environment | An admin creates it, a channel, a route and a token, and gives someone a role. A connector registers there, and its first alert reaches the channel | A name that's taken: `409 ALREADY_EXISTS`. A role without an environment: `400`. A channel that a route names, or an environment that something belongs to, can't be deleted: `409` |
 | Registration and discovery | Jobs appear with schedules and capabilities | Invalid token gives 401 and stores nothing |
 | Run reporting | Runs and statistics appear | Server down: events buffered, delivered once later. A batch sent twice is stored once. A batch the server can't process is dropped: the run it would have ended becomes `LOST`, and later reports get through |
-| Missed run | Alert, notification, auto-resolve | Channel answers `500` for an hour: "opened" and "resolved" then arrive in that order. `404`: `FAILED` at once. No success for 24 hours: `FAILED`, and visible on the alert |
+| Missed run | Alert, notification, auto-resolve. A job that runs every 5 minutes takes 7: no alert. A nightly one still hangs the next night: an alert | Channel answers `500` for an hour: "opened" and "resolved" then arrive in that order. `404`: `FAILED` at once. No success for 24 hours: `FAILED`, and visible on the alert |
 | An event is handled late | The server stops between storing `FindingRaised` and opening the alert: the alert opens within about 2 minutes | The problem was over by then: the alert is opened and resolved in one go |
 | A step keeps failing | A listener fails twice and then works: the alert opens at the third try, about 7 minutes later | It always fails: it's tried less and less often, set aside after 24 hours, and tried once more after a restart. `jobplane.events.oldest_unfinished` keeps rising all the while, and events for other listeners are handled as usual |
 | Failed run | Alert and notification | Muted job: finding recorded, no notification |
