@@ -28,11 +28,11 @@ See `proposal.md` for the reasons and `specs/` for the behaviour. This change bu
 
 | In the finished product | In this change | Comes with |
 |---|---|---|
-| Four roles and four permissions ([§12.3](../../../docs/low-level-design.md#123-authorization)) | The roles `VIEWER` and `ADMIN`, and the permissions `VIEW` and `MANAGE`. The lists of tokens and roles need `MANAGE` | `OPERATOR` with pausing a job, `AUDITOR` with the audit trail |
+| Four roles and four permissions ([§12.3](../../../docs/low-level-design.md#123-authorization)) | The roles `VIEWER` and `ADMIN`, and the permissions `VIEW` and `MANAGE`. The lists of tokens and roles need `MANAGE` | `AUDITOR` with `add-audit-trail`, `OPERATOR` with `alert-on-failed-runs` |
 | An audit trail ([§10.13](../../../docs/low-level-design.md#1013-audit-trail)) | The lists say who created a token and who gave a role | `add-audit-trail`, the next change |
-| Scripts use the API with a JWT ([§12.1](../../../docs/low-level-design.md#121-filter-chains)) | Only people who are signed in use it | A change of its own |
-| An admin ends all sign-ins of a person ([§12.8](../../../docs/low-level-design.md#128-how-long-a-sign-in-lasts)) | An admin takes the role away | A change of its own, after the audit trail |
-| Tokens have scopes and a default service ([§12.2](../../../docs/low-level-design.md#122-agent-tokens)) | Every token may report jobs and runs | Pausing a job, and check-ins |
+| Scripts use the API with a JWT ([§12.1](../../../docs/low-level-design.md#121-filter-chains)) | Only people who are signed in use it | `connect-scripts` |
+| An admin ends all sign-ins of a person ([§12.8](../../../docs/low-level-design.md#128-how-long-a-sign-in-lasts)) | An admin takes the role away | `add-audit-trail`, the next change |
+| Tokens have scopes and a default service ([§12.2](../../../docs/low-level-design.md#122-agent-tokens)) | Every token may report jobs and runs | `control-jobs` and `connect-scripts` |
 | Roles are kept in memory for 60 seconds | They're read with every request (decision 5) | The first load test that shows a need |
 | The limit of 8 hours and the name of the group claim are settings ([§13](../../../docs/low-level-design.md#13-configuration-properties)) | Both are fixed: 8 hours, and `groups` | The first person who needs something else |
 | Lists can be filtered and sorted | They come in pages, in a fixed order | The first list that gets too long |
