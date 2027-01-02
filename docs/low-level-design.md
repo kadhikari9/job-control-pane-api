@@ -2406,6 +2406,7 @@ Log lines, error messages and the results of commands come from the job, so they
 1. In the connector, before they leave the app (`SecretRedactor`, [§11.1](#111-connector-core)).
 2. On the server, before they're stored (`RedactionService`). That covers older connectors, which know fewer patterns, and scripts that send a log themselves.
 
+- **NUL characters are taken out of every text that arrives,** before anything else happens to it. PostgreSQL can't store them, so a single one in an error message would make the whole batch fail, again and again. In a parameter, such as the search text for jobs, one gives `400`.
 - **An error message is cleaned first and shortened afterwards.** Half a secret might not be recognised.
 - **Patterns find only what has a known shape.** A password that stands alone in a sentence stays. That's why job logs in production need the role `OPERATOR` or `ADMIN`, and why alert messages quote neither logs nor errors.
 - **Everyone who can see a run can see its error message,** in production too. Without it, a failed run would say very little.
