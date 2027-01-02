@@ -1184,7 +1184,7 @@ stateDiagram-v2
     [*] --> ACTIVE: registered, or first check-in
     ACTIVE --> STALE: no instance has it any more
     STALE --> ACTIVE: reported again
-    ACTIVE --> REMOVED: an operator removes it
+    ACTIVE --> REMOVED: an operator removes it, or its app deletes it
     STALE --> REMOVED: an operator removes it
     REMOVED --> ACTIVE: reported again
 ```
@@ -1193,9 +1193,14 @@ stateDiagram-v2
 |---|---|---|
 | `ACTIVE` | An instance has it, or a script checks in for it | Yes |
 | `STALE` | No instance heard from in the last 24 hours has it. A check-in job never becomes stale, because it doesn't belong to an instance | Yes |
-| `REMOVED` | An operator said that it's gone for good (`DELETE /api/v1/jobs/{id}`) | No |
+| `REMOVED` | An operator said that it's gone for good (`DELETE /api/v1/jobs/{id}`), or its app has deleted it | No |
 
 **Why a stale job is still checked.** Jobplane can't know whether a job disappeared on purpose. If a release drops a monthly job by accident, nothing runs at the end of the month, and that's exactly what `MISSED_RUN` is for. The alert says that no instance has the job any more, so whoever gets it can fix the release or remove the job. The price is one alert for a job that was dropped or renamed on purpose, unless someone removes it before it's due again.
+
+**If the app itself deletes a job,** it becomes `REMOVED` without an operator. That's the case when a live instance registers again without a job that it had before, and no other live instance has this job. Some apps create and delete jobs while they're running, for example for a weekly report that someone has ordered, and nobody wants an alert about each of them. Two cases are different, and such a job is still checked:
+
+- **A new release without the job:** its instances never had the job, so nobody can tell whether it was dropped on purpose.
+- **An instance with `runsElsewhere`:** a wrong change in Git can delete a CronJob too.
 
 **Removing a job:**
 
@@ -1843,7 +1848,7 @@ Everything people change leaves an entry in `audit_event`. The module that makes
 | `CommandCompleted` | `control` | The instance that answered, or the system for `EXPIRED` and `UNKNOWN` | The outcome, and the run it started |
 | `AlertAcknowledged`, `AlertResolved` | `alerting` | The person. An alert that clears by itself isn't recorded | The alert's type and job |
 | `ConfigurationChanged` | `catalog`, `notification`, `access` | The person | What was created, changed or deleted (an environment, job settings, a channel, a route or a role), with every changed field before and after |
-| `JobRemoved` | `catalog` | The person | The job's key |
+| `JobRemoved` | `catalog` | The person, or the instance whose app deleted the job | The job's key |
 | `AgentTokenCreated`, `AgentTokenRevoked` | `access` | The person | The token's name, environment and scopes, never the token |
 | `SignInsEnded` | `access` | The person | Whose sign-ins were ended |
 | `AgentRegistered`, `JobDiscovered` | `catalog` | The instance, or the token when a check-in created the job | The instance's attributes and connector version, or the job's key. A live instance that only sends a changed job list isn't recorded again |
@@ -2586,6 +2591,7 @@ End-to-end business flows:
 | A job the connector can't see into | The app starts, and the job in a `final` class runs as it does without Jobplane. Its page says why its runs can't be seen | It doesn't run: no `MISSED_RUN`, because nobody can tell. Once the class is open, the next missing run raises one |
 | Quartz job | It's found with its schedule, also if the app adds it while running. Its runs, their due times and the log of a failed one are there. Resumed after a missed due time, it runs at its next regular time | All threads are busy at the due time: Quartz makes up for the run, and it counts as the one that was due. If the job drops late runs: `RUN_SKIPPED`, and `MISSED_RUN` after the grace |
 | Another schedule | On two clustered Quartz instances, one change counts for both, survives a restart of both, and can be taken back. The job doesn't start because of it | 30 February or `0 0 25 * * ?`: `422 INVALID_SCHEDULE`. A `@Scheduled` job: `409 CAPABILITY_NOT_SUPPORTED`. The app's code sets another schedule as well: shown as not in force |
+| A job that its app deletes | It's out of the list within 2 minutes, its runs stay, and there's no alert when it would have been due | Another instance still has it: it stays. The app's database is away: no job disappears. A new release doesn't have it: it's still checked |
 | Run now | Exactly one run on one of two instances | Agent dies after claim: command becomes `UNKNOWN` |
 | Run now on a chosen instance | The run executes on the chosen pod and its run row names that instance | Chosen pod silent: `409 INSTANCE_NOT_AVAILABLE`; clustered Quartz: `TARGETED_TRIGGER` not offered |
 | Instance crashes mid-run | Pod killed mid-run: the run becomes `LOST` (`INSTANCE_SILENT`) within about 90 s, counts toward `FAILED_RUN`, and shows on that instance | Network blip shorter than 90 s: the run stays `RUNNING` and finishes normally |

@@ -1720,7 +1720,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | Someone pauses, resumes or reschedules a job | `DesiredStateChanged` | `control` | `audit` records who changed what |
 | A run or a cancel is requested, and later completed | `CommandRequested`, `CommandCompleted` | `control` | `audit` records who asked, and the outcome |
 | A job or instance appears, or a job is no longer reported | `JobDiscovered`, `AgentRegistered`, `JobStale` | `catalog` | `audit` records it |
-| Someone removes a job that's gone for good | `JobRemoved` | `catalog` | `detection` stops checking it, so its alerts close. `audit` records who removed it |
+| Someone removes a job that's gone for good, or its app deletes it | `JobRemoved` | `catalog` | `detection` stops checking it, so its alerts close. `audit` records who removed it |
 | Someone changes a setting: of a job, a channel, a route, a role or an environment | `ConfigurationChanged` | The module the setting belongs to: `catalog`, `notification` or `access` | `audit` records who changed what. A secret, such as a webhook address, is recorded by name only |
 | An agent token is created or revoked | `AgentTokenCreated`, `AgentTokenRevoked` | `access` | `audit` records it |
 | An admin ends someone's sign-ins | `SignInsEnded` | `access` | `audit` records who did it |

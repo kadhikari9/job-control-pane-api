@@ -212,7 +212,7 @@ sequenceDiagram
     end
 ```
 
-**When a job disappears.** If no instance heard from in the last 24 hours has a job, it becomes `STALE`. Jobplane can't tell whether that was on purpose, so it keeps checking the job: a monthly job that a release dropped by accident still raises `MISSED_RUN` when it's due. If the job is gone for good, an operator removes it. That stops the checks, closes its alerts and hides it from the list, and its history stays. A stale or removed job that's reported again becomes `ACTIVE` again.
+**When a job disappears.** If no instance heard from in the last 24 hours has a job, it becomes `STALE`. Jobplane can't tell whether that was on purpose, so it keeps checking the job: a monthly job that a release dropped by accident still raises `MISSED_RUN` when it's due. If the job is gone for good, an operator removes it. That stops the checks, closes its alerts and hides it from the list, and its history stays. If a running app deletes one of its jobs itself, such as a weekly report that nobody needs any more, that was on purpose, so the job is removed at once. A stale or removed job that's reported again becomes `ACTIVE` again.
 
 Check-in jobs don't belong to an instance, so they never become `STALE`. A script that has been retired is removed the same way ([LLD §9.6](low-level-design.md#96-job)).
 
