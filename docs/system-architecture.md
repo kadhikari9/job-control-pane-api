@@ -495,7 +495,7 @@ flowchart TB
     HTTP -->|"HTTPS, agent token,<br/>outbound only"| SRV
 ```
 
-Only `@Scheduled` jobs are checked against `DesiredStateStore` before they run. Quartz jobs are paused in Quartz itself.
+Before its schedule starts a job, the connector looks into `DesiredStateStore` whether the job is paused. That goes for `@Scheduled` and for Quartz jobs.
 
 #### Component map
 
