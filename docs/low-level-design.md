@@ -377,8 +377,7 @@ CREATE TABLE job_activity (
     kept_failures                smallint      NOT NULL,
     kept_slow                    smallint      NOT NULL,
     kept_successes               smallint      NOT NULL,
-    observed_runs                integer       NOT NULL,  -- capped at 1,000,000
-    learned_p95_ms               bigint,
+    learned_p95_ms               bigint,       -- how long a run usually takes at most, §10.10; null = not known yet
     active_findings              varchar(24)[] NOT NULL
 ) WITH (fillfactor = 70);
 CREATE INDEX job_activity_next_check_idx ON job_activity (next_check_at);
@@ -464,9 +463,8 @@ CREATE TABLE run_rollup_minute (
     interrupted      integer     NOT NULL,
     skipped          integer     NOT NULL,
     manual_runs      integer     NOT NULL,
-    duration_sum_ms  bigint      NOT NULL,
-    duration_max_ms  bigint      NOT NULL,
-    duration_hist    integer[]   NOT NULL,     -- 13 fixed buckets, see §10.10
+    duration_sum_ms  bigint      NOT NULL,     -- of the successful runs only, §10.10
+    duration_max_ms  bigint      NOT NULL,     -- the longest successful run
     PRIMARY KEY (job_id, bucket)
 ) PARTITION BY RANGE (bucket);                 -- daily partitions
 
@@ -481,7 +479,6 @@ CREATE TABLE run_rollup_hour (
     manual_runs      integer     NOT NULL,
     duration_sum_ms  bigint      NOT NULL,
     duration_max_ms  bigint      NOT NULL,
-    duration_hist    integer[]   NOT NULL,
     PRIMARY KEY (job_id, bucket)
 ) PARTITION BY RANGE (bucket);                 -- monthly partitions
 
@@ -620,11 +617,6 @@ CREATE TABLE audit_event (
 ) PARTITION BY RANGE (occurred_at);            -- monthly partitions
 CREATE INDEX audit_target_idx      ON audit_event (target_type, target_id, occurred_at DESC);
 CREATE INDEX audit_environment_idx ON audit_event (environment_id, occurred_at DESC);
-
--- Element-wise sum of two equal-length histograms.
-CREATE FUNCTION add_int_arrays(a integer[], b integer[]) RETURNS integer[]
-    LANGUAGE sql IMMUTABLE STRICT
-    AS $$ SELECT array_agg(x + y ORDER BY i) FROM unnest(a, b) WITH ORDINALITY AS t(x, y, i) $$;
 ```
 
 The database role used by the server owns these tables. A replica reports ready once every partition exists, from the oldest day still kept to 7 days ahead ([§10.11](#1011-partitions-retention-and-downsampling)), and only while it can reach the database ([§14](#14-observability)).
@@ -905,7 +897,7 @@ Its request class is a class with setters and `Optional` fields, not a record. I
 | `DELETE /jobs/{id}` | `OPERATE` | None. Says that the job is gone for good; its history stays ([§9.6](#96-job)) | `204` (also when already removed) | `409 JOB_IN_USE` |
 | `GET /jobs/{id}/instances` | `VIEW` | `includeGone` (default `true`: gone instances from the last 7 days) | `List<JobInstanceResponse>` | |
 | `GET /jobs/{id}/runs` | `VIEW` | `from`, `to`, `status`, `agentId` (one instance) | `Page<RunSummaryResponse>` | |
-| `GET /jobs/{id}/stats` | `VIEW` | `from`, `to`, `step` (`MINUTE`, `HOUR`) | `List<StatsPointResponse>` | `400` if the range is too wide for the step |
+| `GET /jobs/{id}/stats` | `VIEW` | `from`, `to`, `step`: `MINUTE` for at most 24 hours, `HOUR` for at most 400 days. The caller adds hours up to days, because only the caller knows when a day begins for the person | `List<StatsPointResponse>`, without the steps in which nothing happened | `400` if the range is too wide for the step |
 | `GET /runs/{id}` | `VIEW` | | `RunDetailResponse` | |
 | `GET /runs/{id}/log` | `VIEW`, in production `OPERATE` | | `RunLogResponse` | |
 | `GET /jobs/{id}/desired-state` | `VIEW` | | `DesiredStateResponse` (with convergence) | |
@@ -969,8 +961,8 @@ public record JobSummaryResponse(UUID id, String environment, String service, St
         ScheduleResponse schedule, JobHealth health, @Nullable LastRun lastRun,
         @Nullable Instant nextExpectedAt, boolean paused, Set<Capability> capabilities, @Nullable String owner) { }
 
-/** The latest run of a job, in all its instances or in one of them. */
-public record LastRun(UUID runId, RunStatus status, @Nullable EndReason endReason, Instant startedAt,
+/** The latest run of a job, in all its instances or in one of them. {@code runId} is null if the run itself isn't kept (any more). */
+public record LastRun(@Nullable UUID runId, RunStatus status, @Nullable EndReason endReason, Instant startedAt,
         @Nullable Instant finishedAt) { }
 
 public record DesiredStateRequest(@NotNull Boolean paused, @Size(max = 128) @Nullable String scheduleOverride) { }
@@ -1253,7 +1245,8 @@ handle(principal, request):
                 isNew = INSERT run_in_flight ON CONFLICT (run_id) DO UPDATE SET agent_id
                         WHERE the job is the same                   -- a standby takes over the runs it watches
                 if not isNew: next event                            -- a repeat changes nothing else
-                if job.frequencyClass == NORMAL: upsert run (status RUNNING, kept_because ALWAYS, log_wanted false)
+                if job.frequencyClass == NORMAL or trigger is MANUAL:           -- someone is waiting for a manual run
+                    upsert run (status RUNNING, kept_because ALWAYS, log_wanted false)
                 update job_activity.last_started_at, and last_scheduled_activity_at when trigger is SCHEDULE
                 if isKnownJob: detection.onRunStarted(signal)       -- §10.3, recovery of MISSED_RUN; signal includes what inst has so far
                 inst.started(agent, job, event)                     -- only now, so the rules still see the run before this one
@@ -1270,7 +1263,7 @@ handle(principal, request):
                     if previous == LOST: acc.moveFromLost(job, minute(startedAt), event)
                     else: acc.addRun(job, minute(startedAt), event)
                 inst.finished(agent, job, open, event)              -- end, last status, end reason, counters. open says whether it was a scheduled run
-                update job_activity: last_finished_at, last_outcome, consecutive counters, observed_runs
+                update job_activity: last_finished_at, last_outcome, consecutive counters
                 if isKnownJob: detection.onRunFinished(signal)      -- failure, overrun recovery
             RUN_SKIPPED:
                 acc.addSkip(job, minute(occurredAt))
@@ -1297,7 +1290,7 @@ WHERE b.batch_seq < EXCLUDED.batch_seq;        -- no row changed: this batch or 
 
 If the same batch arrives twice at the same moment, the second one waits here until the first is saved, then counts as a repeat.
 
-`acc.moveFromLost` subtracts one from `lost` and adds the run to its real outcome in the same minute bucket, so a run reported late is counted once. Lost runs have no known duration, so they stay out of the histogram until a late report supplies one.
+`acc.moveFromLost` subtracts one from `lost` and adds the run to its real outcome in the same minute bucket, so a run reported late is counted once. Nobody knows how long a lost run took, so it adds nothing to the durations, unless a late report says that it succeeded.
 
 Rollups count each run once: `NORMAL` runs through the run row's first terminal transition, `HIGH` runs through batch idempotency. A `HIGH` run that the server has already ended has a row as well, so a late report for it goes through that row and is moved, not counted again. In-app connectors never replay history. The Kubernetes agent reports its Jobs again after a restart, but CronJobs are always `NORMAL` (their minimum period is one minute), so these repeats hit the run-row check.
 
@@ -1335,9 +1328,9 @@ Rollup upsert:
 
 ```sql
 INSERT INTO run_rollup_minute AS r (job_id, bucket, runs, failures, lost, interrupted, skipped, manual_runs,
-                                    duration_sum_ms, duration_max_ms, duration_hist)
+                                    duration_sum_ms, duration_max_ms)
 VALUES (:jobId, :bucket, :runs, :failures, :lost, :interrupted, :skipped, :manualRuns,
-        :durationSumMs, :durationMaxMs, :durationHist)
+        :durationSumMs, :durationMaxMs)
 ON CONFLICT (job_id, bucket) DO UPDATE SET
     runs            = r.runs + EXCLUDED.runs,               -- every terminal run, whatever its outcome
     failures        = r.failures + EXCLUDED.failures,
@@ -1346,8 +1339,7 @@ ON CONFLICT (job_id, bucket) DO UPDATE SET
     skipped         = r.skipped + EXCLUDED.skipped,
     manual_runs     = r.manual_runs + EXCLUDED.manual_runs,
     duration_sum_ms = r.duration_sum_ms + EXCLUDED.duration_sum_ms,
-    duration_max_ms = GREATEST(r.duration_max_ms, EXCLUDED.duration_max_ms),
-    duration_hist   = add_int_arrays(r.duration_hist, EXCLUDED.duration_hist);
+    duration_max_ms = GREATEST(r.duration_max_ms, EXCLUDED.duration_max_ms);
 ```
 
 ### 10.2 Sampling decision
@@ -1377,7 +1369,7 @@ decide(job, activity, finished) -> Choice(keepsRow, keepsLog, keptBecause):
                   keptBecause = isNormal ? ALWAYS : kind)
 ```
 
-- **Why failures have a limit too.** A job that fails every 5 seconds on two instances would leave about 35,000 rows and 570 MB of logs a day. If a database that all frequent jobs need went down, all 500 of them would do that at the same time. That's 12 GB of logs an hour, more than the whole reserve on the disk ([HLD §11](architecture.md#11-non-functional-requirements-and-capacity)). With the limit, a job leaves at most 432 failed rows and 7 MB of their logs a day.
+- **Why failures have a limit too.** A job that fails every 5 seconds on two instances would leave about 35,000 rows and 570 MB of logs a day. If a database that all frequent jobs need went down, all 500 of them would do that at the same time. That's 12 GB of logs an hour, and would use up the whole reserve on the disk in little more than an hour ([HLD §11](architecture.md#11-non-functional-requirements-and-capacity)). With the limit, a job leaves at most 432 failed rows and 7 MB of their logs a day.
 - **Nothing is missing from the numbers.** The totals, the failure rate and the alerts count every run, picked or not.
 - **Which logs exist** is up to the app. By default, a connector only has those of failed runs. With `jobplane.logs.capture=ALL` it has all of them, and the server then also takes the picked slow and normal ones. A job whose runs are at least 10 minutes apart keeps every log that way.
 - **The window only moves forward.** A run that's reported late counts in the current window. So what connectors send after an outage can't start a new window again and again.
@@ -1639,7 +1631,7 @@ Stale jobs are checked like any other. When no live instance has the job any mor
 
 ```text
 effectiveMax = job.maxDurationSeconds
-            ?? (activity.observedRuns >= 20 ? max(3 * learnedP95, 60 s) : null)
+            ?? (activity.learnedP95 != null ? max(3 * learnedP95, 60 s) : null)      -- §10.10
 age = now - startedAt
 if effectiveMax != null and age > effectiveMax: Raise(OVERRUN, runId, age)
 if the run has no agent (a check-in) and age > (effectiveMax != null ? max(10 * effectiveMax, 24 h) : 24 h):
@@ -1773,16 +1765,29 @@ A sweep every 15 s, which leaves out commands that are being claimed or answered
 - **Lost lease:** `CLAIMED` commands past `lease_expires_at` become `UNKNOWN`. They are never re-queued.
 - **Late evidence:** ingest moves `UNKNOWN` to `SUCCEEDED` when a run with the matching `command_id` arrives.
 
-### 10.10 Duration histogram and learned p95
+### 10.10 How long a job usually takes
 
-Bucket upper bounds in milliseconds: `10, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 300000, +∞` (13 buckets).
+The summaries add up how long the successful runs took, and keep the longest of them (`duration_sum_ms`, `duration_max_ms`). Other runs don't count here, because a run can fail after a moment, or only after a timeout.
 
-`DurationLearner` runs nightly:
+Every night, `DurationLearner` works out for each job how long its runs usually take at most:
 
-1. Sum the last 7 days of hourly histograms per job.
-2. Find the bucket where the cumulative count reaches 95%.
-3. Interpolate linearly inside that bucket. The last bucket uses `duration_max_ms` as its upper bound.
-4. Store the result in `learned_p95_ms`, for 200 jobs per transaction and in the order of their IDs ([§10.14](#1014-lock-order-and-deadlocks)).
+```sql
+SELECT percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_max_ms)
+FROM (SELECT duration_max_ms
+      FROM run_rollup_hour
+      WHERE job_id = :jobId AND runs > failures + lost + interrupted       -- at least one run succeeded
+      ORDER BY bucket DESC
+      LIMIT greatest(20, (SELECT count(*) FROM run_rollup_hour
+                          WHERE job_id = :jobId AND runs > failures + lost + interrupted
+                            AND bucket >= :now - interval '7 days'))) AS good_hours
+HAVING count(*) >= 20;                                                     -- no row: it isn't known yet
+```
+
+- **What goes in:** the longest successful run of each hour in the last 7 days. If there are fewer than 20 such hours, it goes back further until there are.
+- **What comes out:** in 95 of 100 of these hours, no run took longer than that. Of 20 hours, it's the second-longest run.
+- **Where it goes:** into `learned_p95_ms`, for 200 jobs per transaction and in the order of their IDs ([§10.14](#1014-lock-order-and-deadlocks)). Without 20 hours, it's `null`. Then no run counts as slow, and none as too long unless someone has set a limit ([§10.6](#106-overruns-and-lost-runs)).
+- **Why at least 20 hours:** a nightly job has only 7 runs in a week. If it hung for 10 hours one night, that would count as usual for the whole week, and the next alert would come only after more than a day. One run in 20 changes nothing.
+- **The price:** a job that runs once a month never gets there, because the hour totals go back only 400 days. If it mustn't take too long, someone has to set a limit.
 
 ### 10.11 Partitions, retention and downsampling
 
@@ -1790,7 +1795,7 @@ Bucket upper bounds in milliseconds: `10, 50, 100, 250, 500, 1000, 2500, 5000, 1
 
 - Create every partition that's missing, one per transaction, from the oldest day still kept (today minus the table's own retention) to 7 days ahead. `run`, `run_log` and `run_rollup_minute` have daily partitions. `run_rollup_hour` and `audit_event` have monthly ones, up to two months ahead.
 - The past needs partitions too, because the server accepts reports that are up to 7 days old ([§6](#6-connector-protocol-contract)), and the runs in them can have started even earlier. On a new install, or after the server was off for two weeks, those days would have none. PostgreSQL would then refuse the row, and the whole batch would fail.
-- Drop partitions older than their retention ([§13](#13-configuration-properties)), also one per transaction.
+- Drop partitions older than their retention ([§13](#13-configuration-properties)), also one per transaction. A partition goes as a whole, once even the youngest row in it is too old. So a row can stay a day longer than its retention says, and one in a monthly partition a month longer.
 - Creating or dropping a partition needs the whole table for a moment, and every save queues up behind it. So these two steps wait at most 2 s for it, like every other ([§10.15](#1015-database-time-limits)). If a slow query is in the way, they leave the work to the next round, which is safe because partitions exist 7 days ahead. Only at startup do they keep trying, because the replica isn't ready without them.
 - `RollupDownsampler` rewrites hourly rows from minute rows, one hour of data per transaction: the last 48 hours in every round, and the last 8 days once a night, for reports that arrived late. It replaces the old values (`ON CONFLICT … DO UPDATE SET … = EXCLUDED…`), so running it again changes nothing, and it leaves out rows that are still right.
 - Mark jobs `STALE` that no instance has any more ([§9.6](#96-job)). After a start or an outage, this step waits until connectors are back ([§10.4](#104-evaluator-loop)).
@@ -1880,7 +1885,7 @@ Only then does a save write the rest: runs, totals, instance states, commands an
 | Liveness scan ([§10.7](#107-agent-liveness-and-silent-services)) | — | Up to 50 that went silent | The jobs of the runs it ends |
 | Overrun scan ([§10.6](#106-overruns-and-lost-runs)) | — | — | One |
 | Opening or resolving an alert ([§9.3](#93-alert)) | Its service, when the alert is about a service | — | Its job, when it's about a job |
-| Duration learning ([§10.10](#1010-duration-histogram-and-learned-p95)) | — | — | 200 |
+| Duration learning ([§10.10](#1010-how-long-a-job-usually-takes)) | — | — | 200 |
 | Clean-up after a job was removed ([§9.6](#96-job)) | Its service | — | The job |
 
 - **Before all of this,** an event batch claims its own row in `ingest_batch`. Only batches of the same instance ever wait for that row.
@@ -2018,7 +2023,7 @@ Two settings matter here:
 | `RunReporter`, `RunHandle` | Creates run IDs (`Uuid7`), records wall-clock start and `System.nanoTime()` for duration, emits events. For `openRuns`, it remembers each run until its finish report was accepted, turned down or dropped |
 | `ConnectorStats` | Plain counters in memory: events waiting, events dropped and failed sends, each with its reason. They need no library, so every connector has them |
 | `ConnectorMetrics` | Shows `ConnectorStats` as the `jobplane.connector.*` metrics ([§14](#14-observability)). It's a Micrometer `MeterBinder`, and is only loaded if the app has Micrometer |
-| `RunLogBuffers` | One bounded buffer per running run: first 100 lines plus last 400 lines, 64 KB cap. When the run has failed (with `ALL`: when it has ended), its log waits until the server has stored the batch with the run's end. If the server wants the log, it's uploaded, and otherwise thrown away. There are at most 50 buffers, running and waiting ones together. If all are taken, the oldest waiting log makes room |
+| `RunLogBuffers` | One bounded buffer per running run: first 100 lines plus last 400 lines, 64 KB cap. If the run fails, the stack trace of its exception goes in at the end, like any other lines. The app's own log has it too, but Spring's scheduler writes it there only when the run is over, so the appender can't tell whose it is. When the run has failed (with `ALL`: when it has ended), its log waits until the server has stored the batch with the run's end. If the server wants the log, it's uploaded, and otherwise thrown away. There are at most 50 buffers, running and waiting ones together. If all are taken, the oldest waiting log makes room |
 | `SecretRedactor` | Replaces secrets with `[REDACTED]` in everything a job has written, before it leaves the app: log lines, error messages and the results of commands ([§12.9](#129-secrets-in-what-jobs-write)). It finds bearer tokens, `password=`/`secret=`/`token=`/`api_key=` pairs, passwords in URLs (`//user:password@`), the addresses of Slack and Discord webhooks, AWS access keys, JWTs, GitHub tokens (`ghp_`, `github_pat_`), `jp_agt_` tokens and PEM private keys |
 | `ProtocolJson` | Reads and writes protocol messages with the vendored Gson streaming `JsonReader` and `JsonWriter` (relocated to `io.jobplane.connector.internal.json`): ISO-8601 dates, camelCase fields, unknown fields ignored. No JSON library on the app's classpath is touched, so apps pinned to old Jackson versions can't conflict |
 
@@ -2402,6 +2407,7 @@ Log lines, error messages and the results of commands come from the job, so they
 1. In the connector, before they leave the app (`SecretRedactor`, [§11.1](#111-connector-core)).
 2. On the server, before they're stored (`RedactionService`). That covers older connectors, which know fewer patterns, and scripts that send a log themselves.
 
+- **NUL characters are taken out of every text that arrives,** before anything else happens to it. PostgreSQL can't store them, so a single one in an error message would make the whole batch fail, again and again. In a parameter, such as the search text for jobs, one gives `400`.
 - **An error message is cleaned first and shortened afterwards.** Half a secret might not be recognised.
 - **Patterns find only what has a known shape.** A password that stands alone in a sentence stays. That's why job logs in production need the role `OPERATOR` or `ADMIN`, and why alert messages quote neither logs nor errors.
 - **Everyone who can see a run can see its error message,** in production too. Without it, a failed run would say very little.
@@ -2434,7 +2440,7 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | `jobplane.server.detection.agent-silent-after` | No | `90s` | How long a registration lasts without a poll. Also how long checks wait after a start or an outage |
 | `jobplane.server.detection.agent-gone-after` | No | `24h` | When a silent instance becomes `GONE`, and a job that no instance has any more becomes `STALE` |
 | `jobplane.server.detection.sample-window` | No | `10m` | The time out of which a few runs of each job are picked. How many is fixed ([§10.2](#102-sampling-decision)) |
-| `jobplane.server.retention.runs`, `.run-logs`, `.rollups-minute`, `.rollups-hour`, `.audit`, `.commands`, `.alerts` | No | `30d`, `14d`, `30d`, `400d`, `365d`, `90d`, `400d` | |
+| `jobplane.server.retention.runs`, `.run-logs`, `.rollups-minute`, `.rollups-hour`, `.audit`, `.commands`, `.alerts` | No | `30d`, `14d`, `30d`, `400d`, `365d`, `90d`, `400d` | How long each of them is kept ([§10.11](#1011-partitions-retention-and-downsampling)): at least a day, and logs no longer than the runs they belong to. Otherwise the server doesn't start |
 | `jobplane.server.retention.gone-agents` | No | `7d` | How long gone instances stay on the Instances tab |
 | `jobplane.server.ui.trace-url-template` | No | (none: links hidden) | Link from a run to its trace, e.g. `https://grafana.example.com/explore?traceId={traceId}` |
 | `jobplane.server.ui.logs-url-template` | No | (none: links hidden) | Link from an instance or run to its logs; placeholders are instance attributes such as `{k8s.pod.name}` |
@@ -2534,7 +2540,7 @@ The chart sets these from its values, and gives the agent only the rights that t
 | Level | What | How |
 |---|---|---|
 | Unit | Rules (including double-run risk and lock settings at their boundaries, and missed runs after a pause, a new schedule and a late first run), calculators, sampling, redactor, token codec, cipher (also with several keys, and with one missing), URL validator, protocol validation, and the rules for migration files ([§16.3](#163-updating-the-database)) | JUnit, Mockito, AssertJ. No Spring context |
-| Property-based | Calculator invariants (nothing is due between `lastExpectedBetween(a, b)` and `b`, and `nextExpectedAfter(t) > t`), histogram merge associativity, sampling always picks the first failures of a window and never more than its limits. Copies that take turns with a lock never raise `DUPLICATE_RUN`, and copies without one always do, whatever their offsets, delays, deploys, clocks, runs by hand and late reports ([§10.3](#103-double-runs)) | JUnit's `@ParameterizedTest` with a few thousand random inputs. The seed is fixed, so every run gets the same inputs, and a failure can be repeated |
+| Property-based | Calculator invariants (nothing is due between `lastExpectedBetween(a, b)` and `b`, and `nextExpectedAfter(t) > t`), sampling always picks the first failures of a window and never more than its limits. Copies that take turns with a lock never raise `DUPLICATE_RUN`, and copies without one always do, whatever their offsets, delays, deploys, clocks, runs by hand and late reports ([§10.3](#103-double-runs)) | JUnit's `@ParameterizedTest` with a few thousand random inputs. The seed is fixed, so every run gets the same inputs, and a failure can be repeated |
 | Characterization | Two years of due times in four time zones: `America/New_York`, `Europe/London`, `Australia/Lord_Howe` (its clocks change by 30 minutes) and `Asia/Kathmandu` (+05:45). The search for the last due time has to agree with going from one time to the next. `UnixCronTimes` has to agree with a check of every single minute, and with Kubernetes' own library, except on Lord Howe Island ([ADR-015](adr/ADR-015-each-schedulers-own-code-for-due-times.md)). A simulated job that runs on time never raises a `MISSED_RUN`, and one that leaves out a run raises exactly one. The same goes for a script that runs twice, only the first time or only the second time in the hour that comes twice | The real classes of Spring and Quartz. The times of Kubernetes are generated once with robfig/cron, the library in its CronJob controller, and committed |
 | Integration | Repositories (upserts, `SKIP LOCKED` claims and desired-state changes with two concurrent transactions, two event batches that name the same jobs in opposite order, an event batch and a registration for the same jobs at the same moment, a provoked deadlock that the retry gets past, a webhook whose name leads to an internal address only on the second lookup, partition routing, retention deletes including an alert with delivery records), controllers with security, an audit entry from every endpoint that changes something ([§10.13](#1013-audit-trail)), every endpoint of `/api/v1` called by five callers with different roles, a server that doesn't start because one has no permission check ([§12.3](#123-authorization)), a `PATCH` that leaves a field out and one that sends `null` ([§7](#7-management-api-contract)), long-poll wake-up across two server contexts sharing one database, 50 polls that wait at the same time without holding a database connection, `SHOW` for the three PostgreSQL timeouts in [§10.15](#1015-database-time-limits), and a new server whose `/actuator/prometheus` lists every counter at 0 ([§14](#14-observability)) | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
 | Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, a run's end that the server turns down (counted, and the connector registers again), an app without Micrometer, the trace ID from the MDC and from OpenTelemetry, ShedLock guard and lock settings reported, clustered Quartz reported as a guard, but not `@DisallowConcurrentExecution` with Quartz's in-memory store, a run that Quartz repeats after a crash is sent without its due time, a copy that loses the ShedLock lock reports nothing (both ShedLock modes), run now on an `@Async` job, an `http://` address that's refused, and a server whose certificate is trusted only with `ca-file`. Each kind of job in [§11.2](#112-spring-boot-starter) also runs in an app without the starter, and both apps have to behave the same: they start, the job does its work, and nothing runs after the shutdown | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |

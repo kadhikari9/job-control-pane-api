@@ -374,7 +374,7 @@ How each ending is told apart:
 Defaults:
 
 - **Grace:** cron jobs use 10% of the period, clamped between 60 s and 15 minutes. Interval jobs use the larger of 3 intervals and 30 s. Configurable per job.
-- **Maximum duration:** the configured value, or else the larger of 3 × learned p95 and 60 s, once at least 20 runs have been seen.
+- **Maximum duration:** the configured value, or else three times as long as the job usually takes, but at least 60 s. That's known once the job has succeeded in 20 different hours ([LLD §10.10](low-level-design.md#1010-how-long-a-job-usually-takes)).
 - **Expected start:** when the connector reports the framework's own next fire time (Spring's `CronExpression`, Quartz's `getNextFireTime()`), that wins over Jobplane's calculation. This matches the scheduler's real daylight-saving behaviour. Otherwise the server works it out, and reads the expression as the job's own scheduler does ([ADR-015](adr/ADR-015-each-schedulers-own-code-for-due-times.md)). Check-ins report no such time. When the clocks go back, one hour comes twice, and one run in it is enough for them, as it is for kinds of jobs that the server doesn't know ([LLD §10.5](low-level-design.md#105-missed-runs)).
 - **Fresh start:** the checks begin anew when a pause ends, when a job gets another schedule, and when a silent group of agents is back. Nothing that was due before then counts as missed.
 - **Single-run guards** detected automatically: ShedLock's `@SchedulerLock` (with its lock name, `lockAtMostFor` and `lockAtLeastFor`), clustered Quartz, and the CronJob controller. Quartz's `@DisallowConcurrentExecution` alone doesn't count: unless Quartz is clustered, each copy knows only its own runs, so three copies run the job three times. Jobs designed to run on every replica (for example, outbox relays using `SKIP LOCKED`) are marked `concurrency = ALLOWED`.
@@ -414,13 +414,13 @@ Connectors send every event. The server decides what to keep ([ADR-004](adr/ADR-
 | In-flight run | Yes | Yes | Until finished or lost |
 | Run row | Every run | Picked runs only | 30 days |
 | Per-instance last run and counts | Yes | Yes | While the instance exists, plus 7 days after it's gone |
-| Per-minute summary (runs, failures, lost, interrupted, skips, duration histogram) | Yes | Yes | 30 days |
+| Per-minute summary (runs, failures, lost, interrupted, skips, and how long the successful runs took) | Yes | Yes | 30 days |
 | Per-hour summary | Yes | Yes | 400 days |
 | Log excerpt | Picked runs only. By default, just the failed ones among them; the others too if the connector is set to capture all | The same | 14 days |
 
 **Picked runs:** out of every 10 minutes, the first 3 runs of a job that failed or were interrupted, the first 3 slow ones, and one normal one. Manual runs are always kept, and so are the ones the server ends itself, such as lost runs. So a job that keeps failing can't fill the disk: at 16 KB for each log, it adds about 100 MB at most. The totals still count every run ([LLD §10.2](low-level-design.md#102-sampling-decision)).
 
-A run is "slow" when it takes more than twice the learned p95. The UI draws charts from summaries, and lists runs from run rows.
+A run is "slow" when it takes more than twice as long as the job usually takes. The UI draws charts from summaries, and lists runs from run rows.
 
 ## 9. Control semantics and delivery guarantees
 
@@ -477,12 +477,12 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 **Capacity estimate** (5,000 jobs, 10% `HIGH` at 5-second intervals, 2 replicas each):
 
 - **Events:** 500 `HIGH` jobs × 2 events per run ÷ 5 s ≈ 200 events/s per replica set, so about 400 events/s. `NORMAL` jobs add little. The 1,000 events/s target leaves headroom.
-- **Per-minute summaries:** 500 × 1,440 + about 4,500 × 24 ≈ 830,000 rows a day. At about 230 bytes each, index included, that's about 190 MB a day, or about 5.7 GB for 30 days.
-- **Per-hour summaries:** at most 120,000 rows a day, about 11 GB for 400 days (upper bound).
+- **Per-minute summaries:** 500 × 1,440 + about 4,500 × 24 ≈ 830,000 rows a day. At about 150 bytes each, index included, that's about 125 MB a day, or about 3.7 GB for 30 days.
+- **Per-hour summaries:** at most 120,000 rows a day, about 7.2 GB for 400 days (upper bound).
 - **Run rows:** about 108,000 `NORMAL` runs + about 72,000 sampled `HIGH` runs + failures, roughly 200,000 rows a day at about 400 bytes, so about 2.4 GB for 30 days.
 - **Log excerpts:** about 5,000 a day at 16 KB average, about 1.1 GB for 14 days. If every job failed for a whole day, it would be about 5 GB, because only picked runs keep their log ([§8](#8-run-storage-and-sampling)).
 - **Everything else:** the audit trail, alerts, and a few rows per job and instance, under 1 GB.
-- **Total:** about 20 GB at steady state. A 30 GB disk leaves room for dead rows, the write-ahead log and growth. Row sizes are calculated from the column types, not measured.
+- **Total:** about 15 GB at steady state. A 30 GB disk leaves room for dead rows, the write-ahead log and growth. The row size of the summaries was measured on PostgreSQL 16. The others are calculated from the column types.
 
 ## 12. User interface
 
@@ -490,7 +490,7 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 |---|---|
 | Overview | Health per environment and service, open alerts, jobs needing attention |
 | Jobs | Filterable list: health, schedule, last run, next expected run, owner, paused. Removed jobs are hidden unless you filter for them |
-| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, duration percentiles, recent runs, control buttons (only for declared capabilities; where run now is switched off for a CronJob, or the connector can't see into a job, the page says why), settings, and Remove once no live instance has the job |
+| Job detail | Schedule and source, runs, failures, lost and interrupted runs chart, how long successful runs took on average and at most, recent runs, control buttons (only for declared capabilities; where run now is switched off for a CronJob, or the connector can't see into a job, the page says why), settings, and Remove once no live instance has the job |
 | Job detail: Instances tab | One row per instance: short ID, pod or host and node, state (active, silent, gone), what it's running now and for how long, last run with status and end reason, its run, failure, lost and interrupted counts, whether it applied the desired state, and "Run on this instance" where supported. Gone instances stay for 7 days, marked as shut down or as lost. Clicking an instance filters run history to it |
 | Run detail | Status and end reason, timings, trigger, the instance that ran it (pod and node for CronJobs), error, log excerpt (or why there's none), links to the trace and to that pod's logs |
 | Alerts | List with filters, acknowledge and resolve, timeline with the messages sent |

@@ -12,7 +12,7 @@ Connectors will exist in several languages, some written by the community. Some 
 ## Decision
 Connectors report every run event, batched (up to 200 events or every second). The server decides what to keep:
 
-- per-minute summaries (counts and a duration histogram) for every job;
+- per-minute summaries (counts, and how long the runs took) for every job;
 - every run for jobs that run at most once a minute;
 - for more frequent jobs, a few runs out of every 10 minutes: the first 3 that failed, the first 3 that were slow, and one normal one. Manual and lost runs are always kept;
 - the logs of these picked runs, for every job. The answer to a batch says which logs the server wants, so connectors don't upload the others.

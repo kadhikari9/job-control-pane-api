@@ -222,7 +222,7 @@ Read it left to right, like §2: callers on the left, the two containers you run
 |---|---|---|---|
 | **Web UI** | React app that runs in the user's browser; the server serves its files | Shows jobs, runs, instances and alerts; offers pause, resume and run now, but only the actions the job's connector supports | Hold tokens or decide who may do what; the server checks every request |
 | **`jobplane-server`** | One Spring Boot application (Java 25), run as two or more identical copies | Keeps the job catalogue, takes in run reports, spots problems such as missed, failed or double runs, sends alerts, records pause and run-now requests, keeps history and the audit trail, and deletes old data on schedule. It's the only writer to the database | Run or schedule jobs; call into a team's app; accept a script, command or image to run; store secrets unencrypted |
-| **PostgreSQL 16+** | The only database | Stores all data, including sign-in sessions; lets server copies share work and wake each other | Hold business logic (apart from one small helper function, `add_int_arrays`); accept connections from anything but the server |
+| **PostgreSQL 16+** | The only database | Stores all data, including sign-in sessions; lets server copies share work and wake each other | Hold business logic; accept connections from anything but the server |
 | **In-app connector** (Spring Boot starter) | Library added to each Spring app; works on Java 11+ and Spring Boot 2.7 to 4 | Finds `@Scheduled` and Quartz jobs, reports every run and each app instance, applies pause and run now inside the app, removes secrets from logs and error messages | Slow down, block or fail a job; open a port; fail the app's health check; pull in other libraries |
 | **Kubernetes agent** | Small service, one per cluster (a second copy can wait as a standby); Java 25 | Watches CronJobs and the Jobs and pods they start, reports each run with its pod and node, pauses, reschedules, runs now and cancels, and counts app copies to flag double-run risk | Create a Job from anything but an existing CronJob; watch namespaces it wasn't given; run as two active copies |
 | **Check-in API** | A URL on the server (`/connect/v1/check-ins`), not a separate program | Lets any script, in any language, report a run with one HTTP call | Pause or trigger anything; it only reports |
@@ -343,7 +343,7 @@ Three things aren't drawn, to keep the picture readable: the events that `audit`
 | `notification` | Channels and routes; stores each message, then sends it (*Transactional Outbox*), with timeouts, retries for 24 hours and a circuit breaker per channel; SSRF guard; encrypted settings, with keys that can be changed; signed webhooks | `NotificationDispatcher`, `DeliverySender`, `RouteResolver`, `ChannelService`, `NotificationSender`s, `OutboundUrlValidator`, `ChannelConfigCipher`, `ChannelKeyRotation` | `notification_channel`, `notification_route`, `notification_delivery` | [LLD §10.16](low-level-design.md#1016-sending-notifications), [§12.6](low-level-design.md#126-outbound-calls) |
 | `history` | Read side: lists of services and jobs with their health, run history by instance, logs, time series, Instances tab | Query services | Reads only | [HLD §12](architecture.md#12-user-interface) |
 | `audit` | Append-only audit trail from the domain events of every module in which people can change something | `AuditEventListener` | `audit_event` | [LLD §10.13](low-level-design.md#1013-audit-trail) |
-| `maintenance` | Creates missing partitions and drops expired ones; retention; hourly check for stale jobs; minute-to-hour downsampling; learned p95; purges; tries internal events again that weren't handled | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner`, `EventRepublisher` | `run_rollup_hour` | [LLD §10.11](low-level-design.md#1011-partitions-retention-and-downsampling), [§10.17](low-level-design.md#1017-internal-events-that-arent-handled) |
+| `maintenance` | Creates missing partitions and drops expired ones; retention; hourly check for stale jobs; minute-to-hour downsampling; how long each job usually takes; purges; tries internal events again that weren't handled | `PartitionMaintenance`, `RetentionService`, `RollupDownsampler`, `DurationLearner`, `EventRepublisher` | `run_rollup_hour` | [LLD §10.11](low-level-design.md#1011-partitions-retention-and-downsampling), [§10.17](low-level-design.md#1017-internal-events-that-arent-handled) |
 | `shared` | RFC 9457 errors, pagination, ETags, `Clock`, schedule calculators, `Uuid7`, tracing helpers, the event for changed settings, the lock order for saves, the database's time limits | `GlobalExceptionHandler`, `ScheduleCalculatorFactory`, `ConfigurationChanged`, `JobLocks`, `DatabaseLimits` | — | [LLD §8](low-level-design.md#8-error-handling), [§10.5](low-level-design.md#105-missed-runs), [§10.15](low-level-design.md#1015-database-time-limits) |
 
 </details>
@@ -1542,7 +1542,7 @@ Runs, log excerpts and totals are split by start time. Settings, such as environ
 | `job` | **What people asked for:** paused, schedule override and sequence number | `control` |
 | `job_activity` | **What happened:** last start, finish and outcome; last scheduled activity; consecutive counters; observed runs; how many runs of the current 10 minutes were kept; reported next fire time | `ingest` |
 | `job_activity` | **What to check:** next check, last expected check, active findings, and what the double-run rule remembers | `detection` |
-| `job_activity` | **How long it usually takes:** learned p95 | `maintenance` |
+| `job_activity` | **How long it usually takes:** `learned_p95_ms` | `maintenance` |
 | `agent_job_state` | **What the instance can do:** the row itself and its capabilities | `catalog` |
 | `agent_job_state` | **What the instance reports:** actual paused state and schedule, applied sequence (from `JOB_STATE`), last scheduled run, last run of any kind, lifetime counters | `ingest` |
 
@@ -2445,7 +2445,7 @@ Read it left to right. The boxes with a thick border run the new version. At eve
 | Security scan | Grype, for the three lists of libraries and both images. It needs no key, so it also works for pull requests from forks. Every night, the same for the newest release, and OWASP Dependency-Check as a second opinion on the Java libraries | [LLD §16.4](low-level-design.md#164-publishing-a-release), [§13](#13-security--compliance-summary) |
 | Whole system and UI | Every business flow on the Docker Compose stack: the happy path and the main failure path. Playwright drives the UI in Chromium, Firefox and WebKit | [LLD §15](low-level-design.md#15-testing-strategy) |
 | Kubernetes agent | On pull requests against fabric8's mock server, and every night on `kind`, a small real cluster | [LLD §15](low-level-design.md#15-testing-strategy) |
-| Upgrade and back | The newest release on the Docker Compose stack, upgraded while reports keep coming in, and then taken back. Before a release, with a database of about 20 GB | [LLD §15](low-level-design.md#15-testing-strategy) |
+| Upgrade and back | The newest release on the Docker Compose stack, upgraded while reports keep coming in, and then taken back. Before a release, with a database of about 15 GB | [LLD §15](low-level-design.md#15-testing-strategy) |
 | Load tests | Gatling, with 1,000 simulated app instances on the sizes from [§14](#14-capacity--sizing-assumptions). In one step a server copy stops, and in another every run fails. This test and the upgrade test need a bigger machine than GitHub's free ones | [LLD §15](low-level-design.md#15-testing-strategy) |
 | Publishing | A GitHub Actions workflow with a protected environment. Artifact attestations for images and charts, a GPG signature for Maven Central, and immutable releases | [LLD §16.4](low-level-design.md#164-publishing-a-release) |
 | Images | Spring Boot's buildpacks, told to keep memory free for 50 threads instead of 250 | [LLD §2](low-level-design.md#2-maven-modules-and-dependencies) |
@@ -2566,8 +2566,8 @@ Read it from the top, and each row left to right. The first check is your firewa
 **Key points**
 
 - **Frequent jobs decide the CPU.** Jobs that run every few seconds cause almost all of the events.
-- **The number of jobs, and how long you keep their history, decide the disk.** More than half of it holds the hour totals, which stay for 400 days.
-- **The disk fills slowly.** After a month it holds about 10 GB, and every month after that adds a little less than 1 GB. After 400 days it stays at about 20 GB, because old data leaves as fast as new data arrives.
+- **The number of jobs, and how long you keep their history, decide the disk.** Almost half of it holds the hour totals, which stay for 400 days.
+- **The disk fills slowly.** After a month it holds about 8 GB, and every month after that adds about half a GB. After 400 days it stays at about 15 GB, because old data leaves as fast as new data arrives.
 - **A job that keeps failing can't fill it.** Every run is counted, but only a few of the failed ones keep their log.
 - **In production, run two server copies,** even if you have few jobs. The second one is there for when the first one fails ([§10.1](#101-high-availability)), not for speed.
 - **Compare these sizes with your real usage after a few weeks.** They're a starting point. If you outgrow them, add server copies first, then a bigger database ([§9](#9-scalability--performance)).
@@ -2592,7 +2592,7 @@ flowchart LR
     REST["<b>All other jobs</b><br/>4,500 jobs,<br/>every hour"]
     FAIL["<b>Failed runs</b><br/>5,000 a day"]
     CPU["<b>CPU, memory</b><br/>2 server copies,<br/>1 database"]
-    DISK[("<b>Disk</b><br/>20 GB used,<br/>30 GB planned")]
+    DISK[("<b>Disk</b><br/>15 GB used,<br/>30 GB planned")]
     FREQ -->|"400 events<br/>a second"| CPU
     FREQ -->|"totals, and a<br/>few single runs"| DISK
     REST -->|"totals, and<br/>every run"| DISK
@@ -2603,20 +2603,20 @@ Read it left to right. On the left is what the estimate assumes about your jobs,
 
 | The estimate assumes | If it's different for you |
 |---|---|
-| **Frequent jobs:** one job in ten runs every 5 seconds, on two instances | 100 more of them add 80 events a second and 1.4 GB. The sizes are meant for up to 1,000 events a second |
-| **All other jobs:** they run about once an hour, on one instance at a time | Use the next table. 500 jobs that run every minute instead of every hour need 13 GB more |
+| **Frequent jobs:** one job in ten runs every 5 seconds, on two instances | 100 more of them add 80 events a second and 1 GB. The sizes are meant for up to 1,000 events a second |
+| **All other jobs:** they run about once an hour, on one instance at a time | Use the next table. 500 jobs that run every minute instead of every hour need 12 GB more |
 | **Failed runs:** one per job and day, with a log of 16 KB | A job that fails again and again adds about 100 MB at most, because only the first 3 failed runs of every 10 minutes keep their log. If your apps also send the logs of runs that went well, plan about 40 GB more |
-| **History:** kept for the default times ([§7.3](#73-data-lifecycle)) | Shorter times save space. If you keep the hour totals for 90 days instead of 400, you save almost 9 GB |
+| **History:** kept for the default times ([§7.3](#73-data-lifecycle)) | Shorter times save space. If you keep the hour totals for 90 days instead of 400, you save more than 5 GB |
 
 **What one job takes on the disk**
 
 | A job that runs | Takes about |
 |---|---|
 | Once a day | 0.1 MB |
-| Every hour | 2.7 MB |
-| Every 5 minutes | 8 MB |
-| Every minute | 29 MB |
-| Every few seconds | 14 MB, no matter how often or on how many instances |
+| Every hour | 1.8 MB |
+| Every 5 minutes | 6 MB |
+| Every minute | 25 MB |
+| Every few seconds | 10 MB, no matter how often or on how many instances |
 
 A job that runs every few seconds takes less than one that runs every minute, because most of its runs are only counted ([§9](#9-scalability--performance)).
 
@@ -2627,16 +2627,16 @@ A job that runs every few seconds takes less than one that runs every minute, be
 
 | What | Rows a day | Size of a row | Kept for | Space |
 |---|---|---|---|---|
-| Hour totals (`run_rollup_hour`) | At most 120,000: 5,000 jobs × 24 | 230 bytes | 400 days | About 11 GB |
-| Minute totals (`run_rollup_minute`) | About 830,000: 500 × 1,440 + 4,500 × 24 | 230 bytes | 30 days | Almost 6 GB |
+| Hour totals (`run_rollup_hour`) | At most 120,000: 5,000 jobs × 24 | 150 bytes | 400 days | About 7.2 GB |
+| Minute totals (`run_rollup_minute`) | About 830,000: 500 × 1,440 + 4,500 × 24 | 150 bytes | 30 days | About 3.7 GB |
 | Runs (`run`) | About 200,000: 500 × 144 + 4,500 × 24, plus failed runs | 400 bytes | 30 days | About 2.4 GB |
 | Job logs (`run_log`) | 5,000 | 16 KB | 14 days | About 1.1 GB |
 | Everything else, such as the audit trail and alerts | | | | Under 1 GB |
 
-- **Row sizes** include the indexes. They're calculated from the column types, not measured.
-- **The reserve** of 10 GB is for dead rows, the write-ahead log and growth.
+- **Row sizes** include the indexes. Those of the totals were measured on PostgreSQL 16, and the others are calculated from the column types.
+- **The reserve** of 15 GB is for dead rows, the write-ahead log and growth.
 - **Events:** 500 jobs × 2 instances × 2 events per run ÷ 5 seconds = 400 a second.
-- **Several instances at once:** jobs that run once a minute or less often keep a row for every run, on every instance. An every-minute job on two instances takes about 47 MB.
+- **Several instances at once:** jobs that run once a minute or less often keep a row for every run, on every instance. An every-minute job on two instances takes about 42 MB.
 - **When everything fails:** if every run of all 5,000 jobs failed for a whole day, that would add about 5 GB of logs. The reserve has room for it ([LLD §10.2](low-level-design.md#102-sampling-decision)).
 - **The server's memory:** of the 1 GiB, about 570 MB are for its data (the heap). The rest is for its code and its threads ([LLD §2](low-level-design.md#2-maven-modules-and-dependencies)).
 - **The agent's memory:** it remembers only what it needs. A CronJob with its last runs takes about 35 KB, measured with typical objects, so 3,000 of them take about 100 MB ([LLD §11.3](low-level-design.md#113-kubernetes-agent)).
