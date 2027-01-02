@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Notice a run that doesn't come
-If a job was due and hasn't started by the latest time allowed for it, the server SHALL open an alert of the type `MISSED_RUN` with the severity `CRITICAL` within 30 seconds. It SHALL close this alert as soon as the job has started again.
+If a job was due and hasn't started by the latest time allowed for it, the server SHALL open an alert of the type `MISSED_RUN` with the severity `CRITICAL` within 30 seconds. It SHALL close this alert as soon as the job has started again. As long as its last scheduled run is going, the next ones MUST NOT count as missing, but only for a day.
 
 #### Scenario: A nightly job doesn't start
 - **GIVEN** a job is due at 02:00 every night, and may be 15 minutes late
@@ -39,6 +39,16 @@ If a job was due and hasn't started by the latest time allowed for it, the serve
 - **GIVEN** a job starts 5 minutes after its last run has ended
 - **WHEN** its last run has been going for two hours
 - **THEN** there's no alert about a missing run, because the next one is due only after this one
+
+#### Scenario: Longer than the time until the next one
+- **GIVEN** a job is due every 5 minutes, and Spring doesn't start it again while it's still running
+- **WHEN** one of its runs takes 12 minutes
+- **THEN** there's no alert about the two runs in between
+
+#### Scenario: Still going the next night
+- **GIVEN** a job is due at 02:00 every night, and nobody has said how long it may take
+- **WHEN** it hangs, so that it's still going at 02:15 the next night
+- **THEN** there's an open alert, which says that this night's run didn't start, and since when the last one has been going
 
 ### Requirement: Believe a report that comes late
 If the run that was missing is reported later, the server SHALL close the alert, because the job did run. A report about an earlier run MUST NOT close it.

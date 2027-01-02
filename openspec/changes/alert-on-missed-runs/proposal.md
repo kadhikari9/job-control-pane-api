@@ -10,6 +10,7 @@ This change builds on `send-alert-messages`, which has to be built and archived 
 
 - **Missed runs:** if a job was due and hasn't started a while later, an alert opens. It closes by itself when the job runs again.
 - **How late a job may be:** there's a sensible time for each job, and people can set another one.
+- **Long runs:** if a run takes longer than the time until the next one, the runs in between don't count as missing. That ends after a day, so a job that hangs is noticed.
 - **The real times:** the server works out when a job is due in the same way as Spring does. So nobody gets a false alert on the days when the clocks change.
 - **No blame for outages of Jobplane:** after the server was away, it first waits for the reports that the apps have kept for it.
 - **When a job is due next:** people see it in the list and on the page of a job.
