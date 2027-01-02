@@ -363,7 +363,7 @@ How each ending is told apart:
 
 | Rule | Driven by | Raises when | Clears when | Default severity |
 |---|---|---|---|---|
-| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start. The job isn't paused or removed, its runs can be seen, and the agents that report it aren't all silent | The next scheduled start arrives, or someone pauses or removes the job | Critical |
+| `MISSED_RUN` | Time | The expected start plus grace has passed with no scheduled start. The job isn't paused or removed, its runs can be seen, its last run isn't still going (for up to a day), and the agents that report it aren't all silent | The next scheduled start arrives, or someone pauses or removes the job | Critical |
 | `FAILED_RUN` | Run event | `NORMAL` job: first failure. `HIGH` job: 3 failures in a row. A `LOST` run counts as a failure; an `INTERRUPTED` run doesn't | `NORMAL`: next success. `HIGH`: 10 successes in a row | Critical |
 | `OVERRUN` | Time | A run has been in flight longer than its maximum duration | The run finishes, or is marked `LOST` | Warning |
 | `DUPLICATE_RUN` | Run event | A `SINGLE_EXPECTED` job runs more than once. Cron: two agents ran it for the same due time. Interval: for 5 minutes or three intervals, whichever is longer, two or more agents each kept a rhythm of their own. The jobs of a work group count as one job | Cron: three clean runs in a row, over at least 5 minutes. Interval: 5 minutes or six intervals without a double run, whichever is longer | Critical |

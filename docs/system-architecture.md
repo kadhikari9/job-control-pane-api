@@ -1901,6 +1901,7 @@ Read it left to right. A start counts from 1 minute before the expected time. Gr
 **Good to know**
 
 - **A paused job is never missed.** When the pause ends, or when a job gets another schedule, the checks begin anew. Nothing that was due before then counts as missed.
+- **A job that's still busy isn't missed.** If a run takes longer than the time until the next one, most schedulers don't start another one next to it. Only after a day does the next one count as missed, so you hear about a job that hangs.
 - **A job that disappears is still checked.** If a release drops a job by accident, you find out when its next run is due. If it's gone for good, remove it in Jobplane, and the checks stop.
 - **A clean restart isn't a missed run.** If the only instance shuts down, the checks wait up to 2 minutes for a new one. A run that was due just then does count, because nothing ran it.
 - **You can set the grace yourself,** for each job.
