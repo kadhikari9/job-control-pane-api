@@ -390,7 +390,7 @@ flowchart TB
 | Failure (`FailureRule`) | A run that failed or was lost | Every finished run, and every run ended as `LOST` | Raises `FAILED_RUN` |
 | Double run (`DuplicateRunRule`) | Two instances starting the same scheduled run, or each running an interval job at its own pace | Every scheduled run start. Starts of the same job or work group are checked one after the other | Raises `DUPLICATE_RUN` |
 | Recovery (`RecoveryRule`) | A job that is running normally again | Every run event | Clears `MISSED_RUN` and `OVERRUN` |
-| Missed run (`MissedRunRule`) | A run that didn't start in time | The evaluator, every 5 s; at once on a Quartz misfire | Raises `MISSED_RUN` |
+| Missed run (`MissedRunRule`) | A run that didn't start in time | The evaluator, every 5 s | Raises `MISSED_RUN` |
 | Double-run risk (`DuplicateRiskRule`) | A run-once job on several instances with nothing to stop double runs | The evaluator. New instances count once they've been there for 5 minutes | Raises `DUPLICATE_RISK` |
 | Lock settings (`GuardSettingsRule`) | A lock whose settings can't prevent double runs | The evaluator, in the same way | Raises `GUARD_MISCONFIGURED` |
 | Overrun (`OverrunScanner`) | A run in flight longer than its maximum duration | Every 15 s | Raises `OVERRUN`; ends unfinished check-ins as `LOST` |
@@ -1720,7 +1720,7 @@ How this looks from inside the connector is in [Connection states](#connection-s
 | Someone pauses, resumes or reschedules a job | `DesiredStateChanged` | `control` | `audit` records who changed what |
 | A run or a cancel is requested, and later completed | `CommandRequested`, `CommandCompleted` | `control` | `audit` records who asked, and the outcome |
 | A job or instance appears, or a job is no longer reported | `JobDiscovered`, `AgentRegistered`, `JobStale` | `catalog` | `audit` records it |
-| Someone removes a job that's gone for good | `JobRemoved` | `catalog` | `detection` stops checking it, so its alerts close. `audit` records who removed it |
+| Someone removes a job that's gone for good, or its app deletes it | `JobRemoved` | `catalog` | `detection` stops checking it, so its alerts close. `audit` records who removed it |
 | Someone changes a setting: of a job, a channel, a route, a role or an environment | `ConfigurationChanged` | The module the setting belongs to: `catalog`, `notification` or `access` | `audit` records who changed what. A secret, such as a webhook address, is recorded by name only |
 | An agent token is created or revoked | `AgentTokenCreated`, `AgentTokenRevoked` | `access` | `audit` records it |
 | An admin ends someone's sign-ins | `SignInsEnded` | `access` | `audit` records who did it |
@@ -1815,7 +1815,7 @@ sequenceDiagram
 | Start signing in | `GET /oauth2/authorization/jobplane` redirects to the identity provider (authorization code flow) |
 | Come back with the code | `GET /login/oauth2/code/jobplane`. The server exchanges the code for tokens and stores the session (Spring Session JDBC) |
 | Cookies set | Session cookie `__Host-JOBPLANE_SESSION` (HttpOnly, Secure, SameSite=Lax) and CSRF cookie `__Host-XSRF-TOKEN`. On `http://localhost`, they have plain names and no `Secure` ([LLD §12.1](low-level-design.md#121-filter-chains)) |
-| Make a change | `PUT /api/v1/jobs/{id}/desired-state` with the session cookie, the CSRF header and `If-Match` |
+| Make a change | `PATCH /api/v1/jobs/{id}/desired-state` with the session cookie, the CSRF header and `If-Match` |
 | Role check | The user's email address and groups give their roles in this job's environment, cached for 60 s |
 | Sign out | `POST /logout` with the CSRF header. The answer names the address where the browser signs out at the identity provider too |
 
@@ -1867,7 +1867,7 @@ Read each row left to right.
 
 | Step | Setting (desired state) | Command |
 |---|---|---|
-| Request | `PUT /jobs/{id}/desired-state` with `If-Match`, the sequence number the change is based on | `POST /jobs/{id}/commands` with an `Idempotency-Key` |
+| Request | `PATCH /jobs/{id}/desired-state` with `If-Match`, the sequence number the change is based on | `POST /jobs/{id}/commands` with an `Idempotency-Key` |
 | Save | The job's desired columns, with the next sequence number | A `PENDING` command, unless a run-once job is already running (`409 RUN_IN_PROGRESS`) |
 | Wake up | `pg_notify`, so every server replica answers its waiting long-polls | The same |
 | Pick up | Every instance gets the changes after the last number it saw, again and again until it has them (level-based) | One instance claims it (`SKIP LOCKED`) and has 60 s to report back (a *lease*) |
@@ -1905,7 +1905,7 @@ Read it left to right. A start counts from 1 minute before the expected time. Gr
 - **A clean restart isn't a missed run.** If the only instance shuts down, the checks wait up to 2 minutes for a new one. A run that was due just then does count, because nothing ran it.
 - **You can set the grace yourself,** for each job.
 - **When the clocks go back, one hour comes twice.** Spring and Kubernetes run a job from that hour twice, so Jobplane expects two runs. For a script, one is enough, because Linux `cron` runs it only once. The same goes for kinds of jobs that the server doesn't know. The price: once a year, a missing run of such a job is noticed up to an hour later.
-- **Quartz can report a miss itself.** When it does (Quartz calls it a *misfire*), the alert opens at once, without waiting for the grace.
+- **Quartz may make up for a run** that it couldn't start in time (it calls that a *misfire*). If the run starts within the grace, there's no alert. If Quartz drops it, there's one, as for any other job.
 - **An outage of Jobplane doesn't set off a burst of alerts.** Checks first wait 90 seconds for late reports, then look only at the latest expected run.
 
 The exact algorithm is in [LLD §10.5](low-level-design.md#105-missed-runs).

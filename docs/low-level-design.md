@@ -755,13 +755,13 @@ In the same environment, the same `instanceId` returns the same `agentId`. A sch
 - **How long it lasts:** a registration runs out when the instance hasn't polled for 90 s. It then has to register again, which replaces what both sides know ([§10.12](#1012-registering-again-outages-and-restores)).
 - **`openRuns`:** the IDs of runs this instance has started but not yet reported as finished, so the server knows which runs are still going. It's empty at startup. An instance with `runsElsewhere` leaves it out.
 - **`runsElsewhere`:** `true` if the runs don't happen inside this instance, so they go on when it stops. The Kubernetes agent says so, because its runs are pods. If the field is missing, it counts as `false`. It decides whether a run is lost when the instance goes silent, and which group of instances this one belongs to ([§10.7](#107-agent-liveness-and-silent-services)). The jobs of such an instance get `reported_by = WATCHER`, and those of any other `APP`.
-- **When the job list changes** while the instance is running, for example because a CronJob or a Quartz job was added, rescheduled or deleted, the connector notices within about a minute and registers again with the new list ([§11.1](#111-connector-core)). A job that was deleted while it was running stays in the list until that run has ended. Schedule changes made through Jobplane don't count, because the list always holds the app's own schedule.
+- **When the job list changes** while the instance is running, for example because a CronJob or a Quartz job was added, rescheduled or deleted, the connector notices within about a minute and registers again with the new list ([§11.1](#111-connector-core)). A job that was deleted while it was running stays in the list until that run has ended. If a source can't say which jobs it has, for example because the app's database is away, the old list stays. Schedule changes made through Jobplane don't count, because the list always holds the app's own schedule.
 - **`desiredState`:** only the jobs that someone has changed in Jobplane. The connector never touches the others, so a CronJob that a team suspended itself stays suspended. `stateSeq` is the highest number in the list, or 0.
 - **`untrackedReason`:** set when the connector knows a job but can't see its runs, with the reason ([§11.2](#112-spring-boot-starter)). Such a job has no capabilities and is never reported as missed ([§10.5](#105-missed-runs)).
 
 Instance attributes use OpenTelemetry resource attribute names, so the UI can show "billing-api · billing-api-7f9c-x2k4p on node-3" and build links to the same pod's traces and logs. At most 32 attributes, values up to 256 characters, all as strings. `host.name` is required; the rest are optional.
 
-`TARGETED_TRIGGER` means "run now" can be pinned to this instance and is guaranteed to run here. The Spring starter offers it. Clustered Quartz doesn't (any node may pick up the triggered job), and neither does the Kubernetes agent (Kubernetes picks the pod).
+`TARGETED_TRIGGER` means "run now" can be pinned to this instance and is guaranteed to run here. The Spring starter offers it, for Quartz jobs only if they're kept in memory. If instances share a database, any of them may pick up the triggered job. The Kubernetes agent doesn't offer it either (Kubernetes picks the pod).
 
 ### 6.2 Event batches
 
@@ -801,9 +801,9 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 
 | Event | Required fields | Notes |
 |---|---|---|
-| `RUN_STARTED` | `runId`, `jobKey`, `startedAt`, `trigger.type` | `trigger.commandId` for manual runs. `scheduledFor` says when a run of a cron job was due. Without it, a double run of that job isn't noticed ([§10.3](#103-double-runs)) |
+| `RUN_STARTED` | `runId`, `jobKey`, `startedAt`, `trigger.type` | `trigger.commandId` for a manual run that someone asked for in Jobplane. Without it, the app started the run itself. `scheduledFor` says when a run of a cron job was due. Without it, a double run of that job isn't noticed ([§10.3](#103-double-runs)) |
 | `RUN_FINISHED` | `runId`, `jobKey`, `startedAt`, `finishedAt`, `durationMs`, `status` (`SUCCEEDED`, `FAILED` or `INTERRUPTED`) | `durationMs` comes from a monotonic clock. `endReason` for anything but success: `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT`, `SHUTDOWN`, `CANCELLED`. `executor` (OpenTelemetry attributes) when the run executed somewhere other than the agent, such as a CronJob's pod |
-| `RUN_SKIPPED` | `jobKey`, `occurredAt`, `reason` (`PAUSED`, `OVERLAP`, `MISFIRED`) | `MISFIRED` counts as a missed run, not activity |
+| `RUN_SKIPPED` | `jobKey`, `occurredAt`, `reason` (`PAUSED`, `OVERLAP`, `MISFIRED`) | `MISFIRED`: the scheduler has dropped the run, because it was too late for it. That isn't activity, so the run is missing |
 | `JOB_STATE` | `jobKey`, `appliedSeq` | Sent on change and every 10 minutes. `paused` and `schedule` say what's really in force. `schedule` is `null` unless it's another one than the job's own |
 | `SERVICE_TOPOLOGY` | `service`, `maxReplicas` | Kubernetes agent only |
 
@@ -877,7 +877,7 @@ Base path `/api/v1`. JSON, camelCase, UPPER_SNAKE enums. The contract is `contra
 { "data": [ … ], "page": { "number": 0, "size": 50, "totalElements": 812, "totalPages": 17 } }
 ```
 
-**When two people change the same thing:** a pause, a new schedule or the state of an alert is a decision about what someone has just seen. So `PUT /jobs/{id}/desired-state` and `PATCH /alerts/{id}` require `If-Match`, with the `ETag` that came with it: missing gives `428`, stale gives `412`. The `ETag` of a desired state is its number (`desired_state_seq`), and that of an alert is its status. Neither changes just because the job has reported something. Otherwise, nobody could acknowledge the alert of a job that fails every few seconds.
+**When two people change the same thing:** a pause, a new schedule or the state of an alert is a decision about what someone has just seen. So `PATCH /jobs/{id}/desired-state` and `PATCH /alerts/{id}` require `If-Match`, with the `ETag` that came with it: missing gives `428`, stale gives `412`. They change only what the request names. Otherwise, a script that pauses a job would take back a schedule that someone has changed. The `ETag` of a desired state is its number (`desired_state_seq`), and that of an alert is its status. Neither changes just because the job has reported something. Otherwise, nobody could acknowledge the alert of a job that fails every few seconds.
 
 So this `ETag` stands only for that decision, and the rest of the answer can change without it. That's why the server never answers `304` because of it. Spring would do that by itself if the `ETag` were set through `ResponseEntity`, so the controller sets the header on the response instead.
 
@@ -909,7 +909,7 @@ Its request class is a class with setters and `Optional` fields, not a record. I
 | `GET /runs/{id}` | `VIEW` | | `RunDetailResponse` | |
 | `GET /runs/{id}/log` | `VIEW`, in production `OPERATE` | | `RunLogResponse` | |
 | `GET /jobs/{id}/desired-state` | `VIEW` | | `DesiredStateResponse` (with convergence) | |
-| `PUT /jobs/{id}/desired-state` | `OPERATE` | `DesiredStateRequest`, `If-Match` | `DesiredStateResponse` | `409 CAPABILITY_NOT_SUPPORTED`, `412`, `422 INVALID_SCHEDULE`, `428` |
+| `PATCH /jobs/{id}/desired-state` | `OPERATE` | `DesiredStateRequest`, `If-Match` | `DesiredStateResponse` | `409 CAPABILITY_NOT_SUPPORTED`, `412`, `422 INVALID_SCHEDULE`, `428` |
 | `POST /jobs/{id}/commands` | `OPERATE` | `CommandRequest`, `Idempotency-Key` | `202 CommandResponse` (`200` on replay) | `409 CAPABILITY_NOT_SUPPORTED`, `409 NO_LIVE_AGENT`, `409 INSTANCE_NOT_AVAILABLE`, `409 RUN_IN_PROGRESS`, `422 IDEMPOTENCY_KEY_REUSED` |
 | `GET /commands/{id}` | `VIEW` | | `CommandResponse` | |
 
@@ -973,7 +973,13 @@ public record JobSummaryResponse(UUID id, String environment, String service, St
 public record LastRun(UUID runId, RunStatus status, @Nullable EndReason endReason, Instant startedAt,
         @Nullable Instant finishedAt) { }
 
-public record DesiredStateRequest(@NotNull Boolean paused, @Size(max = 128) @Nullable String scheduleOverride) { }
+/** Changes only what's sent. {@code null} as the schedule brings back the app's own. */
+@Getter
+@Setter
+public class DesiredStateRequest {
+    private Optional<@NotNull Boolean> paused;
+    private Optional<@Size(max = 128) String> scheduleOverride;
+}
 
 public record DesiredStateResponse(UUID jobId, boolean paused, @Nullable String scheduleOverride, long seq,
         Convergence convergence) {
@@ -1103,7 +1109,7 @@ stateDiagram-v2
 | `FAILED` | The job itself failed, or was killed by the platform | `EXCEPTION`, `EXIT_CODE`, `OOM_KILLED`, `EVICTED`, `DEADLINE_EXCEEDED`, `BACKOFF_LIMIT` |
 | `INTERRUPTED` | Stopped from outside while healthy: the instance shut down, or someone cancelled the run | `SHUTDOWN`, `CANCELLED` |
 | `LOST` | No outcome known: the instance stopped reporting mid-run (crash, out-of-memory kill, network loss), the report of the run's end was lost, or a check-in never finished | `INSTANCE_SILENT`, `NO_REPORT` |
-| `SKIPPED` | Never started: the job was paused (`PAUSED`), its previous run was still going (`OVERLAP`), or the scheduler missed its time (`MISFIRED`, which also raises `MISSED_RUN`). So far, skips are only counted, and none gets a row of its own ([§17](#17-open-items-for-the-specs)) | |
+| `SKIPPED` | Never started: the job was paused (`PAUSED`), its previous run was still going (`OVERLAP`), or the scheduler dropped it because it was too late (`MISFIRED`). A run of the last kind is also noticed as a missed one ([§10.5](#105-missed-runs)). So far, skips are only counted, and none gets a row of its own ([§17](#17-open-items-for-the-specs)) | |
 
 A `RUN_FINISHED` that arrives before its `RUN_STARTED` creates the terminal row directly. A late `RUN_STARTED` never overwrites a terminal status. A late report on a `LOST` run replaces `LOST` with the real outcome. `FAILED_RUN` counts `FAILED` and `LOST` runs as failures; `INTERRUPTED` runs don't count, so deploys and cancels don't raise alerts.
 
@@ -1114,7 +1120,7 @@ stateDiagram-v2
     [*] --> PENDING: requested
     PENDING --> CLAIMED: an agent's poll claims it
     PENDING --> EXPIRED: not claimed within 10 minutes
-    CLAIMED --> SUCCEEDED: result ok
+    CLAIMED --> SUCCEEDED: result ok, or its run arrives
     CLAIMED --> FAILED: result error
     CLAIMED --> REJECTED: agent cannot apply it
     CLAIMED --> UNKNOWN: lease ends without a result
@@ -1178,7 +1184,7 @@ stateDiagram-v2
     [*] --> ACTIVE: registered, or first check-in
     ACTIVE --> STALE: no instance has it any more
     STALE --> ACTIVE: reported again
-    ACTIVE --> REMOVED: an operator removes it
+    ACTIVE --> REMOVED: an operator removes it, or its app deletes it
     STALE --> REMOVED: an operator removes it
     REMOVED --> ACTIVE: reported again
 ```
@@ -1187,9 +1193,14 @@ stateDiagram-v2
 |---|---|---|
 | `ACTIVE` | An instance has it, or a script checks in for it | Yes |
 | `STALE` | No instance heard from in the last 24 hours has it. A check-in job never becomes stale, because it doesn't belong to an instance | Yes |
-| `REMOVED` | An operator said that it's gone for good (`DELETE /api/v1/jobs/{id}`) | No |
+| `REMOVED` | An operator said that it's gone for good (`DELETE /api/v1/jobs/{id}`), or its app has deleted it | No |
 
 **Why a stale job is still checked.** Jobplane can't know whether a job disappeared on purpose. If a release drops a monthly job by accident, nothing runs at the end of the month, and that's exactly what `MISSED_RUN` is for. The alert says that no instance has the job any more, so whoever gets it can fix the release or remove the job. The price is one alert for a job that was dropped or renamed on purpose, unless someone removes it before it's due again.
+
+**If the app itself deletes a job,** it becomes `REMOVED` without an operator. That's the case when a live instance registers again without a job that it had before, and no other live instance has this job. Some apps create and delete jobs while they're running, for example for a weekly report that someone has ordered, and nobody wants an alert about each of them. Two cases are different, and such a job is still checked:
+
+- **A new release without the job:** its instances never had the job, so nobody can tell whether it was dropped on purpose.
+- **An instance with `runsElsewhere`:** a wrong change in Git can delete a CronJob too.
 
 **Removing a job:**
 
@@ -1274,8 +1285,7 @@ handle(principal, request):
                 if isKnownJob: detection.onRunFinished(signal)      -- failure, overrun recovery
             RUN_SKIPPED:
                 acc.addSkip(job, minute(occurredAt))
-                if reason != MISFIRED: update last_scheduled_activity_at
-                else: detection.onMisfire(signal)                   -- raises MISSED_RUN immediately
+                if reason != MISFIRED: update last_scheduled_activity_at        -- a dropped run stays missing (§10.5)
             JOB_STATE:
                 upsert agent_job_state actual values and applied_state_seq; set reported_next_fire_at
                 if paused or schedule has changed since this instance's last report: start the checks anew   -- §10.5
@@ -1545,7 +1555,7 @@ The loop repeats while full batches come back, for at most 2 s per tick. Replica
 First, for every job:
 
 ```text
-if the job is paused (desired, or actual on every live instance and there is at least one)
+if the job is paused (desired, or actual on every live instance and there is at least one; in a Quartz cluster, one is enough)
    or a live instance has it but can't see its runs (untracked_reason):
     lastExpectedCheckedAt = now                  -- nothing that was due until now counts as missed
     next_check_at = now + 1 min
@@ -1771,7 +1781,7 @@ A sweep every 15 s, which leaves out commands that are being claimed or answered
 - **Unclaimed:** `PENDING` commands past `expires_at` become `EXPIRED`.
 - **Target gone:** `PENDING` commands whose `target_agent_id` is no longer `ACTIVE` become `EXPIRED` with "target instance unavailable".
 - **Lost lease:** `CLAIMED` commands past `lease_expires_at` become `UNKNOWN`. They are never re-queued.
-- **Late evidence:** ingest moves `UNKNOWN` to `SUCCEEDED` when a run with the matching `command_id` arrives.
+- **Evidence from a run:** when a run with the matching `command_id` arrives, ingest moves the command to `SUCCEEDED`, from `UNKNOWN` as well as from `CLAIMED`. In a Quartz cluster, it can come from another instance than the one that claimed the command.
 
 ### 10.10 Duration histogram and learned p95
 
@@ -1814,7 +1824,7 @@ The server decides from `agent.last_seen_at` and `agent.deregistered_at`, not fr
 **Registering again replaces what both sides know:**
 
 - **Settings:** the connector replaces every pause and schedule override it had received with the ones in the response, even when their numbers are lower. A pause that the restored database doesn't know ends, and new changes arrive normally. It does this in one step, so a job that stays paused never runs in between. Jobs that Jobplane never changed aren't touched.
-- **Changes stored outside the connector:** a pause on a CronJob is stored in the cluster, and Quartz with a database job store keeps one in its own tables. A connector that restarted during the outage has to recognise its own changes there. The Kubernetes agent does, by its annotations ([§11.3](#113-kubernetes-agent)). For Quartz this is still open ([§17](#17-open-items-for-the-specs)).
+- **Changes stored outside the connector:** a pause or a schedule of a CronJob is stored in the cluster, and the schedule of a Quartz job in the app's database, if the app keeps its jobs there. A connector that restarted during the outage has to recognise its own changes there. The Kubernetes agent does so by its annotations ([§11.3](#113-kubernetes-agent)), and the starter by what it has written into the trigger ([§11.2](#112-spring-boot-starter)).
 - **Jobs:** the list in the registration replaces the old one. A job that's no longer in it loses its link to this instance (its `agent_job_state` row). A listed job that was `STALE` or `REMOVED` becomes `ACTIVE` again ([§9.6](#96-job)), and so does the instance itself.
 - **Runs in progress:** an in-flight run of this instance that isn't in `openRuns` ends as `LOST` (`NO_REPORT`). The others stay in flight, so an outage of Jobplane doesn't turn running jobs into lost ones.
 - **Kubernetes runs:** the Kubernetes agent sends no `openRuns`, so none of its runs end here. It reports the Jobs it can see again, as it does after a restart ([§11.3](#113-kubernetes-agent)).
@@ -1838,7 +1848,7 @@ Everything people change leaves an entry in `audit_event`. The module that makes
 | `CommandCompleted` | `control` | The instance that answered, or the system for `EXPIRED` and `UNKNOWN` | The outcome, and the run it started |
 | `AlertAcknowledged`, `AlertResolved` | `alerting` | The person. An alert that clears by itself isn't recorded | The alert's type and job |
 | `ConfigurationChanged` | `catalog`, `notification`, `access` | The person | What was created, changed or deleted (an environment, job settings, a channel, a route or a role), with every changed field before and after |
-| `JobRemoved` | `catalog` | The person | The job's key |
+| `JobRemoved` | `catalog` | The person, or the instance whose app deleted the job | The job's key |
 | `AgentTokenCreated`, `AgentTokenRevoked` | `access` | The person | The token's name, environment and scopes, never the token |
 | `SignInsEnded` | `access` | The person | Whose sign-ins were ended |
 | `AgentRegistered`, `JobDiscovered` | `catalog` | The instance, or the token when a check-in created the job | The instance's attributes and connector version, or the job's key. A live instance that only sends a changed job list isn't recorded again |
@@ -2038,6 +2048,7 @@ Two settings matter here:
 - **Events the server turns down:** a `202` can list single events in `rejected`, for example because the host's clock is wrong ([§6](#6-connector-protocol-contract)). Sending them again can't help either. They count as dropped too (`turned_down`), and the connector logs a warning with the server's reason, at most once a minute. If one of them was the end of a run, it registers again, just as after a dropped batch.
 
 - **Jobs the server leaves out:** if the answer to a registration says `INVALID_JOB` for a job, the connector logs the reason once and doesn't report the runs of this job. Otherwise each of them would be turned down as `UNKNOWN_JOB`, and lead to one useless registration after the other.
+- **Jobs that aren't registered yet:** if an app adds a job that starts at once, its first run can be over before the next registration. So before the connector sends an event of a job that isn't in its latest list, it registers again. Otherwise the server would turn down the event as `UNKNOWN_JOB`.
 - **Logs never hold up a report.** If the upload of a log fails, whatever the answer, it's tried once more after the next batch. Then the log is dropped.
 
 Host-app safety rules: no blocking on job threads, bounded memory, two daemon threads (plus the run-now thread, created only when the first run-now command arrives), no exceptions thrown into job code, and fail-open when the server is unreachable.
@@ -2089,6 +2100,23 @@ Host-app safety rules: no blocking on job threads, bounded memory, two daemon th
 Tasks that an app schedules in code, without `@Scheduled`, aren't found at all.
 
 **How sure this is:** a prototype ran about 30 kinds of jobs on Spring Framework 5.3, 6.2 and 7.0, with and without the connector's part, and the app behaved the same each time. For 7.1, only the source code was compared. A spike still has to confirm it with the real ShedLock, Spring Cloud Sleuth and OpenTelemetry Java agent ([§17](#17-open-items-for-the-specs)).
+
+**Quartz jobs need no proxy,** because Quartz tells a listener about every run. So the connector can see into closed classes here. What else is different:
+
+- **Which schedulers:** every Quartz scheduler that's a Spring bean, from the moment it's started. An instance that never starts its scheduler runs no jobs, so it registers none. A scheduler that someone puts on standby later keeps its jobs in the list. Otherwise it would look as if the app had deleted them all.
+- **Which jobs:** those with a trigger that repeats. Jobs that run only once are left out together with their runs, because an app can create thousands of them, for example one for each email. If there are more than 2,000 jobs, the first 2,000 by key are registered, and the log says how many are missing.
+- **Which schedule:** the job has one if it has a single `CronTrigger` or a single endless `SimpleTrigger`. With several triggers, a calendar, an end date or another kind of trigger, it's registered without a schedule ([§17](#17-open-items-for-the-specs)).
+- **Which key:** if the app gives a job no name, Quartz makes one up at every start, from a fixed part for the group and a random UUID. The connector recognises such a name, and uses the job's class in its place. `@JobplaneJob` goes on the class too, and then holds for all of its jobs. Jobs that end up with the same key count as one without a schedule.
+- **Changes while the app is running:** Quartz reports those on this instance at once (`SchedulerListener`), and the connector registers again within seconds. What another instance has changed in a shared database, it finds in its check every minute. New and deleted jobs show in a single query. For changed schedules, one check reads 300 triggers at most, with three small queries each, to spare the app's database. So with 2,000 jobs, a change by an instance that doesn't run Quartz itself can take 7 minutes to show.
+- **Pausing:** the listener stops only the runs of the repeating triggers. What the app starts itself goes on. If the app has paused a job with Quartz, `JOB_STATE` says so, and the connector leaves it like that. A trigger in the state `ERROR` isn't paused: Quartz has given up on it, for example because it couldn't create the job. So its next run is noticed as missing.
+- **Run now:** the one-time trigger is in the group `jobplane` and has the command's ID as its name, so it can't be stored twice. The job gets its own data and nothing from us. It runs on one of Quartz's threads, so it isn't the one manual run that an instance does at a time. If Quartz hasn't started it after 45 s, because no thread is free or the job is still running, the connector deletes the trigger and rejects the command. If an instance starts it even later, the listener stops it. Why 45 s: in a cluster, a free instance can take up to 30 s to look for new triggers.
+- **Another schedule:** the `CronTrigger` is replaced by one with the new expression, the same time zone and the same rule for late runs, which begins now. If it kept its old beginning, Quartz would find a time in the past and start the job at once. Two texts in the trigger's own data hold the app's schedule and the one from Jobplane. That's how the connector recognises its change after a restart, still registers the app's schedule, and can bring it back. It makes each change once, and again after the app was restarted. If the app has set yet another schedule in the meantime, that one stays, and `JOB_STATE` reports it.
+- **Late runs:** when Quartz couldn't start a run in time, the job's own settings decide whether it makes up for it. The connector asks a copy of the trigger. If the next run is now, Quartz makes up for it, and nothing was skipped. A nightly run that starts at 02:03 then has 02:00 as its due time. So it isn't missing, and a double run is still noticed.
+- **Attempts and repeats:** if a job tells Quartz to run it again at once (`refireImmediately`), that's still the same run. A run that a cluster repeats after a crash is a run of its own, with the trigger type `RETRY`.
+- **Errors:** Quartz wraps the exception of a job into one of its own. The run gets the first one that comes neither from Quartz nor from Spring's classes for Quartz. The listener catches all of its own errors, because Quartz doesn't run a job whose listener fails.
+- **Traces:** with the OpenTelemetry Java agent, the trace begins only after our listener was called. So the trace ID is read again when the run ends.
+
+What this says about Quartz comes from the source of 2.3.2 and 2.5.2. Nobody has tried it out yet, so the tests with Quartz come first when this is built.
 
 ### 11.3 Kubernetes agent
 
@@ -2537,7 +2565,7 @@ The chart sets these from its values, and gives the agent only the rights that t
 | Property-based | Calculator invariants (nothing is due between `lastExpectedBetween(a, b)` and `b`, and `nextExpectedAfter(t) > t`), histogram merge associativity, sampling always picks the first failures of a window and never more than its limits. Copies that take turns with a lock never raise `DUPLICATE_RUN`, and copies without one always do, whatever their offsets, delays, deploys, clocks, runs by hand and late reports ([§10.3](#103-double-runs)) | JUnit's `@ParameterizedTest` with a few thousand random inputs. The seed is fixed, so every run gets the same inputs, and a failure can be repeated |
 | Characterization | Two years of due times in four time zones: `America/New_York`, `Europe/London`, `Australia/Lord_Howe` (its clocks change by 30 minutes) and `Asia/Kathmandu` (+05:45). The search for the last due time has to agree with going from one time to the next. `UnixCronTimes` has to agree with a check of every single minute, and with Kubernetes' own library, except on Lord Howe Island ([ADR-015](adr/ADR-015-each-schedulers-own-code-for-due-times.md)). A simulated job that runs on time never raises a `MISSED_RUN`, and one that leaves out a run raises exactly one. The same goes for a script that runs twice, only the first time or only the second time in the hour that comes twice | The real classes of Spring and Quartz. The times of Kubernetes are generated once with robfig/cron, the library in its CronJob controller, and committed |
 | Integration | Repositories (upserts, `SKIP LOCKED` claims and desired-state changes with two concurrent transactions, two event batches that name the same jobs in opposite order, an event batch and a registration for the same jobs at the same moment, a provoked deadlock that the retry gets past, a webhook whose name leads to an internal address only on the second lookup, partition routing, retention deletes including an alert with delivery records), controllers with security, an audit entry from every endpoint that changes something ([§10.13](#1013-audit-trail)), every endpoint of `/api/v1` called by five callers with different roles, a server that doesn't start because one has no permission check ([§12.3](#123-authorization)), a `PATCH` that leaves a field out and one that sends `null` ([§7](#7-management-api-contract)), long-poll wake-up across two server contexts sharing one database, 50 polls that wait at the same time without holding a database connection, `SHOW` for the three PostgreSQL timeouts in [§10.15](#1015-database-time-limits), and a new server whose `/actuator/prometheus` lists every counter at 0 ([§14](#14-observability)) | Spring Boot tests against a real local PostgreSQL database `jobplane_test`. Flyway migrates once per run; a JUnit extension truncates tables between tests. No Testcontainers, no H2 |
-| Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, a run's end that the server turns down (counted, and the connector registers again), an app without Micrometer, the trace ID from the MDC and from OpenTelemetry, ShedLock guard and lock settings reported, clustered Quartz reported as a guard, but not `@DisallowConcurrentExecution` with Quartz's in-memory store, a run that Quartz repeats after a crash is sent without its due time, a copy that loses the ShedLock lock reports nothing (both ShedLock modes), run now on an `@Async` job, an `http://` address that's refused, and a server whose certificate is trusted only with `ca-file`. Each kind of job in [§11.2](#112-spring-boot-starter) also runs in an app without the starter, and both apps have to behave the same: they start, the job does its work, and nothing runs after the shutdown | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
+| Connector | Starter inside a Spring Boot test app against a fake server (JDK `HttpServer`): discovery, events, pause gate, manual trigger, server outage (jobs unaffected, buffer bounded), a batch that is kept on `503` but dropped after ten answers of `500` so the next one gets through, a run's end that the server turns down (counted, and the connector registers again), an app without Micrometer, the trace ID from the MDC and from OpenTelemetry, ShedLock guard and lock settings reported, clustered Quartz reported as a guard, but not `@DisallowConcurrentExecution` with Quartz's in-memory store, a run that Quartz repeats after a crash is sent without its due time, each point about Quartz in [§11.2](#112-spring-boot-starter) with Quartz 2.3 and 2.5, in memory and in a cluster, a copy that loses the ShedLock lock reports nothing (both ShedLock modes), run now on an `@Async` job, an `http://` address that's refused, and a server whose certificate is trusted only with `ca-file`. Each kind of job in [§11.2](#112-spring-boot-starter) also runs in an app without the starter, and both apps have to behave the same: they start, the job does its work, and nothing runs after the shutdown | Awaitility for asynchronous assertions, never sleeps. CI matrix: Spring Boot 2.7 on Java 11 and 17; Spring Boot 3.5, 4.0 and 4.2 on Java 17, 21 and 25; `jobplane-connector-core` alone on Java 11 and 25 |
 | Kubernetes agent | Informers, mapping, suspend, trigger, `AlreadyExists`, read-only mode, no `TRIGGER` outside the run-now namespaces, a CronJob deleted while the agent runs, a schedule that someone else changes while an override is active | fabric8 `KubernetesMockServer` (CRUD mode). Nightly CI end-to-end on kind, which also tests the admission policy, because the mock server ignores it |
 | End-to-end flows | Each flow below, happy path and primary failure path | Server + local PostgreSQL + demo Spring app + fake webhook receiver |
 | UI | Login, job list, pause, run now. Nothing on any screen is blocked by the content security policy ([§12.1](#121-filter-chains)), so a new version of a library can't break a chart unnoticed | Playwright against the Compose stack in CI, in Chromium, Firefox and WebKit (Safari's engine). It always brings their newest versions, so the oldest ones that the UI supports aren't tested |
@@ -2561,6 +2589,9 @@ End-to-end business flows:
 | Pause across two instances | Both skip, resume works | Job without `PAUSE`: 409 |
 | The checks start anew | A CronJob is resumed after five days, a weekly job becomes a monthly one, and an app plans its first run for 10 minutes after the start: no alert for runs that weren't due any more, or not yet | The next run that's really missing raises `MISSED_RUN` |
 | A job the connector can't see into | The app starts, and the job in a `final` class runs as it does without Jobplane. Its page says why its runs can't be seen | It doesn't run: no `MISSED_RUN`, because nobody can tell. Once the class is open, the next missing run raises one |
+| Quartz job | It's found with its schedule, also if the app adds it while running. Its runs, their due times and the log of a failed one are there. Resumed after a missed due time, it runs at its next regular time | All threads are busy at the due time: Quartz makes up for the run, and it counts as the one that was due. If the job drops late runs: `RUN_SKIPPED`, and `MISSED_RUN` after the grace |
+| Another schedule | On two clustered Quartz instances, one change counts for both, survives a restart of both, and can be taken back. The job doesn't start because of it | 30 February or `0 0 25 * * ?`: `422 INVALID_SCHEDULE`. A `@Scheduled` job: `409 CAPABILITY_NOT_SUPPORTED`. The app's code sets another schedule as well: shown as not in force |
+| A job that its app deletes | It's out of the list within 2 minutes, its runs stay, and there's no alert when it would have been due | Another instance still has it: it stays. The app's database is away: no job disappears. A new release doesn't have it: it's still checked |
 | Run now | Exactly one run on one of two instances | Agent dies after claim: command becomes `UNKNOWN` |
 | Run now on a chosen instance | The run executes on the chosen pod and its run row names that instance | Chosen pod silent: `409 INSTANCE_NOT_AVAILABLE`; clustered Quartz: `TARGETED_TRIGGER` not offered |
 | Instance crashes mid-run | Pod killed mid-run: the run becomes `LOST` (`INSTANCE_SILENT`) within about 90 s, counts toward `FAILED_RUN`, and shows on that instance | Network blip shorter than 90 s: the run stays `RUNNING` and finishes normally |
