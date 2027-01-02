@@ -877,7 +877,7 @@ Base path `/api/v1`. JSON, camelCase, UPPER_SNAKE enums. The contract is `contra
 { "data": [ … ], "page": { "number": 0, "size": 50, "totalElements": 812, "totalPages": 17 } }
 ```
 
-**When two people change the same thing:** a pause, a new schedule or the state of an alert is a decision about what someone has just seen. So `PUT /jobs/{id}/desired-state` and `PATCH /alerts/{id}` require `If-Match`, with the `ETag` that came with it: missing gives `428`, stale gives `412`. The `ETag` of a desired state is its number (`desired_state_seq`), and that of an alert is its status. Neither changes just because the job has reported something. Otherwise, nobody could acknowledge the alert of a job that fails every few seconds.
+**When two people change the same thing:** a pause, a new schedule or the state of an alert is a decision about what someone has just seen. So `PATCH /jobs/{id}/desired-state` and `PATCH /alerts/{id}` require `If-Match`, with the `ETag` that came with it: missing gives `428`, stale gives `412`. They change only what the request names. Otherwise, a script that pauses a job would take back a schedule that someone has changed. The `ETag` of a desired state is its number (`desired_state_seq`), and that of an alert is its status. Neither changes just because the job has reported something. Otherwise, nobody could acknowledge the alert of a job that fails every few seconds.
 
 So this `ETag` stands only for that decision, and the rest of the answer can change without it. That's why the server never answers `304` because of it. Spring would do that by itself if the `ETag` were set through `ResponseEntity`, so the controller sets the header on the response instead.
 
@@ -909,7 +909,7 @@ Its request class is a class with setters and `Optional` fields, not a record. I
 | `GET /runs/{id}` | `VIEW` | | `RunDetailResponse` | |
 | `GET /runs/{id}/log` | `VIEW`, in production `OPERATE` | | `RunLogResponse` | |
 | `GET /jobs/{id}/desired-state` | `VIEW` | | `DesiredStateResponse` (with convergence) | |
-| `PUT /jobs/{id}/desired-state` | `OPERATE` | `DesiredStateRequest`, `If-Match` | `DesiredStateResponse` | `409 CAPABILITY_NOT_SUPPORTED`, `412`, `422 INVALID_SCHEDULE`, `428` |
+| `PATCH /jobs/{id}/desired-state` | `OPERATE` | `DesiredStateRequest`, `If-Match` | `DesiredStateResponse` | `409 CAPABILITY_NOT_SUPPORTED`, `412`, `422 INVALID_SCHEDULE`, `428` |
 | `POST /jobs/{id}/commands` | `OPERATE` | `CommandRequest`, `Idempotency-Key` | `202 CommandResponse` (`200` on replay) | `409 CAPABILITY_NOT_SUPPORTED`, `409 NO_LIVE_AGENT`, `409 INSTANCE_NOT_AVAILABLE`, `409 RUN_IN_PROGRESS`, `422 IDEMPOTENCY_KEY_REUSED` |
 | `GET /commands/{id}` | `VIEW` | | `CommandResponse` | |
 
@@ -973,7 +973,13 @@ public record JobSummaryResponse(UUID id, String environment, String service, St
 public record LastRun(UUID runId, RunStatus status, @Nullable EndReason endReason, Instant startedAt,
         @Nullable Instant finishedAt) { }
 
-public record DesiredStateRequest(@NotNull Boolean paused, @Size(max = 128) @Nullable String scheduleOverride) { }
+/** Changes only what's sent. {@code null} as the schedule brings back the app's own. */
+@Getter
+@Setter
+public class DesiredStateRequest {
+    private Optional<@NotNull Boolean> paused;
+    private Optional<@Size(max = 128) String> scheduleOverride;
+}
 
 public record DesiredStateResponse(UUID jobId, boolean paused, @Nullable String scheduleOverride, long seq,
         Convergence convergence) {

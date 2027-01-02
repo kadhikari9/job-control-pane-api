@@ -173,7 +173,7 @@ The last column names the role that's needed in the environment concerned. An `O
 | `/environments` | `GET` list, `POST` create, `PATCH` display name and whether it's production, `DELETE` one that nothing has ever belonged to | View: `VIEWER`; change: `ADMIN` for all environments |
 | `/services` | `GET` list with health roll-up | `VIEWER` |
 | `/jobs`, `/jobs/{id}` | `GET` list with filters, `GET` detail, `PATCH` settings (owner, grace, max duration, concurrency, work key, mute), `DELETE` to remove a job that's gone for good | View: `VIEWER`; settings and removal: `OPERATOR` |
-| `/jobs/{id}/desired-state` | `GET` with per-instance convergence, `PUT` pause or schedule override (requires `If-Match`) | View: `VIEWER`; change: `OPERATOR` |
+| `/jobs/{id}/desired-state` | `GET` with per-instance convergence, `PATCH` pause or schedule override (requires `If-Match`) | View: `VIEWER`; change: `OPERATOR` |
 | `/jobs/{id}/commands` | `POST` run now (optionally on a chosen instance) or cancel (requires `Idempotency-Key`) | `OPERATOR` |
 | `/jobs/{id}/instances` | `GET` every instance reporting the job: what it's running now, its last run and outcome, its counts, and gone instances from the last 7 days | `VIEWER` |
 | `/commands/{id}` | `GET` status | `VIEWER` |
@@ -278,7 +278,7 @@ sequenceDiagram
     participant P2 as app pod B
     P1->>S1: long-poll waiting
     P2->>S2: long-poll waiting
-    Note over S1: Operator pauses the job:<br/>PUT /api/v1/jobs/{id}/<br/>desired-state, paused=true<br/>(If-Match)
+    Note over S1: Operator pauses the job:<br/>PATCH /api/v1/jobs/{id}/<br/>desired-state, paused=true<br/>(If-Match)
     S1->>DB: update desired state,<br/>seq = next value,<br/>audit, pg_notify
     DB-->>S1: NOTIFY
     DB-->>S2: NOTIFY

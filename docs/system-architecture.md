@@ -1815,7 +1815,7 @@ sequenceDiagram
 | Start signing in | `GET /oauth2/authorization/jobplane` redirects to the identity provider (authorization code flow) |
 | Come back with the code | `GET /login/oauth2/code/jobplane`. The server exchanges the code for tokens and stores the session (Spring Session JDBC) |
 | Cookies set | Session cookie `__Host-JOBPLANE_SESSION` (HttpOnly, Secure, SameSite=Lax) and CSRF cookie `__Host-XSRF-TOKEN`. On `http://localhost`, they have plain names and no `Secure` ([LLD §12.1](low-level-design.md#121-filter-chains)) |
-| Make a change | `PUT /api/v1/jobs/{id}/desired-state` with the session cookie, the CSRF header and `If-Match` |
+| Make a change | `PATCH /api/v1/jobs/{id}/desired-state` with the session cookie, the CSRF header and `If-Match` |
 | Role check | The user's email address and groups give their roles in this job's environment, cached for 60 s |
 | Sign out | `POST /logout` with the CSRF header. The answer names the address where the browser signs out at the identity provider too |
 
@@ -1867,7 +1867,7 @@ Read each row left to right.
 
 | Step | Setting (desired state) | Command |
 |---|---|---|
-| Request | `PUT /jobs/{id}/desired-state` with `If-Match`, the sequence number the change is based on | `POST /jobs/{id}/commands` with an `Idempotency-Key` |
+| Request | `PATCH /jobs/{id}/desired-state` with `If-Match`, the sequence number the change is based on | `POST /jobs/{id}/commands` with an `Idempotency-Key` |
 | Save | The job's desired columns, with the next sequence number | A `PENDING` command, unless a run-once job is already running (`409 RUN_IN_PROGRESS`) |
 | Wake up | `pg_notify`, so every server replica answers its waiting long-polls | The same |
 | Pick up | Every instance gets the changes after the last number it saw, again and again until it has them (level-based) | One instance claims it (`SKIP LOCKED`) and has 60 s to report back (a *lease*) |
