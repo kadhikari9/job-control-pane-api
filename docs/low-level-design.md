@@ -897,7 +897,7 @@ Its request class is a class with setters and `Optional` fields, not a record. I
 | `DELETE /jobs/{id}` | `OPERATE` | None. Says that the job is gone for good; its history stays ([§9.6](#96-job)) | `204` (also when already removed) | `409 JOB_IN_USE` |
 | `GET /jobs/{id}/instances` | `VIEW` | `includeGone` (default `true`: gone instances from the last 7 days) | `List<JobInstanceResponse>` | |
 | `GET /jobs/{id}/runs` | `VIEW` | `from`, `to`, `status`, `agentId` (one instance) | `Page<RunSummaryResponse>` | |
-| `GET /jobs/{id}/stats` | `VIEW` | `from`, `to`, `step` (`MINUTE`, `HOUR`) | `List<StatsPointResponse>` | `400` if the range is too wide for the step |
+| `GET /jobs/{id}/stats` | `VIEW` | `from`, `to`, `step`: `MINUTE` for at most 24 hours, `HOUR` for at most 400 days. The caller adds hours up to days, because only the caller knows when a day begins for the person | `List<StatsPointResponse>`, without the steps in which nothing happened | `400` if the range is too wide for the step |
 | `GET /runs/{id}` | `VIEW` | | `RunDetailResponse` | |
 | `GET /runs/{id}/log` | `VIEW`, in production `OPERATE` | | `RunLogResponse` | |
 | `GET /jobs/{id}/desired-state` | `VIEW` | | `DesiredStateResponse` (with convergence) | |
@@ -961,8 +961,8 @@ public record JobSummaryResponse(UUID id, String environment, String service, St
         ScheduleResponse schedule, JobHealth health, @Nullable LastRun lastRun,
         @Nullable Instant nextExpectedAt, boolean paused, Set<Capability> capabilities, @Nullable String owner) { }
 
-/** The latest run of a job, in all its instances or in one of them. */
-public record LastRun(UUID runId, RunStatus status, @Nullable EndReason endReason, Instant startedAt,
+/** The latest run of a job, in all its instances or in one of them. {@code runId} is null if the run itself isn't kept (any more). */
+public record LastRun(@Nullable UUID runId, RunStatus status, @Nullable EndReason endReason, Instant startedAt,
         @Nullable Instant finishedAt) { }
 
 public record DesiredStateRequest(@NotNull Boolean paused, @Size(max = 128) @Nullable String scheduleOverride) { }
@@ -1245,7 +1245,8 @@ handle(principal, request):
                 isNew = INSERT run_in_flight ON CONFLICT (run_id) DO UPDATE SET agent_id
                         WHERE the job is the same                   -- a standby takes over the runs it watches
                 if not isNew: next event                            -- a repeat changes nothing else
-                if job.frequencyClass == NORMAL: upsert run (status RUNNING, kept_because ALWAYS, log_wanted false)
+                if job.frequencyClass == NORMAL or trigger is MANUAL:           -- someone is waiting for a manual run
+                    upsert run (status RUNNING, kept_because ALWAYS, log_wanted false)
                 update job_activity.last_started_at, and last_scheduled_activity_at when trigger is SCHEDULE
                 if isKnownJob: detection.onRunStarted(signal)       -- §10.3, recovery of MISSED_RUN; signal includes what inst has so far
                 inst.started(agent, job, event)                     -- only now, so the rules still see the run before this one
@@ -1794,7 +1795,7 @@ HAVING count(*) >= 20;                                                     -- no
 
 - Create every partition that's missing, one per transaction, from the oldest day still kept (today minus the table's own retention) to 7 days ahead. `run`, `run_log` and `run_rollup_minute` have daily partitions. `run_rollup_hour` and `audit_event` have monthly ones, up to two months ahead.
 - The past needs partitions too, because the server accepts reports that are up to 7 days old ([§6](#6-connector-protocol-contract)), and the runs in them can have started even earlier. On a new install, or after the server was off for two weeks, those days would have none. PostgreSQL would then refuse the row, and the whole batch would fail.
-- Drop partitions older than their retention ([§13](#13-configuration-properties)), also one per transaction.
+- Drop partitions older than their retention ([§13](#13-configuration-properties)), also one per transaction. A partition goes as a whole, once even the youngest row in it is too old. So a row can stay a day longer than its retention says, and one in a monthly partition a month longer.
 - Creating or dropping a partition needs the whole table for a moment, and every save queues up behind it. So these two steps wait at most 2 s for it, like every other ([§10.15](#1015-database-time-limits)). If a slow query is in the way, they leave the work to the next round, which is safe because partitions exist 7 days ahead. Only at startup do they keep trying, because the replica isn't ready without them.
 - `RollupDownsampler` rewrites hourly rows from minute rows, one hour of data per transaction: the last 48 hours in every round, and the last 8 days once a night, for reports that arrived late. It replaces the old values (`ON CONFLICT … DO UPDATE SET … = EXCLUDED…`), so running it again changes nothing, and it leaves out rows that are still right.
 - Mark jobs `STALE` that no instance has any more ([§9.6](#96-job)). After a start or an outage, this step waits until connectors are back ([§10.4](#104-evaluator-loop)).
@@ -2439,7 +2440,7 @@ Environment-specific values are required and have no fallback anywhere. Tuning d
 | `jobplane.server.detection.agent-silent-after` | No | `90s` | How long a registration lasts without a poll. Also how long checks wait after a start or an outage |
 | `jobplane.server.detection.agent-gone-after` | No | `24h` | When a silent instance becomes `GONE`, and a job that no instance has any more becomes `STALE` |
 | `jobplane.server.detection.sample-window` | No | `10m` | The time out of which a few runs of each job are picked. How many is fixed ([§10.2](#102-sampling-decision)) |
-| `jobplane.server.retention.runs`, `.run-logs`, `.rollups-minute`, `.rollups-hour`, `.audit`, `.commands`, `.alerts` | No | `30d`, `14d`, `30d`, `400d`, `365d`, `90d`, `400d` | |
+| `jobplane.server.retention.runs`, `.run-logs`, `.rollups-minute`, `.rollups-hour`, `.audit`, `.commands`, `.alerts` | No | `30d`, `14d`, `30d`, `400d`, `365d`, `90d`, `400d` | How long each of them is kept ([§10.11](#1011-partitions-retention-and-downsampling)): at least a day, and logs no longer than the runs they belong to. Otherwise the server doesn't start |
 | `jobplane.server.retention.gone-agents` | No | `7d` | How long gone instances stay on the Instances tab |
 | `jobplane.server.ui.trace-url-template` | No | (none: links hidden) | Link from a run to its trace, e.g. `https://grafana.example.com/explore?traceId={traceId}` |
 | `jobplane.server.ui.logs-url-template` | No | (none: links hidden) | Link from an instance or run to its logs; placeholders are instance attributes such as `{k8s.pod.name}` |
