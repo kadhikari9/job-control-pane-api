@@ -38,7 +38,7 @@ A job is identified by its service and a key that the connector derives:
 | Source | `jobKey` | Example |
 |---|---|---|
 | Spring `@Scheduled` | `<fully qualified class>#<method>`, or `@JobplaneJob(key = …)` | `com.example.billing.InvoiceSweeper#sweep` |
-| Quartz | `<job group>.<job name>` | `reports.nightly-ledger` |
+| Quartz | `<job group>.<job name>`, or the fully qualified class if the app gives the job no name | `reports.nightly-ledger` |
 | Kubernetes CronJob | `<namespace>/<cronjob name>` | `billing/ledger-export` |
 | Check-in API, `jobctl` | A slug chosen by the user (`[a-z0-9._-]{1,128}`) | `nightly-report` |
 | A connector for another platform | A name of its choice that stays the same, such as the ID of an APScheduler job in Python | `sync-invoices` |
@@ -320,7 +320,7 @@ sequenceDiagram
 
 Only one agent can claim the command, so only one instance runs the job. For a job with `concurrency = SINGLE_EXPECTED`, the server also refuses "run now" with `409 RUN_IN_PROGRESS` while any copy is running it (for a work group, while any job in the group is running), so a manual run never overlaps a scheduled one. The agent repeats the check locally when it receives the command, because a scheduled run may start in between.
 
-The operator can also pin "run now" to one instance from the Instances tab. Only that instance can claim the command, and the run's record names it. Connectors offer this (`TARGETED_TRIGGER`) only where they can guarantee where the run executes: the Spring starter and non-clustered Quartz, but not clustered Quartz or Kubernetes, which pick the node or pod themselves.
+The operator can also pin "run now" to one instance from the Instances tab. Only that instance can claim the command, and the run's record names it. Connectors offer this (`TARGETED_TRIGGER`) only where they can guarantee where the run executes: for `@Scheduled` jobs and for Quartz jobs kept in memory. They don't offer it for Quartz jobs in a shared database or for CronJobs, because Quartz and Kubernetes pick the instance or the pod themselves.
 
 ### 6.6 A service goes silent
 
@@ -430,7 +430,7 @@ A run is "slow" when it takes more than twice the learned p95. The UI draws char
 | Check-in without `runId` | At-least-once, may double-count | Documented; send `runId` to make retries safe |
 | Desired state to agents | Eventually consistent, reconciled until applied | Global sequence number; agents report the sequence they applied. An agent that was out of touch for 90 s registers again and gets everything |
 | Run now, Spring starter | At most once | Single claim with a lease; on lease expiry the command becomes `UNKNOWN`, never re-queued |
-| Run now on a chosen instance | At most once, on that instance only | Only the chosen instance can claim it. Offered only where the connector can guarantee where the run executes (Spring starter, non-clustered Quartz). Expires if the instance goes silent first |
+| Run now on a chosen instance | At most once, on that instance only | Only the chosen instance can claim it. Offered only where the connector can guarantee where the run executes (`@Scheduled`, and Quartz jobs kept in memory). Expires if the instance goes silent first |
 | Run now, Kubernetes agent | Effectively once | Job name derived from `commandId`; `AlreadyExists` counts as success. Offered only in namespaces where it's switched on, because it needs the right to create Jobs ([LLD §11.3](low-level-design.md#113-kubernetes-agent)) |
 | Alerts to channels | At least once, for up to 24 hours | Each message is a stored row, tried again until it gets through ([LLD §10.16](low-level-design.md#1016-sending-notifications)); a crash right after sending can resend |
 
