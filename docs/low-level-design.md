@@ -343,6 +343,8 @@ CREATE TABLE job (
     desired_paused             boolean       NOT NULL,
     desired_schedule_override  varchar(128),
     desired_state_seq          bigint        NOT NULL,  -- 0 until someone changes the job in Jobplane, see §10.8
+    desired_state_changed_by   varchar(256),            -- who did that last, so that people know whom to ask
+    desired_state_changed_at   timestamptz,
     frequency_class            varchar(8)    NOT NULL CHECK (frequency_class IN ('HIGH', 'NORMAL')),
     status                     varchar(16)   NOT NULL CHECK (status IN ('ACTIVE', 'STALE', 'REMOVED')),  -- see §9.6
     first_seen_at              timestamptz   NOT NULL,
@@ -809,7 +811,9 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 
 ### 6.3 Polls
 
-`POST /connect/v1/agents/{agentId}/polls` (scope `CONTROL`). Body: `{ "sinceSeq": 1201, "waitSeconds": 30, "maxCommands": 5 }`.
+`POST /connect/v1/agents/{agentId}/polls` (scope `INGEST`). Body: `{ "sinceSeq": 1201, "waitSeconds": 30, "maxCommands": 5 }`.
+
+A poll also shows that the instance is alive. So it works with every token, but the answer has settings and commands only if the token has the scope `CONTROL` ([§12.2](#122-agent-tokens)). An instance that's busy with a manual run sends `maxCommands: 0` ([§10.9](#109-command-claim-and-expiry)).
 
 `200 OK` when there is something to do, otherwise `204 No Content` after the wait:
 
@@ -835,7 +839,7 @@ Instance attributes use OpenTelemetry resource attribute names, so the UI can sh
 |---|---|---|
 | `PUT /connect/v1/commands/{commandId}/result` (`CONTROL`) | `{ "status": "SUCCEEDED" \| "FAILED" \| "REJECTED", "message": "…", "runId": "…" }` | `200`; same result again: `200`; different result after completion: `409 COMMAND_ALREADY_COMPLETED`; not claimed by this agent: `404` |
 | `PUT /connect/v1/runs/{runId}/log` (`INGEST`) | `{ "startedAt": "…", "content": "…", "truncated": true }` | `204`; over 64 KB: `413`. The log is stored only if the server wants it (`log_wanted`) and the run belongs to the token's environment. If not, the answer is `204` all the same, so nobody can find out which runs exist |
-| `DELETE /connect/v1/agents/{agentId}` (`INGEST` or `CONTROL`) | None | `204`, also when already gone. The instance has signed off and is `GONE` at once ([§9.5](#95-instance)) |
+| `DELETE /connect/v1/agents/{agentId}` (`INGEST`) | None | `204`, also when already gone. The instance has signed off and is `GONE` at once ([§9.5](#95-instance)) |
 
 ### 6.5 Check-ins
 
@@ -976,7 +980,7 @@ public record LastRun(UUID runId, RunStatus status, @Nullable EndReason endReaso
 public record DesiredStateRequest(@NotNull Boolean paused, @Size(max = 128) @Nullable String scheduleOverride) { }
 
 public record DesiredStateResponse(UUID jobId, boolean paused, @Nullable String scheduleOverride, long seq,
-        Convergence convergence) {
+        @Nullable String changedBy, @Nullable Instant changedAt, Convergence convergence) {
     public record Convergence(int instances, int applied, List<InstanceState> notApplied) { }
     public record InstanceState(UUID agentId, String host, @Nullable Long appliedSeq, @Nullable String reason) { }
 }
@@ -1500,14 +1504,20 @@ return tooShort(job, steady) ? Raise(GUARD_MISCONFIGURED, gap, runtime, lock set
 ```sql
 SELECT EXISTS (
     SELECT 1
-    FROM run_in_flight f
-    JOIN job j     ON j.id = f.job_id
+    FROM job j
     JOIN service v ON v.id = j.service_id
-    WHERE f.job_id = :jobId
-       OR (:workKey IS NOT NULL AND j.work_key = :workKey AND v.environment_id = :environmentId));
+    WHERE (j.id = :jobId
+        OR (:workKey IS NOT NULL AND j.work_key = :workKey AND v.environment_id = :environmentId))
+      AND (EXISTS (SELECT 1 FROM run_in_flight f WHERE f.job_id = j.id)
+        OR EXISTS (SELECT 1 FROM command c
+                   WHERE c.job_id = j.id AND c.type = 'TRIGGER' AND c.status IN ('PENDING', 'CLAIMED'))));
 ```
 
-If a run is in flight, the request fails with `409 RUN_IN_PROGRESS`. The agent repeats the check locally when the command arrives, and answers `REJECTED` ("already running") if a scheduled run started in between. With ShedLock in `PROXY_METHOD` mode, the manual run also goes through the lock. A gap of about a second remains: another copy may start a scheduled run without a lock while its start event is still in its buffer. The job's own guard or an idempotent effect covers that gap.
+If a run is in flight, or another request for one is still open, the request fails with `409 RUN_IN_PROGRESS`. Two people who have read the same alert may well click in the same second. So the transaction first locks the job and the representative of its work group ([§10.14](#1014-lock-order-and-deadlocks)), and the second request sees the first one. A request with a known `Idempotency-Key` gets its command back before this check. Otherwise, its own command would stand in its way.
+
+There's no gap between the two either: the agent reports `SUCCEEDED` only after the server has stored the start of the run.
+
+The agent repeats the check locally when the command arrives, and answers `REJECTED` ("already running") if a scheduled run started in between. With ShedLock in `PROXY_METHOD` mode, the manual run also goes through the lock. A gap of about a second remains: another copy may start a scheduled run without a lock while its start event is still in its buffer. The job's own guard or an idempotent effect covers that gap.
 
 ### 10.4 Evaluator loop
 
@@ -1724,6 +1734,7 @@ The response's `stateSeq` is the highest number in this result, or the `sinceSeq
 SELECT pg_advisory_xact_lock(7301002);
 UPDATE job
 SET desired_paused = :paused, desired_schedule_override = :scheduleOverride,
+    desired_state_changed_by = :changedBy, desired_state_changed_at = :now,
     desired_state_seq = nextval('desired_state_seq'), version = version + 1
 WHERE id = :jobId AND desired_state_seq = :expectedSeq;   -- the number the client sent in If-Match
 ```
@@ -1765,6 +1776,10 @@ RETURNING c.*;
 A pinned command (`target_agent_id` set) is checked when it is created: the instance must be `ACTIVE`, report the job, and declare `TARGETED_TRIGGER`, otherwise the request fails with `409 INSTANCE_NOT_AVAILABLE` or `409 CAPABILITY_NOT_SUPPORTED`. Only that instance can claim it.
 
 An instance that has signed off can't claim anything, not even through a long-poll it left open. Otherwise a run-now could go to an app that has already shut down, and end as `UNKNOWN`. A command that isn't pinned waits for the instance that replaces it.
+
+**An instance does one manual run at a time.** In the meantime, it polls with `maxCommands: 0`, so a free instance can take the next command. If there's none, the command waits, and expires after 10 minutes. If the instance claimed it and kept it waiting, its lease would run out, and people would read `UNKNOWN` about a job that's about to start.
+
+**A command can wait for minutes, so the check for a running job is repeated.** Before a poll claims anything, waiting commands whose job has a run in flight by then, or whose work group has one, become `REJECTED` ("already running"). That doesn't apply to jobs with `concurrency = ALLOWED`.
 
 A sweep every 15 s, which leaves out commands that are being claimed or answered at that moment (`SKIP LOCKED`):
 
@@ -1882,6 +1897,7 @@ Only then does a save write the rest: runs, totals, instance states, commands an
 | Opening or resolving an alert ([§9.3](#93-alert)) | Its service, when the alert is about a service | — | Its job, when it's about a job |
 | Duration learning ([§10.10](#1010-duration-histogram-and-learned-p95)) | — | — | 200 |
 | Clean-up after a job was removed ([§9.6](#96-job)) | Its service | — | The job |
+| Run now ([§10.3](#103-double-runs)) | — | — | The job, and the representative of its work group |
 
 - **Before all of this,** an event batch claims its own row in `ingest_batch`. Only batches of the same instance ever wait for that row.
 - **Polls and changes people make in the UI** touch only one instance, one job or one alert, so they can't block each other. A pause or a schedule change takes its number lock ([§10.8](#108-long-poll-and-listennotify)) before the job's row, never after it. A change that goes through JPA locks its row as soon as it reads it (`PESSIMISTIC_WRITE`, which Hibernate 7 turns into `FOR NO KEY UPDATE`). So it waits for a registration or a finding that changes the same row, instead of failing because the row's `version` is no longer the same.
@@ -2013,7 +2029,7 @@ Two settings matter here:
 | `JobplaneHttpClient` | JDK `HttpClient`: 2 s connect timeout, 10 s request timeout, poll timeout = wait + 5 s. Adds auth and version headers. Honours JVM proxy settings, and never follows a redirect. Refuses an `http://` address ([§12.2](#122-agent-tokens)). With `jobplane.http.ca-file`, it trusts the certificates in that file instead of the JVM's list |
 | `EventBuffer` | `ArrayBlockingQueue` (10,000). `offer` never blocks a job thread. When full, the oldest event is dropped and counted (`buffer_full`) |
 | `EventShipper` | Daemon thread `jobplane-shipper`. Drains up to 200 events or 1 s, gives each batch the next `batchSeq`, and sends one batch at a time. The next one starts only when the last was stored or dropped (see the table below). In between, it uploads the logs the server asked for (`logsWanted`) |
-| `ControlLoop` | Daemon thread `jobplane-control`. Long-polls, applies desired state through `JobSource`s, executes commands and reports results. Once a minute, between two polls, it asks every `JobSource` for its jobs and registers again if the list or a schedule has changed. Also registers again on `404 AGENT_NOT_FOUND`, when an event batch is answered with `reRegister: true`, and after a batch was dropped or the end of a run was turned down (for the last three, at most once a minute). Each time, it replaces everything in `DesiredStateStore` with the response ([§10.12](#1012-registering-again-outages-and-restores)). A command result that doesn't get through is sent again until the command's lease ends, because after that the command is `UNKNOWN` anyway |
+| `ControlLoop` | Daemon thread `jobplane-control`. Long-polls, applies desired state through `JobSource`s, executes commands and reports results (for a run now, once the server has stored the start of the run). Once a minute, between two polls, it asks every `JobSource` for its jobs and registers again if the list or a schedule has changed. Also registers again on `404 AGENT_NOT_FOUND`, when an event batch is answered with `reRegister: true`, and after a batch was dropped or the end of a run was turned down (for the last three, at most once a minute). Each time, it replaces everything in `DesiredStateStore` with the response ([§10.12](#1012-registering-again-outages-and-restores)). A command result that doesn't get through is sent again until the command's lease ends, because after that the command is `UNKNOWN` anyway |
 | `DesiredStateStore` | `ConcurrentHashMap` of job key to desired state plus the applied sequence. Lock-free `isPaused(key)` read on job threads |
 | `RunReporter`, `RunHandle` | Creates run IDs (`Uuid7`), records wall-clock start and `System.nanoTime()` for duration, emits events. For `openRuns`, it remembers each run until its finish report was accepted, turned down or dropped |
 | `ConnectorStats` | Plain counters in memory: events waiting, events dropped and failed sends, each with its reason. They need no library, so every connector has them |
@@ -2062,9 +2078,9 @@ Host-app safety rules: no blocking on job threads, bounded memory, two daemon th
 | `SpringScheduledJobSource` | `JobSource` for `@Scheduled`. Computes `nextFireAt` with Spring's own `CronExpression`, so daylight-saving behaviour matches the real scheduler. It also works out when each scheduled run of a cron job was due (`scheduledFor`): the last due time up to half a second after the start, because a scheduler can wake up a little early. For a job with an interval, `nextFireAt` is its first run, as long as that's still ahead (`initialDelay`). A method with several schedules, or one that's meant to run only once, is registered without a schedule ([§17](#17-open-items-for-the-specs)). Two beans of the same class have jobs with the same key, so they count as one job, with the runs of both. Capabilities: `PAUSE`, `TRIGGER`, `TARGETED_TRIGGER` (a manual run always executes in the JVM that claimed it) |
 | `ScheduledJobInterceptor` | The last step before the job's method, inside everything else that's wrapped around it. When the job is paused (and this is not a manual run), it emits `RUN_SKIPPED` and returns without calling the method. Otherwise it starts a run, sets MDC (`jobplane.runId`, `jobplane.jobKey`), proceeds, reports the outcome and rethrows the original exception unchanged. Once the application context has started closing, a run that ends with an exception is reported as `INTERRUPTED` (`SHUTDOWN`) instead of `FAILED`, because the shutdown most likely caused it |
 | `RunTraceId` | Reads the trace ID once, when a run starts: `traceId` from the MDC, where Micrometer Tracing and Spring Cloud Sleuth put it, or otherwise OpenTelemetry's `Span.current()`, if the app has that API. The second way covers apps that run with the OpenTelemetry Java agent, because the agent adds its ID only to log lines. If there's neither, the run is reported without one, and the UI shows no link. Used by the interceptor and by the Quartz listener |
-| `ManualTriggerExecutor` | Single thread (`jobplane-manual-trigger`), created on the first run-now command, with a queue of 10. Calls the job through a proxy that's built for this one command, so its interceptor knows the command ID and records the run as `MANUAL`. That also works for an `@Async` job, which runs on another thread. If the call comes back without a run (for an `@Async` job: if none has started within 10 s), the job's own lock was taken, and the command is rejected with that reason. It's also rejected when the queue is full, or when a run of the same `SINGLE_EXPECTED` job is already in progress in this JVM. The server has already refused the command if any other copy was running it ([§10.3](#103-double-runs)) |
-| `QuartzJobSource` | Discovers jobs and triggers (`CronTrigger` maps to `QUARTZ` dialect, `SimpleTrigger` to `FIXED_RATE`). Uses Quartz's own `getNextFireTime()`. Pause and resume use `pauseJob` and `resumeJob`. Trigger uses `triggerJob` with `jobplane.commandId` in the `JobDataMap`. Reschedule is offered only for jobs with exactly one `CronTrigger`. `TARGETED_TRIGGER` is offered only when the scheduler isn't clustered, because a clustered scheduler may run a triggered job on any node |
-| `JobplaneQuartzListener` | `JobListener` and `TriggerListener`: `jobToBeExecuted` maps to `RUN_STARTED`, `jobWasExecuted` to `RUN_FINISHED`, `triggerMisfired` to `RUN_SKIPPED` with reason `MISFIRED`. `scheduledFor` is Quartz's `getScheduledFireTime()`. When a clustered Quartz repeats a run that a crash cut off (`isRecovering()`), it's left out: the repeat has the due time of the first try, and would look like a double run |
+| `ManualTriggerExecutor` | Single thread (`jobplane-manual-trigger`), created on the first run-now command. It takes one command at a time ([§10.9](#109-command-claim-and-expiry)). Calls the job through a proxy that's built for this one command, so its interceptor knows the command ID and records the run as `MANUAL`. That also works for an `@Async` job, which runs on another thread. If the call comes back without a run (for an `@Async` job: if none has started within 10 s), the job's own lock was taken, and the command is rejected with that reason. It's also rejected when a run of the same `SINGLE_EXPECTED` job is already in progress in this JVM. The server has already refused the command if any other copy was running it ([§10.3](#103-double-runs)) |
+| `QuartzJobSource` | Discovers jobs and triggers (`CronTrigger` maps to `QUARTZ` dialect, `SimpleTrigger` to `FIXED_RATE`). Uses Quartz's own `getNextFireTime()`. A run-now command becomes a trigger of its own, which fires once. Reschedule is offered only for jobs with exactly one `CronTrigger`. `TARGETED_TRIGGER` is offered only when the jobs are kept in memory, because any instance that shares a database with others may run a triggered job |
+| `JobplaneQuartzListener` | `JobListener` and `TriggerListener`: `jobToBeExecuted` maps to `RUN_STARTED`, `jobWasExecuted` to `RUN_FINISHED`. If the job is paused and its schedule starts it, `vetoJobExecution` keeps Quartz from running it and emits `RUN_SKIPPED`. Quartz's own `pauseJob` isn't used: it stores the pause in the app's database, and after `resumeJob`, Quartz makes up for a missed run at once. `triggerMisfired` maps to `RUN_SKIPPED` with the reason `MISFIRED`, unless Quartz makes up for the run. `scheduledFor` is the last due time up to Quartz's `getScheduledFireTime()`. For a run that Quartz makes up for, that's only the moment at which it noticed the delay. When a clustered Quartz repeats a run that a crash cut off (`isRecovering()`), there's no `scheduledFor`: the repeat has the due time of the first try, and would look like a double run |
 | `JobplaneLogbackAppender` | Attached to the root logger at startup. Captures lines whose MDC holds `jobplane.runId`. Child threads don't inherit MDC, so their lines aren't captured (documented) |
 | `GuardDetector` | Detects ShedLock's `@SchedulerLock` by class name (no compile dependency) and reads its `name`, `lockAtMostFor` and `lockAtLeastFor`, resolving placeholders and falling back to the defaults set in `@EnableSchedulerLock`. Also detects Quartz with a clustered job store (`Scheduler.getMetaData().isJobStoreClustered()`) and `@JobplaneJob(singleRunGuard = …)`. `@DisallowConcurrentExecution` doesn't count. It keeps a job from overlapping with itself, but without a clustered store, each copy knows only its own runs. That's how Quartz works by default in Spring Boot (`spring.quartz.job-store-type: memory`) |
 | `@JobplaneJob` | Optional metadata: `key`, `displayName`, `owner`, `concurrency`, `workKey`, `graceSeconds`, `maxDurationSeconds`, `singleRunGuard` |
@@ -2219,7 +2235,7 @@ This kind of policy is stable since Kubernetes 1.30, so the agent needs that ver
 
 | Order | Matcher | Configuration |
 |---|---|---|
-| 1 | `/connect/**` | Stateless. CSRF off (no cookies). `AgentTokenAuthenticationFilter`. Registrations, event batches, check-ins and run logs need `SCOPE_INGEST`; polls and command results need `SCOPE_CONTROL`; signing off needs one of the two |
+| 1 | `/connect/**` | Stateless. CSRF off (no cookies). `AgentTokenAuthenticationFilter`. Command results need `SCOPE_CONTROL`, and everything else needs `SCOPE_INGEST` |
 | 2 | `/api/**`, `/oauth2/**`, `/login/**`, `/logout`, the UI (its page and `/licenses.txt`) | Everything under `/api/v1` needs a signed-in caller, and each endpoint then checks the role itself ([§12.3](#123-authorization)). The two files of the UI hold no data, so anyone may load them. OIDC login (backend-for-frontend) with Spring Session JDBC, so any replica serves any session. Session cookie `__Host-JOBPLANE_SESSION` (Secure, HttpOnly, SameSite=Lax) and CSRF cookie `__Host-XSRF-TOKEN` (Secure, readable for the page). `SessionMaxAgeFilter` ends a sign-in that's too old ([§12.8](#128-how-long-a-sign-in-lasts)). CSRF on, using Spring Security's SPA cookie-to-header pattern. Requests with a bearer JWT use the resource-server path and skip CSRF. RP-initiated logout at the IdP. What still works while the IdP is down is in [§12.7](#127-when-the-identity-provider-is-down) |
 | 3 | Every other path, including Actuator on the management port (not exposed by the Ingress) | Only the health probes and the Prometheus scrape are permitted |
 
@@ -2249,6 +2265,7 @@ Any other script is blocked, also one that someone managed to put into a job's n
 - **Format:** `jp_agt_<43 base64url chars from 32 SecureRandom bytes>_<6-char CRC32 checksum>`. The checksum lets the server reject garbage without a database query, and lets secret scanners validate matches.
 - **Storage:** only `SHA-256(token)` is stored, unique-indexed. Lookup is by hash.
 - **Checks:** not revoked, not expired, scopes match the endpoint. `last_used_at` is updated at most once a minute per token.
+- **Scopes:** every token has `INGEST`, because an instance that can't report can't register either. `CONTROL` comes on top, for instances that should take instructions. Without it, the server ignores the capabilities in a registration, and no answer has settings or commands. Polling doesn't need it. Otherwise, an app that may only report would look as if it had crashed.
 - **Sharing:** many instances can use the same token. One token per service is still better, because revoking it then stops only that service.
 - **Isolation:** every connector query filters by the token's environment. Resources of another environment return `404`, so they can't be probed.
 - **Never sent unencrypted:** whoever sees a token on its way can use it. So the starter and the Kubernetes agent don't start with an `http://` address, and their message says which setting to change. There are two exceptions: an address on the same machine (`localhost`, `127.0.0.1` or `[::1]`), and `jobplane.http.allow-unencrypted=true`, for a network that encrypts by itself, such as a service mesh.
@@ -2571,7 +2588,7 @@ End-to-end business flows:
 | Double-run risk | Two instances of a nightly job without a lock raise `DUPLICATE_RISK` about 5 minutes after they start. So do two with Quartz's `@DisallowConcurrentExecution` and its in-memory store | ShedLock or clustered Quartz detected: no warning. A rolling deploy of an app with one copy: none either |
 | Lock settings | `lockAtLeastFor` shorter than the measured clock gap raises `GUARD_MISCONFIGURED` | Settings that cover the gap and the job's runtime: no finding |
 | Work group | Two services sharing a work key: `DUPLICATE_RISK` while both are active, one `DUPLICATE_RUN` on the representative job when both run | Both use the same ShedLock lock name: no risk warning |
-| Run now while running | `409 RUN_IN_PROGRESS` while another instance runs a run-once job | `concurrency = ALLOWED`: command accepted |
+| Run now while running | `409 RUN_IN_PROGRESS` while another instance runs a run-once job, and for the second of two requests that come in the same second | `concurrency = ALLOWED`: command accepted |
 | Check-in API | `curl` start and finish; a daily job that doesn't check in the next day raises `MISSED_RUN`. When the clocks go back, a script that runs only once raises nothing | Finish retried without `runId`: counted twice (documented) |
 | A connector for another platform | A small client that was written only from `connector-api.yaml` registers as `PYTHON_APSCHEDULER`: its jobs show up under that name, its runs are recorded, and it gets a pause and a run now | It stops answering: its run becomes `LOST`. If it registered with `runsElsewhere`, the run stays in flight |
 | A job disappears | A job that a release no longer has still raises `MISSED_RUN` when it's due. Removing it closes the alert and keeps its history | Removing a job that a live instance still has: `409 JOB_IN_USE`. An app that keeps adding and deleting jobs: a missed run of another job is still found |

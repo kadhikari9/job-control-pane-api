@@ -12,7 +12,7 @@ Three kinds of callers exist. People use the UI and sign in through the organiza
 ## Decision
 - **People:** the server is an OIDC client (backend-for-frontend). It completes the login, keeps tokens server-side, and gives the browser an HttpOnly, Secure, SameSite=Lax session cookie. Sessions live in PostgreSQL (Spring Session JDBC), so any replica can serve any request. CSRF protection uses the SPA cookie-to-header pattern. A sign-in ends after 8 hours at the latest, and an admin can end all sign-ins of a person at once. Groups are read at every sign-in, so they're never older than that.
 - **Scripts:** a JWT from the same identity provider (resource server). It has to be made for Jobplane, which its `aud` shows, so a token for another app doesn't work here. Roles are given to its `sub`.
-- **Connectors:** opaque tokens, `jp_agt_<random>_<checksum>`. Only a SHA-256 hash is stored. Tokens are scoped to one environment with `INGEST` and/or `CONTROL`, can expire, and can be revoked. The prefix and checksum let secret scanners spot leaked tokens. The starter and the Kubernetes agent refuse to send them over plain HTTP, unless someone allows it for a network that encrypts by itself.
+- **Connectors:** opaque tokens, `jp_agt_<random>_<checksum>`. Only a SHA-256 hash is stored. Tokens are scoped to one environment, with `INGEST` and, for connectors that should also take instructions, `CONTROL`. They can expire, and can be revoked. The prefix and checksum let secret scanners spot leaked tokens. The starter and the Kubernetes agent refuse to send them over plain HTTP, unless someone allows it for a network that encrypts by itself.
 
 ## Alternatives Considered
 

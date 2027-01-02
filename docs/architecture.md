@@ -318,7 +318,7 @@ sequenceDiagram
     A->>S: PUT /connect/v1/commands/{id}/result<br/>SUCCEEDED, runId
 ```
 
-Only one agent can claim the command, so only one instance runs the job. For a job with `concurrency = SINGLE_EXPECTED`, the server also refuses "run now" with `409 RUN_IN_PROGRESS` while any copy is running it (for a work group, while any job in the group is running), so a manual run never overlaps a scheduled one. The agent repeats the check locally when it receives the command, because a scheduled run may start in between.
+Only one agent can claim the command, so only one instance runs the job. For a job with `concurrency = SINGLE_EXPECTED`, the server also refuses "run now" with `409 RUN_IN_PROGRESS` while any copy is running it (for a work group, while any job in the group is running), so a manual run never overlaps a scheduled one. It also does so while another "run now" for it is waiting, so two people who click at the same moment start it only once. The agent repeats the check locally when it receives the command, because a scheduled run may start in between.
 
 The operator can also pin "run now" to one instance from the Instances tab. Only that instance can claim the command, and the run's record names it. Connectors offer this (`TARGETED_TRIGGER`) only where they can guarantee where the run executes: the Spring starter and non-clustered Quartz, but not clustered Quartz or Kubernetes, which pick the node or pod themselves.
 
@@ -454,7 +454,7 @@ Every command has three possible outcomes: succeeded, failed, or unknown. `UNKNO
 - Every endpoint names the permission it needs. If one doesn't, the server doesn't start, so nobody can forget the check unnoticed ([LLD §12.3](low-level-design.md#123-authorization)).
 - The first admins come from required configuration, and stay admins for as long as they're listed there.
 - A sign-in ends after 8 hours at the latest, or when an admin ends it ([LLD §12.8](low-level-design.md#128-how-long-a-sign-in-lasts)). A script's JWT has to be made for Jobplane ([LLD §12.1](low-level-design.md#121-filter-chains)).
-- Agent tokens are environment-scoped with the scopes `INGEST` (registration, events, check-ins) and `CONTROL` (polls, command results). An agent can't see or affect another environment. The starter and the Kubernetes agent send them only over HTTPS, unless someone allows plain HTTP for a network that encrypts by itself ([LLD §12.2](low-level-design.md#122-agent-tokens)).
+- Agent tokens are environment-scoped. Each has the scope `INGEST` (registration, polls, events, check-ins). `CONTROL` comes on top for agents that should also take instructions, such as a pause or a run now. An agent can't see or affect another environment. The starter and the Kubernetes agent send them only over HTTPS, unless someone allows plain HTTP for a network that encrypts by itself ([LLD §12.2](low-level-design.md#122-agent-tokens)).
 
 ## 11. Non-functional requirements and capacity
 
